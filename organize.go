@@ -8,8 +8,14 @@ import (
 )
 
 func (e *buildEnv) organize() error {
-	if err := e.orgMoveLib(); err != nil {
-		return err
+	if e.i.PreserveLib {
+		if err := e.orgRemoveLibtoolArchives(); err != nil {
+			return err
+		}
+	} else {
+		if err := e.orgMoveLib(); err != nil {
+			return err
+		}
 	}
 	if err := e.orgFixMultilib(); err != nil {
 		return err
@@ -37,11 +43,8 @@ func (e *buildEnv) organize() error {
 
 func (e *buildEnv) orgMoveLib() error {
 	log.Printf("Fixing libs...")
-	// remove any .la file
-	// see: https://wiki.gentoo.org/wiki/Project:Quality_Assurance/Handling_Libtool_Archives
-	for _, p := range e.backend.FindFiles(e.dist, "*.la") {
-		log.Printf("remove: $D/%s", p)
-		e.backend.Remove(filepath.Join(e.dist, p))
+	if err := e.orgRemoveLibtoolArchives(); err != nil {
+		return err
 	}
 
 	for _, sub := range []string{"lib", "lib32", "lib64"} {
@@ -59,6 +62,18 @@ func (e *buildEnv) orgMoveLib() error {
 		}
 	}
 
+	return nil
+}
+
+func (e *buildEnv) orgRemoveLibtoolArchives() error {
+	// Libtool archives are not runtime files and can encode build-host paths.
+	// See https://wiki.gentoo.org/wiki/Project:Quality_Assurance/Handling_Libtool_Archives.
+	for _, p := range e.backend.FindFiles(e.dist, "*.la") {
+		log.Printf("remove: $D/%s", p)
+		if err := e.backend.Remove(filepath.Join(e.dist, p)); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 

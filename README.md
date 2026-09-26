@@ -84,6 +84,10 @@ build:
       - light                   # Skip standard configure flags
       - build_in_tree           # Build in source directory
 
+    # Preserve libraries inside the core package instead of splitting them
+    # into a separate .libs package (for example, a relocatable compiler sysroot).
+    preserve_lib: false
+
     arguments:
       - "--enable-shared"
       - "--disable-static"

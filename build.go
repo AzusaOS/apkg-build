@@ -54,6 +54,7 @@ type buildInstructions struct {
 	SourceScript []string `yaml:"source_script,omitempty"` // shell commands that output additional source URLs to stdout
 	Patches      []string `yaml:"patches,omitempty"`       // patches to apply to source
 	Engine       string   `yaml:"engine,omitempty"`        // build engine
+	PreserveLib  bool     `yaml:"preserve_lib,omitempty"`  // keep core package libraries in place
 	Options      []string `yaml:"options,flow,omitempty"`
 	Arguments    []string `yaml:"arguments,omitempty"` // extra arguments
 
