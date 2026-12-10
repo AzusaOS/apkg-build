@@ -90,10 +90,21 @@ pub fn host_arch() -> &'static str {
 
 /// Open the AzusaOS package database for `target`.
 pub fn open_db(target: Target, offline: bool) -> Result<Azusa, String> {
+    open_db_with(target, offline, None)
+}
+
+/// [`open_db`], also serving the unsigned `<name>.<os>.<arch>.squashfs`
+/// images in directory `unsigned` as packages (over the repository's: see
+/// apkg's `Config::unsigned`).
+pub fn open_db_with(
+    target: Target,
+    offline: bool,
+    unsigned: Option<&Path>,
+) -> Result<Azusa, String> {
     use azusa::apkg;
     apkg::set_quiet(std::env::var_os("APKG_BUILD_APKG_LOG").is_none());
     let err = |e: apkg::Error| format!("failed to open the AzusaOS package database: {e}");
-    if target.platform == azusa::platform(target.cpu) {
+    if unsigned.is_none() && target.platform == azusa::platform(target.cpu) {
         let opts = azusa::OpenOptions {
             arch: target.cpu,
             offline,
@@ -101,13 +112,19 @@ pub fn open_db(target: Target, offline: bool) -> Result<Azusa, String> {
         };
         return azusa::open_with(&azusa::default_cache_dir(), &opts).map_err(err);
     }
-    // A platform nixvm has no guest of its own for: opened as open_with
-    // does, run on `target.cpu`.
+    // A platform nixvm has no guest of its own for, or unsigned packages
+    // (which nixvm's options don't take, nor the host's /pkg/main has):
+    // the index opened as open_with does, run on `target.cpu`.
     let mut cfg = apkg::Config::new(azusa::DATABASE, azusa::default_cache_dir());
     cfg.archos = apkg::ArchOs::parse(target.platform).expect("a valid platform");
     cfg.offline = offline;
+    cfg.unsigned = unsigned.map(Path::to_path_buf);
     let db = apkg::Db::open(cfg).map_err(err)?;
-    if !offline {
+    let stale = db
+        .last_checked()
+        .is_none_or(|t| t.elapsed().is_ok_and(|age| age > azusa::UPDATE_AFTER));
+    if !offline && stale {
+        // Unreachable is fine: the local index stays in use.
         let _ = db.update();
     }
     Ok(Azusa::from_db_for(db, target.cpu))
@@ -115,17 +132,18 @@ pub fn open_db(target: Target, offline: bool) -> Result<Azusa, String> {
 
 impl Vm {
     /// A sandbox whose state (root and `/pkg/main` changes) lives in `state`,
-    /// emptied first.
+    /// emptied first (its `root` and `pkg-main`; what else is there stays
+    /// until [`Vm::cleanup`]).
     pub fn new(
         az: Azusa,
         platform: &'static str,
         state: &Path,
         mounts: Vec<HostMount>,
     ) -> Result<Self, String> {
-        crate::util::remove_all(state).map_err(|e| format!("{}: {e}", state.display()))?;
         for sub in ["root", "pkg-main"] {
-            std::fs::create_dir_all(state.join(sub))
-                .map_err(|e| format!("{}: {e}", state.display()))?;
+            let d = state.join(sub);
+            crate::util::remove_all(&d).map_err(|e| format!("{}: {e}", d.display()))?;
+            std::fs::create_dir_all(&d).map_err(|e| format!("{}: {e}", d.display()))?;
         }
         // common/init.sh's envcheck wants proof of a sandboxed /pkg/main.
         let _ = std::fs::create_dir_all(state.join("root/.pkg-main-rw"));

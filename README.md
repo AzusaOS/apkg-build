@@ -107,6 +107,7 @@ Build options:
 | `--debug` | Scripts: open a shell in the sandbox when the build fails (`DEBUG=1`) |
 | `--out-dir` | Where packages go (`$APKG_OUT`, default `/tmp/apkg`) |
 | `--build-dir` | Host directory used as `/build` (`$APKG_BUILD_DIR`, default `/build` if writable, else `~/.cache/apkg-build/build`) |
+| `--unsigned PATH` | An unsigned package (`<name>.<os>.<arch>.squashfs`) or a directory of them, served in `/pkg/main` over the repository's, to build against packages not released yet; repeatable |
 
 Running as root also copies packages to `/var/lib/apkg/unsigned/`, for a local
 apkg daemon to load.

@@ -79,6 +79,11 @@ struct BuildOpts {
     /// if writable, else ~/.cache/apkg-build/build).
     #[arg(long)]
     build_dir: Option<PathBuf>,
+    /// An unsigned package the build sees in /pkg/main, over the
+    /// repository's (to build against one not released yet): a
+    /// `<name>.<os>.<arch>.squashfs` file or a directory of them; repeatable.
+    #[arg(long, value_name = "PATH")]
+    unsigned: Vec<PathBuf>,
 }
 
 impl BuildOpts {
@@ -97,6 +102,7 @@ impl BuildOpts {
         s.jobs = self.jobs;
         s.mem_gb = self.mem;
         s.debug = self.debug;
+        s.unsigned.clone_from(&self.unsigned);
         s
     }
 }

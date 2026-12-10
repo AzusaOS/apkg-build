@@ -8,7 +8,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::recipe::{BuildConfig, FileInfo, Instructions, Metadata, Package};
-use crate::util::{self, expand, filter_conditionals, glob_match};
+use crate::util::{self, expand, filter_conditionals, glob_match, lexists};
 use crate::vm::{HostMount, Output, Vm};
 use crate::{fetch, info};
 
@@ -45,6 +45,11 @@ pub struct Settings {
     pub mem_gb: Option<u64>,
     /// Scripts: `DEBUG=1`, a shell in the sandbox when the build fails.
     pub debug: bool,
+    /// Unsigned packages the build sees in `/pkg/main`, over the
+    /// repository's (to build against packages not released yet): each a
+    /// `<name>.<os>.<arch>.squashfs` image (as builds write them) or a
+    /// directory of them. Nothing in them is verified.
+    pub unsigned: Vec<PathBuf>,
 }
 
 impl Settings {
@@ -81,13 +86,19 @@ impl Settings {
             jobs: None,
             mem_gb: None,
             debug: false,
+            unsigned: Vec::new(),
         }
     }
 
     /// The sandbox for building `pkg`, its state under the cache directory.
     pub fn vm(&self, repo: &Path, pkg_tag: &str) -> Result<Vm, String> {
         let target = crate::vm::arch_of(&self.arch)?;
-        let az = crate::vm::open_db(target, self.offline)?;
+        let state = self
+            .cache_dir
+            .join("vm")
+            .join(format!("{pkg_tag}.{}", self.arch));
+        let unsigned = self.link_unsigned(&state.join("unsigned"), target.platform)?;
+        let az = crate::vm::open_db_with(target, self.offline, unsigned.as_deref())?;
         for d in [&self.out_dir, &self.build_root] {
             fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
         }
@@ -113,10 +124,6 @@ impl Settings {
                 scratch: false,
             },
         ];
-        let state = self
-            .cache_dir
-            .join("vm")
-            .join(format!("{pkg_tag}.{}", self.arch));
         let mut vm = Vm::new(az, target.platform, &state, mounts)?;
         if let Some(j) = self.jobs {
             vm.set_ncpus(j);
@@ -125,6 +132,51 @@ impl Settings {
             vm.set_mem_bytes(m << 30);
         }
         Ok(vm)
+    }
+
+    /// Links to the [`Settings::unsigned`] images in `dir`, made afresh,
+    /// for apkg to serve; `None` when there are none. Images for another
+    /// platform than `platform` are left out, with a note.
+    fn link_unsigned(&self, dir: &Path, platform: &str) -> Result<Option<PathBuf>, String> {
+        util::remove_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        if self.unsigned.is_empty() {
+            return Ok(None);
+        }
+        let mut images = Vec::new();
+        for p in &self.unsigned {
+            let p = fs::canonicalize(p).map_err(|e| format!("{}: {e}", p.display()))?;
+            if p.is_dir() {
+                let rd = fs::read_dir(&p).map_err(|e| format!("{}: {e}", p.display()))?;
+                let mut found: Vec<PathBuf> = rd
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|f| f.extension().is_some_and(|x| x == "squashfs") && f.is_file())
+                    .collect();
+                found.sort();
+                images.extend(found);
+            } else if p.extension().is_some_and(|x| x == "squashfs") {
+                images.push(p);
+            } else {
+                return Err(format!("{}: not a .squashfs package", p.display()));
+            }
+        }
+        fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        let suffix = format!(".{platform}.squashfs");
+        for img in images {
+            let name = img.file_name().unwrap().to_string_lossy().into_owned();
+            if !name.ends_with(&suffix) {
+                info!("Unsigned package {name} isn't for {platform}: left out");
+                continue;
+            }
+            info!("Unsigned package: {name}");
+            let link = dir.join(&name);
+            if lexists(&link) {
+                return Err(format!("unsigned package {name} given twice"));
+            }
+            std::os::unix::fs::symlink(&img, &link)
+                .map_err(|e| format!("{}: {e}", link.display()))?;
+        }
+        Ok(Some(dir.to_path_buf()))
     }
 
     /// The host path of guest path `p`, when it is in a host directory.
