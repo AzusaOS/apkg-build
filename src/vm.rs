@@ -171,6 +171,13 @@ impl Vm {
                 }
             });
         }
+        // nixvm 0.0.13's sendfile and copy_file_range write at the file
+        // offset even to an O_APPEND file: `cat src >> f` overwrites f's
+        // start (truncating every configure's config.status). Refused, tools
+        // fall back to read/write, which is right.
+        let policy = nixvm::policy::SyscallPolicy::parse("copy_file_range:ENOSYS,sendfile:ENOSYS")
+            .expect("a valid syscall policy");
+        b = b.syscall_policy(policy);
         if let Some(m) = self.mem_bytes {
             b = b.mem_bytes(m);
         }
