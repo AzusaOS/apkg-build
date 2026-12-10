@@ -4,9 +4,9 @@ name: Release binaries
 # the release and dispatches this workflow (see release-plz.yml); it can also
 # be run by hand to retry an upload without re-tagging.
 #
-# Assets: `apkg-build-<tag>-linux-<arch>.tar.gz` (x86_64, aarch64: the hosts
-# nixvm runs on), each holding the binary, README.md and LICENSE, and
-# `SHA256SUMS` over them.
+# Assets: `apkg-build-<tag>-linux-<arch>.tar.gz` (x86_64, aarch64, i686,
+# armv7), each holding the binary, README.md and LICENSE, and `SHA256SUMS`
+# over them.
 
 on:
   workflow_dispatch:
@@ -43,6 +43,14 @@ jobs:
           - arch: aarch64
             target: aarch64-unknown-linux-fullrust
             machine: "ARM aarch64"
+            qemu: qemu-aarch64
+          - arch: i686
+            target: i686-unknown-linux-fullrust
+            machine: "Intel (80386|i386)"
+          - arch: armv7
+            target: armv7-unknown-linux-fullrusteabihf
+            machine: "ARM, EABI5"
+            qemu: qemu-arm
     steps:
       - uses: actions/checkout@v7
         with:
@@ -64,14 +72,20 @@ jobs:
           args: --release --bin apkg-build
 
       - name: Check the binary
+        env:
+          QEMU: ${{ matrix.qemu }}
         run: |
           f=target/${{ matrix.target }}/release/apkg-build
           file "$f"
           file "$f" | grep -Eq '${{ matrix.machine }}.*statically linked' || { echo "::error::not a static ${{ matrix.arch }} binary"; exit 1; }
-          if [ "${{ matrix.arch }}" = x86_64 ]; then
+          # x86 binaries run here; ARM ones under the image's qemu-user.
+          if [ -z "$QEMU" ]; then
             got=$("$f" --version)
-            [ "$got" = "apkg-build ${TAG#v}" ] || { echo "::error::--version says '$got'"; exit 1; }
+          else
+            got=$(docker run --rm -v "$PWD/target:/t:ro" --entrypoint "/opt/fullrust/qemu/$QEMU" \
+              ghcr.io/karpeleslab/fullrust:latest "/t/${{ matrix.target }}/release/apkg-build" --version)
           fi
+          [ "$got" = "apkg-build ${TAG#v}" ] || { echo "::error::--version says '$got'"; exit 1; }
 
       - name: Pack
         run: |

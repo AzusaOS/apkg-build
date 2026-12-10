@@ -30,7 +30,7 @@ signed Azusa packages, fetched on demand.
 ## Installation
 
 Each [release](https://github.com/AzusaOS/apkg-build/releases) carries static,
-libc-free binaries for x86-64 and aarch64 Linux (built with
+libc-free binaries for x86-64, aarch64, i686 and armv7 Linux (built with
 [fullrust](https://github.com/KarpelesLab/fullrust)): they need nothing but a
 Linux kernel.
 

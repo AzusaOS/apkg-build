@@ -48,7 +48,7 @@ jobs:
       - run: cargo check --all-targets
 
   # The release binaries: static, libc-free (no glibc, no C runtime), for
-  # the hosts nixvm runs on.
+  # x86_64, aarch64, i686 and armv7 hosts.
   fullrust:
     name: Static libc-free build (fullrust, ${{ matrix.arch }})
     runs-on: ubuntu-latest
@@ -62,6 +62,14 @@ jobs:
           - arch: aarch64
             target: aarch64-unknown-linux-fullrust
             machine: "ARM aarch64"
+            qemu: qemu-aarch64
+          - arch: i686
+            target: i686-unknown-linux-fullrust
+            machine: "Intel (80386|i386)"
+          - arch: armv7
+            target: armv7-unknown-linux-fullrusteabihf
+            machine: "ARM, EABI5"
+            qemu: qemu-arm
     steps:
       - uses: actions/checkout@v7
       - name: Build with the fullrust toolchain
@@ -78,11 +86,20 @@ jobs:
           if readelf -lW "$f" | grep -q INTERP; then
             echo "::error::binary has an ELF interpreter"; exit 1
           fi
+      # x86 binaries run here; ARM ones under the qemu-user the toolchain
+      # image carries.
       - name: Run it
-        if: matrix.arch == 'x86_64'
+        env:
+          QEMU: ${{ matrix.qemu }}
         run: |
-          target/${{ matrix.target }}/release/apkg-build --version
-          target/${{ matrix.target }}/release/apkg-build --help
+          bin=target/${{ matrix.target }}/release/apkg-build
+          if [ -z "$QEMU" ]; then
+            "$bin" --version
+            "$bin" --help >/dev/null
+          else
+            docker run --rm -v "$PWD/target:/t:ro" --entrypoint "/opt/fullrust/qemu/$QEMU" \
+              ghcr.io/karpeleslab/fullrust:latest "/t/${{ matrix.target }}/release/apkg-build" --version
+          fi
 
   docs:
     name: Docs
