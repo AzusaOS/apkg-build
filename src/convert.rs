@@ -306,6 +306,24 @@ impl From<YamlFile> for FileInfo {
     }
 }
 
+/// `[[build]]` fields that are lists.
+const LIST_FIELDS: &[&str] = &[
+    "env",
+    "import",
+    "source",
+    "source_script",
+    "patches",
+    "options",
+    "arguments",
+    "configure_pre",
+    "configure_post",
+    "compile_pre",
+    "compile_post",
+    "install_pre",
+    "install_post",
+    "post_load",
+];
+
 /// YAML read with every number taken as the string it was written as,
 /// except file sizes. A number whose text can't be recovered exactly (an
 /// unquoted `1.10`) is an error rather than a silent `1.1`.
@@ -329,6 +347,12 @@ fn yaml_value(text: &str) -> Result<serde_yaml::Value, String> {
             }
             Value::Mapping(m) => {
                 for (k, x) in m.iter_mut() {
+                    // a single value where a list is expected: a list of one
+                    if k.as_str().is_some_and(|k| LIST_FIELDS.contains(&k))
+                        && matches!(x, Value::String(_) | Value::Number(_))
+                    {
+                        *x = Value::Sequence(vec![x.clone()]);
+                    }
                     fix(x, k.as_str(), text)?;
                 }
             }
@@ -469,5 +493,8 @@ finalize
         let y: YamlConfig = serde_yaml::from_value(v).unwrap();
         assert_eq!(y.versions.unwrap().list, ["3.3", "1.10"]);
         assert!(yaml_value("versions:\n  list:\n    - 1.10\n").is_err());
+        let v = yaml_value("build:\n  - version: '*'\n    source: https://x/y.tgz\n").unwrap();
+        let y: YamlConfig = serde_yaml::from_value(v).unwrap();
+        assert_eq!(y.build[0].source, ["https://x/y.tgz"]);
     }
 }
