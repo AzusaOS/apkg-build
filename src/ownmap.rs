@@ -7,37 +7,53 @@
 //! uid into packages. This wrapper shows the host user's files as owned by
 //! root (as a user namespace mapping the user to root would), and takes
 //! `chown` as done: the host user can't give files away anyway.
+//!
+//! It also answers `readlink` of what isn't a symlink with `EINVAL`, as
+//! Linux does: glibc's `realpath` reads every path component as a link and
+//! takes any other error as fatal, and nixvm's `/pkg/main` (0.0.13) answers
+//! `EIO` for a package's directories — which breaks gcc finding `cc1`.
 
 use std::io;
 use std::sync::Arc;
 
 use nixvm::fs::blockdev::SharedDisks;
-use nixvm::fs::{Attrs, DirEntry, MountFs, PageSource, PageStore, SetTime};
+use nixvm::fs::{Attrs, DirEntry, MountFs, NodeKind, PageSource, PageStore, SetTime};
 
-/// `F` with the host user's uid/gid shown as 0 and ownership changes
-/// accepted without effect.
+/// `F` with the host user's uid/gid shown as 0, ownership changes accepted
+/// without effect, and `readlink` of a non-link `EINVAL`.
 #[derive(Debug)]
 pub struct OwnerMap<F> {
     inner: F,
-    uid: u32,
-    gid: u32,
+    /// The host uid/gid shown as root's, if any.
+    owner: Option<(u32, u32)>,
 }
 
 impl<F: MountFs> OwnerMap<F> {
     /// `inner`, with files of host `uid`/`gid` shown as root's.
     pub fn new(inner: F, uid: u32, gid: u32) -> Self {
-        Self { inner, uid, gid }
+        Self {
+            inner,
+            owner: Some((uid, gid)),
+        }
+    }
+
+    /// `inner` with only the `readlink` fix.
+    pub fn readlink_fix(inner: F) -> Self {
+        Self { inner, owner: None }
     }
 }
 
 impl<F: MountFs> MountFs for OwnerMap<F> {
     fn stat(&mut self, rel: &str) -> Option<Attrs> {
+        let owner = self.owner;
         self.inner.stat(rel).map(|mut a| {
-            if a.uid == self.uid {
-                a.uid = 0;
-            }
-            if a.gid == self.gid {
-                a.gid = 0;
+            if let Some((uid, gid)) = owner {
+                if a.uid == uid {
+                    a.uid = 0;
+                }
+                if a.gid == gid {
+                    a.gid = 0;
+                }
             }
             a
         })
@@ -102,7 +118,10 @@ impl<F: MountFs> MountFs for OwnerMap<F> {
     fn set_times(&mut self, rel: &str, atime: SetTime, mtime: SetTime) -> io::Result<()> {
         self.inner.set_times(rel, atime, mtime)
     }
-    fn set_owner(&mut self, rel: &str, _uid: Option<u32>, _gid: Option<u32>) -> io::Result<()> {
+    fn set_owner(&mut self, rel: &str, uid: Option<u32>, gid: Option<u32>) -> io::Result<()> {
+        if self.owner.is_none() {
+            return self.inner.set_owner(rel, uid, gid);
+        }
         // The file must exist for chown to succeed.
         if self.inner.stat(rel).is_none() {
             return Err(io::Error::from_raw_os_error(2)); // ENOENT
@@ -116,7 +135,11 @@ impl<F: MountFs> MountFs for OwnerMap<F> {
         self.inner.symlink(target, linkpath)
     }
     fn readlink(&mut self, rel: &str) -> io::Result<String> {
-        self.inner.readlink(rel)
+        match self.inner.stat(rel) {
+            None => Err(io::Error::from_raw_os_error(2)), // ENOENT
+            Some(a) if a.kind != NodeKind::Symlink => Err(io::Error::from_raw_os_error(22)), // EINVAL
+            Some(_) => self.inner.readlink(rel),
+        }
     }
     fn rename(&mut self, from: &str, to: &str) -> io::Result<()> {
         self.inner.rename(from, to)
@@ -162,5 +185,9 @@ mod tests {
         assert_eq!(fs.stat("f").unwrap().uid, 0);
         fs.set_owner("f", Some(33), Some(33)).unwrap();
         assert!(fs.set_owner("missing", Some(1), None).is_err());
+        fs.mkdir("d", 0o755).unwrap();
+        assert_eq!(fs.readlink("d").unwrap_err().raw_os_error(), Some(22));
+        fs.symlink("f", "l").unwrap();
+        assert_eq!(fs.readlink("l").unwrap(), "f");
     }
 }

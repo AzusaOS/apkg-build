@@ -152,7 +152,10 @@ impl Vm {
             })
             .mount(azusa::PKG_MAIN, move || {
                 let upper = OwnerMap::new(Passthrough::new(&pkg_main), uid, gid);
-                Box::new(Overlay::new(Box::new(az.pkg_fs()), Box::new(upper))) as Box<dyn MountFs>
+                Box::new(Overlay::new(
+                    Box::new(OwnerMap::readlink_fix(az.pkg_fs())),
+                    Box::new(upper),
+                )) as Box<dyn MountFs>
             });
         for m in &self.mounts {
             let host = m.host.clone();
