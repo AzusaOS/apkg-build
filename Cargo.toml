@@ -28,3 +28,8 @@ hex = "0.4"
 [profile.release]
 lto = "thin"
 codegen-units = 1
+
+# nixvm runs every guest syscall: unoptimized, builds crawl. Optimize the
+# dependencies even in dev builds.
+[profile.dev.package."*"]
+opt-level = 3

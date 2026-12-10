@@ -19,7 +19,7 @@ fn script_env(pkg: &Package, script: &Script, settings: &Settings, ncpus: usize)
         "HOME=/root".to_string(),
         "HOSTNAME=localhost".into(),
         "LC_ALL=C.utf8".into(),
-        "PATH=/usr/sbin:/usr/bin:/sbin:/bin".into(),
+        format!("PATH={GUEST_BUILD}/bin:/usr/sbin:/usr/bin:/sbin:/bin"),
         format!("NPROC={ncpus}"),
         format!("SOURCE_DATE_EPOCH={}", pkg.epoch_of(&script.path)),
     ];

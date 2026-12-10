@@ -53,6 +53,7 @@ impl Settings {
         for d in [&self.out_dir, &self.build_root] {
             fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
         }
+        ldconfig_stub(&self.build_root)?;
         let mounts = vec![
             // writable, but what a build writes there is dropped
             HostMount {
@@ -97,6 +98,22 @@ impl Settings {
         };
         under(GUEST_BUILD, &self.build_root).or_else(|| under(GUEST_OUT, &self.out_dir))
     }
+}
+
+/// A no-op `ldconfig` in `/build/bin`, first in the build's PATH (as the
+/// QEMU guest had). Installs run a bare `ldconfig`, and the guest's
+/// `/etc/ld.so.conf` names every package's library directory: it would
+/// fetch thousands of packages. Archiving runs glibc's by its full path.
+fn ldconfig_stub(build_root: &Path) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    let bin = build_root.join("bin");
+    let ldconfig = bin.join("ldconfig");
+    if ldconfig.exists() {
+        return Ok(());
+    }
+    fs::create_dir_all(&bin).map_err(|e| format!("{}: {e}", bin.display()))?;
+    fs::write(&ldconfig, "#!/bin/sh\nexit 0\n").map_err(|e| e.to_string())?;
+    fs::set_permissions(&ldconfig, fs::Permissions::from_mode(0o755)).map_err(|e| e.to_string())
 }
 
 /// `CHOST` and library suffix of an arch.
@@ -309,16 +326,6 @@ impl<'a> BuildEnv<'a> {
         util::remove_all(&base).map_err(|e| format!("{}: {e}", base.display()))?;
         for sub in ["work", "dist", "temp"] {
             fs::create_dir_all(base.join(sub)).map_err(|e| format!("{}: {e}", base.display()))?;
-        }
-        // the QEMU guest had a no-op ldconfig first in PATH; keep it
-        let bin = self.host(&format!("{GUEST_BUILD}/bin"));
-        let ldconfig = bin.join("ldconfig");
-        if !ldconfig.exists() {
-            use std::os::unix::fs::PermissionsExt;
-            fs::create_dir_all(&bin).map_err(|e| e.to_string())?;
-            fs::write(&ldconfig, "#!/bin/sh\nexit 0\n").map_err(|e| e.to_string())?;
-            fs::set_permissions(&ldconfig, fs::Permissions::from_mode(0o755))
-                .map_err(|e| e.to_string())?;
         }
         Ok(())
     }
