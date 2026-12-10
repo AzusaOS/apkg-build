@@ -54,9 +54,9 @@ dependencies = [
 
 [[package]]
 name = "apkg"
-version = "0.0.7"
+version = "0.0.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0a79aaf7358dcdce4dd150e3ff94a9d0f42a4127f56b17e5e44cd74f7b55af58"
+checksum = "16d3fe5165e4cc5e85c9ebb10de8df48b251b9d480204b532286a31fd8002119"
 dependencies = [
  "fstool",
  "purecrypto",
@@ -332,9 +332,9 @@ checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
 
 [[package]]
 name = "nixvm"
-version = "0.0.13"
+version = "0.0.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ab2bea9d14216be0fd5c4510cb04b8ec0e8a2ae59a517c2470d5b0f90f2a1402"
+checksum = "cc35464a0325074fc0cb4cd4053d08984f0dd04ba1a265b875aac01a5ece07bc"
 dependencies = [
  "apkg",
  "oscall",

@@ -25,7 +25,7 @@ cli = ["dep:clap"]
 # The build sandbox: an AzusaOS userland (signed packages at /pkg/main, a
 # root made by makeroot.sh) run by nixvm's syscall-level VM, in place of the
 # QEMU guest + SSH the Go version used.
-nixvm = { version = "0.0.13", default-features = false, features = ["apkg"] }
+nixvm = { version = "0.0.14", default-features = false, features = ["apkg"] }
 # HTTP(S) for source downloads and Repology; the same client nixvm/apkg use.
 rsurl = { version = "0.1.22", default-features = false, features = ["purecrypto-tls"] }
 clap = { version = "4", features = ["derive"], optional = true }

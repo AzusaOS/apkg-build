@@ -136,7 +136,7 @@ Each build gets a fresh nixvm sandbox:
 | Guest path | What it is |
 |------------|------------|
 | `/` | A writable root, initialized by Azusa's `makeroot.sh` (kept under `~/.cache/apkg-build/vm` during the build) |
-| `/pkg/main` | The signed Azusa package tree (cached in `~/.nixvm/apkg`), under a writable overlay |
+| `/pkg/main` | The signed Azusa package tree (cached in `~/.nixvm/apkg`), under a writable overlay; on an AzusaOS host, the host's own `/pkg/main` for its architecture (`NIXVM_HOST_PKG=0` to use the index instead) |
 | `/build` | The host build directory |
 | `/tmp/apkg` | The host output directory |
 | `/root/azusa-opensource-recipes` | The recipes repository (changes made there are discarded) |
@@ -331,15 +331,12 @@ Built packages are organized into subpackages:
 | `.fonts` | Font files |
 | `.mod.pyX.Y` | Python version-specific modules |
 
-## Known nixvm 0.0.13 Issues Worked Around
+## Architectures
 
-- `readlink` of a package directory under `/pkg/main` fails with `EIO`
-  instead of `EINVAL`, which breaks `realpath` (and gcc finding `cc1`): the
-  sandbox answers `EINVAL` itself.
-- `sendfile` and `copy_file_range` ignore `O_APPEND`, so `cat a >> b`
-  overwrote `b`: both are refused (`ENOSYS`) and tools fall back to
-  read/write.
-- 32-bit ARM (`arm`) has no nixvm guest, so it can't be built.
+amd64 and arm64 run on nixvm guests of their own (an arm64 guest on an x86-64
+host is emulated, and much slower). 32-bit ARM (`arm`) can't be built: nixvm
+0.0.14 runs 32-bit ARM programs, but the recipes' `common/arch.sh` doesn't
+know the architecture.
 
 ### 386
 
