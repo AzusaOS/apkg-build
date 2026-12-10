@@ -1,0 +1,410 @@
+//! Recipes: finding a package in the recipes repository, and reading what
+//! it holds — `build.toml` (+ `metadata.toml`) or `{name}-{version}.sh`
+//! scripts.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use serde::{Deserialize, Serialize};
+
+use crate::util::{compare_versions, glob_match};
+
+/// The build recipe file.
+pub const BUILD_TOML: &str = "build.toml";
+/// Downloaded files' sizes and hashes, maintained by the build.
+pub const METADATA_TOML: &str = "metadata.toml";
+
+/// Top-level directories of the recipes repo that aren't categories.
+pub const SKIP_DIRS: &[&str] = &["common", "azusa", "cross-arm64", "cross-mingw32"];
+
+/// `build.toml`.
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BuildConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub versions: Option<Versions>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub build: Vec<Instructions>,
+}
+
+/// `[versions]`: the versions that can be built.
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Versions {
+    #[serde(default)]
+    pub list: Vec<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub stable: String,
+}
+
+impl Versions {
+    /// The version built when none is asked for: the last of the list.
+    pub fn latest(&self) -> Option<&str> {
+        self.list.last().map(String::as_str)
+    }
+}
+
+/// One `[[build]]` entry: how to build the versions matching `version`.
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Instructions {
+    /// Glob the version must match (`*`, `1.*`).
+    pub version: String,
+    /// `KEY=value` assignments, in order (values are `$VAR`-expanded).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub env: Vec<String>,
+    /// Dependencies: `category/name[:version]`, or a pkg-config name.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub import: Vec<String>,
+    /// Source URLs; `URL -> name` saves under another name.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub source: Vec<String>,
+    /// Shell snippets printing more source URLs, one per line.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub source_script: Vec<String>,
+    /// Patches from the package's `files/`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub patches: Vec<String>,
+    /// `autoconf`, `cmake`, `meson`, `none`, or `auto`/empty to detect.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub engine: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub options: Vec<String>,
+    /// Extra arguments for the engine's configure step.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub arguments: Vec<String>,
+
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub configure_pre: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub configure_post: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub compile_pre: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub compile_post: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub install_pre: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub install_post: Vec<String>,
+
+    /// After archiving, load the packages into the sandbox's `/pkg/main`,
+    /// run `post_load`, and archive again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub archive_load: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub post_load: Vec<String>,
+}
+
+impl Instructions {
+    pub fn has_option(&self, opt: &str) -> bool {
+        self.options.iter().any(|o| o == opt)
+    }
+}
+
+impl BuildConfig {
+    /// The first `[[build]]` entry whose pattern matches `version`.
+    pub fn instructions_for(&self, version: &str) -> Option<&Instructions> {
+        self.build.iter().find(|i| glob_match(&i.version, version))
+    }
+}
+
+/// `metadata.toml`.
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Metadata {
+    #[serde(default)]
+    pub files: BTreeMap<String, FileInfo>,
+}
+
+/// A downloaded file's size, hashes and when it was first seen.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FileInfo {
+    pub size: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub added: Option<String>,
+    #[serde(default)]
+    pub hashes: BTreeMap<String, String>,
+}
+
+/// A package of the recipes repository.
+#[derive(Debug, Clone)]
+pub struct Package {
+    /// `category/name`.
+    pub full_name: String,
+    pub dir: PathBuf,
+}
+
+/// One `{name}-{version}.sh` build script.
+#[derive(Debug, Clone)]
+pub struct Script {
+    /// The version as named in the file, revision included (`1.2-r1`).
+    pub version: String,
+    pub path: PathBuf,
+}
+
+/// How a package is built.
+#[derive(Debug)]
+pub enum Recipe {
+    Toml(BuildConfig),
+    Script(Script),
+}
+
+impl Package {
+    /// Look `name` up in `repo`: `category/name`, or a bare name found in
+    /// exactly one category.
+    pub fn find(repo: &Path, name: &str) -> Result<Self, String> {
+        let name = name.trim_end_matches('/');
+        if name.contains('/') {
+            let dir = repo.join(name);
+            if dir.is_dir() {
+                return Ok(Self {
+                    full_name: name.to_string(),
+                    dir,
+                });
+            }
+            return Err(format!("not found: {name}"));
+        }
+        let mut found = Vec::new();
+        let cats = fs::read_dir(repo).map_err(|e| format!("failed to list categories: {e}"))?;
+        for cat in cats.flatten() {
+            let cat_name = cat.file_name().to_string_lossy().into_owned();
+            if cat_name.starts_with('.') {
+                continue;
+            }
+            if cat.path().join(name).is_dir() {
+                found.push(format!("{cat_name}/{name}"));
+            }
+        }
+        found.sort();
+        match found.len() {
+            0 => Err(format!("not found: {name}")),
+            1 => Ok(Self {
+                dir: repo.join(&found[0]),
+                full_name: found.remove(0),
+            }),
+            _ => Err(format!("found many options: {}", found.join(", "))),
+        }
+    }
+
+    pub fn category(&self) -> &str {
+        self.full_name.split_once('/').map_or("", |p| p.0)
+    }
+
+    pub fn name(&self) -> &str {
+        self.full_name
+            .split_once('/')
+            .map_or(&self.full_name, |p| p.1)
+    }
+
+    pub fn has_toml(&self) -> bool {
+        self.dir.join(BUILD_TOML).is_file()
+    }
+
+    /// The package's build scripts, oldest version first.
+    pub fn scripts(&self) -> Vec<Script> {
+        let prefix = format!("{}-", self.name());
+        let mut res: Vec<Script> = fs::read_dir(&self.dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| {
+                let n = e.file_name().into_string().ok()?;
+                let version = n.strip_prefix(&prefix)?.strip_suffix(".sh")?.to_string();
+                if version.is_empty() || !e.path().is_file() {
+                    return None;
+                }
+                Some(Script {
+                    version,
+                    path: e.path(),
+                })
+            })
+            .collect();
+        res.sort_by(|a, b| compare_versions(&a.version, &b.version));
+        res
+    }
+
+    /// The script building `version` (its version with or without the
+    /// `-rN` revision), or the newest one.
+    pub fn script(&self, version: Option<&str>) -> Option<Script> {
+        let scripts = self.scripts();
+        match version {
+            None => scripts.last().cloned(),
+            Some(v) => scripts
+                .iter()
+                .rev()
+                .find(|s| s.version == v || strip_revision(&s.version) == v)
+                .cloned(),
+        }
+    }
+
+    /// How to build the package: `build.toml` unless `prefer_script` (or
+    /// there is none), else the script for `version`.
+    pub fn recipe(&self, version: Option<&str>, prefer_script: bool) -> Result<Recipe, String> {
+        if self.has_toml() && !prefer_script {
+            return self.read_config().map(Recipe::Toml);
+        }
+        if let Some(s) = self.script(version) {
+            return Ok(Recipe::Script(s));
+        }
+        if self.has_toml() {
+            return self.read_config().map(Recipe::Toml);
+        }
+        match version {
+            Some(v) if !self.scripts().is_empty() => Err(format!(
+                "{}: no build script for version {v}",
+                self.full_name
+            )),
+            _ => Err(format!(
+                "{}: no {BUILD_TOML} and no build scripts",
+                self.full_name
+            )),
+        }
+    }
+
+    pub fn read_config(&self) -> Result<BuildConfig, String> {
+        let p = self.dir.join(BUILD_TOML);
+        let s = fs::read_to_string(&p).map_err(|e| format!("{}: {e}", p.display()))?;
+        toml::from_str(&s).map_err(|e| format!("{}: {e}", p.display()))
+    }
+
+    pub fn read_metadata(&self) -> Result<Metadata, String> {
+        let p = self.dir.join(METADATA_TOML);
+        match fs::read_to_string(&p) {
+            Ok(s) => toml::from_str(&s).map_err(|e| format!("{}: {e}", p.display())),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Metadata::default()),
+            Err(e) => Err(format!("{}: {e}", p.display())),
+        }
+    }
+
+    pub fn save_metadata(&self, meta: &Metadata) -> io::Result<()> {
+        let s = toml::to_string_pretty(meta).map_err(io::Error::other)?;
+        write_atomic(&self.dir.join(METADATA_TOML), s.as_bytes())
+    }
+
+    /// The newest version the package has: `build.toml`'s stable (or last)
+    /// version, else the newest script's (without revision).
+    pub fn current_version(&self) -> Option<String> {
+        if let Ok(c) = self.read_config()
+            && let Some(v) = c.versions
+        {
+            if !v.stable.is_empty() {
+                return Some(v.stable);
+            }
+            if let Some(l) = v.latest() {
+                return Some(l.to_string());
+            }
+        }
+        self.scripts()
+            .last()
+            .map(|s| strip_revision(&s.version).to_string())
+    }
+
+    /// `SOURCE_DATE_EPOCH` for a build from `file`: its last commit's time,
+    /// else its modification time.
+    pub fn epoch_of(&self, file: &Path) -> String {
+        let out = Command::new("git")
+            .args(["log", "-1", "--pretty=%ct", "--"])
+            .arg(file)
+            .current_dir(&self.dir)
+            .output();
+        if let Ok(o) = out
+            && o.status.success()
+        {
+            let s = String::from_utf8_lossy(&o.stdout).trim().to_string();
+            if !s.is_empty() {
+                return s;
+            }
+        }
+        fs::metadata(file)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or_else(|| "0".to_string(), |d| d.as_secs().to_string())
+    }
+}
+
+/// `1.2-r3` without its revision.
+pub fn strip_revision(v: &str) -> &str {
+    if let Some((base, rev)) = v.rsplit_once("-r")
+        && !rev.is_empty()
+        && rev.bytes().all(|b| b.is_ascii_digit())
+    {
+        return base;
+    }
+    v
+}
+
+/// Write `data` to `path` through a temporary file and a rename.
+pub fn write_atomic(path: &Path, data: &[u8]) -> io::Result<()> {
+    let tmp = path.with_extension("tmp~");
+    fs::write(&tmp, data)?;
+    fs::rename(&tmp, path)
+}
+
+/// Every `category/name` directory of the repo.
+pub fn all_packages(repo: &Path) -> Vec<Package> {
+    let mut res = Vec::new();
+    let Ok(cats) = fs::read_dir(repo) else {
+        return res;
+    };
+    for cat in cats.flatten() {
+        let cname = cat.file_name().to_string_lossy().into_owned();
+        if cname.starts_with('.') || SKIP_DIRS.contains(&cname.as_str()) || !cat.path().is_dir() {
+            continue;
+        }
+        let Ok(pkgs) = fs::read_dir(cat.path()) else {
+            continue;
+        };
+        for p in pkgs.flatten() {
+            let pname = p.file_name().to_string_lossy().into_owned();
+            if pname.starts_with('.') || !p.path().is_dir() {
+                continue;
+            }
+            res.push(Package {
+                full_name: format!("{cname}/{pname}"),
+                dir: p.path(),
+            });
+        }
+    }
+    res.sort_by(|a, b| a.full_name.cmp(&b.full_name));
+    res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_build_toml() {
+        let c: BuildConfig = toml::from_str(
+            r#"
+[versions]
+list = ["1.0", "1.2"]
+stable = "1.2"
+
+[[build]]
+version = "1.*"
+source = ["https://example.com/${P}.tar.gz"]
+engine = "autoconf"
+options = ["light"]
+"#,
+        )
+        .unwrap();
+        assert_eq!(c.versions.as_ref().unwrap().latest(), Some("1.2"));
+        let i = c.instructions_for("1.2").unwrap();
+        assert!(i.has_option("light"));
+        assert!(c.instructions_for("2.0").is_none());
+        assert!(toml::from_str::<BuildConfig>("bogus = 1").is_err());
+    }
+
+    #[test]
+    fn revisions() {
+        assert_eq!(strip_revision("1.2-r3"), "1.2");
+        assert_eq!(strip_revision("1.2-rc3"), "1.2-rc3");
+        assert_eq!(strip_revision("1.2"), "1.2");
+    }
+}

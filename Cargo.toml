@@ -1,0 +1,30 @@
+[package]
+name = "apkg-build"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT"
+repository = "https://github.com/AzusaOS/apkg-build"
+description = "Build AzusaOS packages from recipes (.sh scripts or build.toml) inside a nixvm sandbox"
+
+[dependencies]
+# The build sandbox: an AzusaOS userland (signed packages at /pkg/main, a
+# root made by makeroot.sh) run by nixvm's syscall-level VM, in place of the
+# QEMU guest + SSH the Go version used.
+nixvm = { version = "0.0.13", default-features = false, features = ["apkg"] }
+# HTTP(S) for source downloads and Repology; the same client nixvm/apkg use.
+rsurl = { version = "0.1.22", default-features = false, features = ["purecrypto-tls"] }
+clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.9"
+# Only to migrate the old build.yaml / metadata.yaml recipes to TOML.
+serde_yaml = "0.9"
+sha1 = "0.10"
+sha2 = "0.10"
+sha3 = "0.10"
+hex = "0.4"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

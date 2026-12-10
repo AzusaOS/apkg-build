@@ -1,0 +1,443 @@
+//! Small helpers shared by the rest of the crate: logging, `$VAR` expansion,
+//! glob matching, version ordering and file utilities.
+
+use std::cmp::Ordering;
+use std::collections::HashMap;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// `log.Printf`-style progress output on stderr, with a timestamp.
+#[macro_export]
+macro_rules! info {
+    ($($arg:tt)*) => {
+        eprintln!("{} {}", $crate::util::timestamp(), format_args!($($arg)*))
+    };
+}
+
+/// The current UTC time as `YYYY/MM/DD HH:MM:SS`.
+pub fn timestamp() -> String {
+    let (y, mo, d, h, mi, s) = civil_now();
+    format!("{y:04}/{mo:02}/{d:02} {h:02}:{mi:02}:{s:02}")
+}
+
+/// The current UTC time as RFC 3339 (`2024-01-02T03:04:05Z`).
+pub fn rfc3339_now() -> String {
+    let (y, mo, d, h, mi, s) = civil_now();
+    format!("{y:04}-{mo:02}-{d:02}T{h:02}:{mi:02}:{s:02}Z")
+}
+
+fn civil_now() -> (i64, u32, u32, u32, u32, u32) {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs()) as i64;
+    let days = secs.div_euclid(86400);
+    let rem = secs.rem_euclid(86400) as u32;
+    // Howard Hinnant's civil_from_days.
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    (y, m, d, rem / 3600, rem / 60 % 60, rem % 60)
+}
+
+/// Expand `$VAR`, `${VAR}`, `${VAR:-default}`, `${VAR-default}`,
+/// `${VAR:+alt}` and `${VAR+alt}` in `s` from `vars` (unset is empty), the
+/// subset of shell parameter expansion recipes use. `\$` is a literal `$`;
+/// quotes are kept as they are (the result is a value, not shell words).
+pub fn expand(s: &str, vars: &HashMap<String, String>) -> String {
+    let get = |k: &str| vars.get(k).map(String::as_str);
+    let mut out = String::with_capacity(s.len());
+    let chars: Vec<char> = s.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '\\' && chars.get(i + 1) == Some(&'$') {
+            out.push('$');
+            i += 2;
+            continue;
+        }
+        if c != '$' {
+            out.push(c);
+            i += 1;
+            continue;
+        }
+        match chars.get(i + 1) {
+            Some('{') => {
+                // find the matching brace, allowing nested ${...} in defaults
+                let mut depth = 1;
+                let mut j = i + 2;
+                while j < chars.len() {
+                    match chars[j] {
+                        '{' => depth += 1,
+                        '}' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                    j += 1;
+                }
+                if j >= chars.len() {
+                    // unterminated: keep literally
+                    out.extend(&chars[i..]);
+                    break;
+                }
+                let inner: String = chars[i + 2..j].iter().collect();
+                out.push_str(&expand_braced(&inner, vars, &get));
+                i = j + 1;
+            }
+            Some(&n) if n == '_' || n.is_ascii_alphabetic() => {
+                let mut j = i + 1;
+                while j < chars.len() && (chars[j] == '_' || chars[j].is_ascii_alphanumeric()) {
+                    j += 1;
+                }
+                let name: String = chars[i + 1..j].iter().collect();
+                out.push_str(get(&name).unwrap_or(""));
+                i = j;
+            }
+            _ => {
+                out.push('$');
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
+fn expand_braced<'a>(
+    inner: &str,
+    vars: &HashMap<String, String>,
+    get: &dyn Fn(&str) -> Option<&'a str>,
+) -> String {
+    let name_end = inner
+        .find(|c: char| !(c == '_' || c.is_ascii_alphanumeric()))
+        .unwrap_or(inner.len());
+    let (name, op) = inner.split_at(name_end);
+    let val = get(name);
+    let set_nonempty = val.is_some_and(|v| !v.is_empty());
+    if let Some(word) = op.strip_prefix(":-") {
+        return if set_nonempty {
+            val.unwrap().to_string()
+        } else {
+            expand(word, vars)
+        };
+    }
+    if let Some(word) = op.strip_prefix('-') {
+        return val.map_or_else(|| expand(word, vars), str::to_string);
+    }
+    if let Some(word) = op.strip_prefix(":+") {
+        return if set_nonempty {
+            expand(word, vars)
+        } else {
+            String::new()
+        };
+    }
+    if let Some(word) = op.strip_prefix('+') {
+        return if val.is_some() {
+            expand(word, vars)
+        } else {
+            String::new()
+        };
+    }
+    val.unwrap_or("").to_string()
+}
+
+/// Keep the entries of `items` that apply: `VAR:value?content` is `content`
+/// when `vars[VAR] == value` and dropped otherwise; anything else is kept.
+pub fn filter_conditionals(items: &[String], vars: &HashMap<String, String>) -> Vec<String> {
+    items
+        .iter()
+        .filter_map(|item| {
+            let Some((cond, content)) = item.split_once('?') else {
+                return Some(item.clone());
+            };
+            let Some((name, value)) = cond.split_once(':') else {
+                return Some(item.clone());
+            };
+            // a name must look like a variable and the value like a word,
+            // or this is no conditional (`https://host/x?a=b` has a ':'
+            // before its '?')
+            let token = |s: &str, extra: &str| {
+                s.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || extra.contains(c))
+            };
+            if name.is_empty() || !token(name, "_") || !token(value, "_.-+") {
+                return Some(item.clone());
+            }
+            (vars.get(name).map_or("", String::as_str) == value).then(|| content.to_string())
+        })
+        .collect()
+}
+
+/// Shell-style glob match of a whole string (`*`, `?`, `[...]`, `[!...]`),
+/// as Go's `path.Match` without the special meaning of `/`.
+pub fn glob_match(pattern: &str, s: &str) -> bool {
+    fn class(p: &[char], c: char) -> Option<(bool, usize)> {
+        // p starts after '['; returns (matched, length consumed incl. ']')
+        let mut i = 0;
+        let negate = matches!(p.first(), Some('!' | '^'));
+        if negate {
+            i += 1;
+        }
+        let mut matched = false;
+        let start = i;
+        while i < p.len() {
+            if p[i] == ']' && i > start {
+                return Some((matched != negate, i + 1));
+            }
+            if i + 2 < p.len() && p[i + 1] == '-' && p[i + 2] != ']' {
+                if p[i] <= c && c <= p[i + 2] {
+                    matched = true;
+                }
+                i += 3;
+            } else {
+                if p[i] == c {
+                    matched = true;
+                }
+                i += 1;
+            }
+        }
+        None
+    }
+    fn go(p: &[char], s: &[char]) -> bool {
+        match p.first() {
+            None => s.is_empty(),
+            Some('*') => (0..=s.len()).any(|k| go(&p[1..], &s[k..])),
+            Some('?') => !s.is_empty() && go(&p[1..], &s[1..]),
+            Some('[') => match (s.first(), class(&p[1..], *s.first().unwrap_or(&'\0'))) {
+                (Some(_), Some((true, n))) => go(&p[1 + n..], &s[1..]),
+                (Some(_), Some((false, _))) | (None, _) => false,
+                (Some(&c), None) => c == '[' && go(&p[1..], &s[1..]),
+            },
+            Some('\\') if p.len() > 1 => s.first() == Some(&p[1]) && go(&p[2..], &s[1..]),
+            Some(&c) => s.first() == Some(&c) && go(&p[1..], &s[1..]),
+        }
+    }
+    let p: Vec<char> = pattern.chars().collect();
+    let s: Vec<char> = s.chars().collect();
+    go(&p, &s)
+}
+
+/// Split a version into components on `.`, `-`, `_` and digit/letter
+/// transitions (`3p9` is `3`, `p`, `9`).
+pub fn split_version(v: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut cur = String::new();
+    let mut last_digit: Option<bool> = None;
+    for ch in v.chars() {
+        if matches!(ch, '.' | '-' | '_') {
+            if !cur.is_empty() {
+                parts.push(std::mem::take(&mut cur));
+            }
+            last_digit = None;
+            continue;
+        }
+        let d = ch.is_ascii_digit();
+        if last_digit.is_some_and(|l| l != d) && !cur.is_empty() {
+            parts.push(std::mem::take(&mut cur));
+        }
+        cur.push(ch);
+        last_digit = Some(d);
+    }
+    if !cur.is_empty() {
+        parts.push(cur);
+    }
+    parts
+}
+
+/// Compare two versions component by component: numerically where both
+/// components are numbers, as strings otherwise.
+pub fn compare_versions(a: &str, b: &str) -> Ordering {
+    let pa = split_version(a);
+    let pb = split_version(b);
+    for i in 0..pa.len().max(pb.len()) {
+        let va = pa.get(i).map_or("", String::as_str);
+        let vb = pb.get(i).map_or("", String::as_str);
+        let ord = match (va.parse::<u64>(), vb.parse::<u64>()) {
+            (Ok(na), Ok(nb)) => na.cmp(&nb),
+            _ => va.cmp(vb),
+        };
+        if ord != Ordering::Equal {
+            return ord;
+        }
+    }
+    Ordering::Equal
+}
+
+/// Single-quote `s` for a POSIX shell.
+pub fn shell_quote(s: &str) -> String {
+    if !s.is_empty()
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-_./=:,+@%".contains(c))
+    {
+        return s.to_string();
+    }
+    format!("'{}'", s.replace('\'', "'\"'\"'"))
+}
+
+/// Files under `dir` (recursively, not following symlinks) whose base name
+/// matches one of `patterns`, as paths relative to `dir`. Only regular files.
+pub fn find_files(dir: &Path, patterns: &[&str]) -> Vec<PathBuf> {
+    let mut res = Vec::new();
+    walk(dir, &mut |p, ft| {
+        if !ft.is_file() {
+            return;
+        }
+        let base = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if patterns.iter().any(|pat| glob_match(pat, base))
+            && let Ok(rel) = p.strip_prefix(dir)
+        {
+            res.push(rel.to_path_buf());
+        }
+    });
+    res.sort();
+    res
+}
+
+/// Visit every entry under `dir` (not `dir` itself), depth first, without
+/// following symlinks.
+pub fn walk(dir: &Path, f: &mut dyn FnMut(&Path, fs::FileType)) {
+    let Ok(rd) = fs::read_dir(dir) else { return };
+    let mut entries: Vec<_> = rd.flatten().collect();
+    entries.sort_by_key(fs::DirEntry::file_name);
+    for e in entries {
+        let Ok(ft) = e.file_type() else { continue };
+        let p = e.path();
+        f(&p, ft);
+        if ft.is_dir() {
+            walk(&p, f);
+        }
+    }
+}
+
+/// `path` exists, without following a final symlink.
+pub fn lexists(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok()
+}
+
+/// `path` is a real directory, not a symlink to one.
+pub fn is_real_dir(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| m.is_dir())
+}
+
+/// Remove `path` and everything under it; missing is fine. Directories
+/// without write permission (as some builds leave) are made writable first.
+pub fn remove_all(path: &Path) -> io::Result<()> {
+    match fs::remove_dir_all(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(_) => {
+            use std::os::unix::fs::PermissionsExt;
+            walk(path, &mut |p, ft| {
+                if ft.is_dir() {
+                    let _ = fs::set_permissions(p, fs::Permissions::from_mode(0o755));
+                }
+            });
+            let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o755));
+            match fs::remove_dir_all(path) {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+                _ => Ok(()),
+            }
+        }
+    }
+}
+
+/// Copy `src` to `tgt`, hardlinking when both are on the same filesystem.
+pub fn clone_file(src: &Path, tgt: &Path) -> io::Result<()> {
+    if src == tgt {
+        return Ok(());
+    }
+    let _ = fs::remove_file(tgt);
+    if fs::hard_link(src, tgt).is_ok() {
+        return Ok(());
+    }
+    fs::copy(src, tgt).map(|_| ())
+}
+
+/// Strip the trailing `.os.arch` of a package version (`3.10.2.linux.amd64`).
+pub fn trim_os_arch(v: &str) -> &str {
+    let v = v.rsplit_once('.').map_or(v, |p| p.0);
+    v.rsplit_once('.').map_or(v, |p| p.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn vars(kv: &[(&str, &str)]) -> HashMap<String, String> {
+        kv.iter()
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn expands_variables() {
+        let v = vars(&[("PN", "zlib"), ("PV", "1.3"), ("E", "")]);
+        assert_eq!(expand("${PN}-${PV}.tar.gz", &v), "zlib-1.3.tar.gz");
+        assert_eq!(expand("$PN/$PV", &v), "zlib/1.3");
+        assert_eq!(expand("${X:-a${PN}}", &v), "azlib");
+        assert_eq!(expand("${E:-d}|${E-d}|${E:+y}|${E+y}", &v), "d|||y");
+        assert_eq!(expand("\\$PN $ 5$", &v), "$PN $ 5$");
+        assert_eq!(expand("$UNSET.", &v), ".");
+    }
+
+    #[test]
+    fn conditionals() {
+        let v = vars(&[("ARCH", "amd64")]);
+        let items: Vec<String> = [
+            "ARCH:amd64?yes",
+            "ARCH:arm64?no",
+            "plain",
+            "https://x/y?a=b",
+            "foo?bar",
+        ]
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+        assert_eq!(
+            filter_conditionals(&items, &v),
+            ["yes", "plain", "https://x/y?a=b", "foo?bar"]
+        );
+    }
+
+    #[test]
+    fn globs() {
+        assert!(glob_match("*.tar.*", "a-1.tar.gz"));
+        assert!(glob_match("1.*", "1.2.3"));
+        assert!(!glob_match("1.*", "2.1"));
+        assert!(glob_match("*", "anything"));
+        assert!(glob_match("[0-9].x", "5.x"));
+        assert!(!glob_match("[!0-9].x", "5.x"));
+        assert!(glob_match("config.su?", "config.sub"));
+    }
+
+    #[test]
+    fn versions() {
+        assert_eq!(compare_versions("1.10", "1.9"), Ordering::Greater);
+        assert_eq!(compare_versions("1.2.13", "1.2.13"), Ordering::Equal);
+        assert_eq!(compare_versions("3p9", "3p10"), Ordering::Less);
+        assert_eq!(compare_versions("1.0", "1.0.1"), Ordering::Less);
+        assert_eq!(split_version("1.2-rc3"), ["1", "2", "rc", "3"]);
+    }
+
+    #[test]
+    fn quoting() {
+        assert_eq!(shell_quote("abc"), "abc");
+        assert_eq!(shell_quote(""), "''");
+        assert_eq!(shell_quote("a b'c"), "'a b'\"'\"'c'");
+    }
+
+    #[test]
+    fn os_arch() {
+        assert_eq!(trim_os_arch("3.10.2.linux.amd64"), "3.10.2");
+    }
+}
