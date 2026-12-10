@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.1](https://github.com/AzusaOS/apkg-build/compare/v0.2.0...v0.2.1) - 2026-12-10
+
+### Other
+
+- Release binaries for i686 and armv7 too
+- build against unsigned packages not released yet
+
 ## [0.2.0](https://github.com/AzusaOS/apkg-build/compare/v0.1.0...v0.2.0) - 2026-12-10
 
 ### Other
