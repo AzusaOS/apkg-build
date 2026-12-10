@@ -19,7 +19,7 @@ signed Azusa packages, fetched on demand.
 - **Sandboxed**: every command runs in nixvm, against the signed package tree
   at `/pkg/main`; the host is only touched through the build, output and
   cache directories
-- **Cross-architecture**: amd64 and arm64 guests (`--arch`)
+- **Cross-architecture**: amd64, arm64 and 386 guests (`--arch`)
 - **Reproducible builds**: `SOURCE_DATE_EPOCH` from the recipe's last commit,
   deterministic archives, root-owned packages
 - **Checked downloads**: sizes and SHA-1/SHA-256/SHA3-256 kept in
@@ -59,7 +59,7 @@ Build options:
 | Option | Description |
 |--------|-------------|
 | `-V`, `--pkg-version` | Version to build (default: the latest) |
-| `--arch` | `amd64` or `arm64` (default: the host's) |
+| `--arch` | `amd64`, `arm64` or `386` (default: the host's) |
 | `--script` | Build from the `.sh` script even when there is a `build.toml` |
 | `--keep` | Keep the build directory afterwards (it is always kept on failure) |
 | `--offline` | Use only cached packages and downloads |
@@ -270,7 +270,7 @@ Available to `build.toml` expansion and hooks:
 | `$T` | Temporary build directory |
 | `$FILESDIR` | The package's `files/` directory |
 | `$CHOST` | Target host triplet (e.g., `x86_64-pc-linux-gnu`) |
-| `$ARCH` | Target architecture (`amd64`, `arm64`) |
+| `$ARCH` | Target architecture (`amd64`, `arm64`, `386`) |
 | `$OS` | `linux` |
 | `$BITS` | `64` or `32` |
 | `$LIBSUFFIX` | Library suffix (`64` for amd64, empty otherwise) |
@@ -300,7 +300,15 @@ Built packages are organized into subpackages:
 - `sendfile` and `copy_file_range` ignore `O_APPEND`, so `cat a >> b`
   overwrote `b`: both are refused (`ENOSYS`) and tools fall back to
   read/write.
-- `x86` (386) guests aren't supported.
+- 32-bit ARM (`arm`) has no nixvm guest, so it can't be built.
+
+### 386
+
+nixvm has no i386 guest. A 386 build runs on an x86-64 guest whose root
+and `/pkg/main` come from the `linux.386` packages: everything runs as i386
+programs through nixvm's ia32 compatibility layer. Every command runs under
+`setarch i686`, so `uname -m` says `i686`, as `common/arch.sh` and
+`config.guess` expect.
 
 ## License
 

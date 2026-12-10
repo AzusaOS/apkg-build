@@ -46,9 +46,6 @@ pub fn build(
         .to_string_lossy()
         .into_owned();
     info!("Building {} {} from {file}", pkg.full_name, script.version);
-    if settings.arch == "386" {
-        return Err("arch 386 is not supported by the nixvm sandbox".into());
-    }
     let vm = settings.vm(
         repo,
         &format!("{}.{}-{}", pkg.category(), pkg.name(), script.version),

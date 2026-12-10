@@ -48,8 +48,8 @@ pub struct Settings {
 impl Settings {
     /// The sandbox for building `pkg`, its state under the cache directory.
     pub fn vm(&self, repo: &Path, pkg_tag: &str) -> Result<Vm, String> {
-        let arch = crate::vm::arch_of(&self.arch)?;
-        let az = crate::vm::open_db(arch, self.offline)?;
+        let target = crate::vm::arch_of(&self.arch)?;
+        let az = crate::vm::open_db(target, self.offline)?;
         for d in [&self.out_dir, &self.build_root] {
             fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
         }
@@ -79,7 +79,7 @@ impl Settings {
             .cache_dir
             .join("vm")
             .join(format!("{pkg_tag}.{}", self.arch));
-        let mut vm = Vm::new(az, &state, mounts)?;
+        let mut vm = Vm::new(az, target.platform, &state, mounts)?;
         if let Some(j) = self.jobs {
             vm.set_ncpus(j);
         }

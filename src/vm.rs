@@ -49,6 +49,7 @@ pub enum Output<'a> {
 #[derive(Debug)]
 pub struct Vm {
     az: Azusa,
+    platform: &'static str,
     state: PathBuf,
     mounts: Vec<HostMount>,
     ncpus: usize,
@@ -57,14 +58,25 @@ pub struct Vm {
     gid: u32,
 }
 
-/// The guest architecture of an Azusa arch name.
-pub fn arch_of(name: &str) -> Result<Arch, String> {
-    match name {
-        "amd64" | "x86_64" => Ok(Arch::X86_64),
-        "arm64" | "aarch64" => Ok(Arch::Aarch64),
-        "386" => Err("arch 386 is not supported by the nixvm sandbox".into()),
-        _ => Err(format!("unsupported arch: {name}")),
-    }
+/// What a build for an Azusa arch runs on: the guest CPU nixvm emulates and
+/// the package platform `/pkg/main` (and the root) is made of.
+#[derive(Debug, Clone, Copy)]
+pub struct Target {
+    pub cpu: Arch,
+    pub platform: &'static str,
+}
+
+/// The target of an Azusa arch name. i386 runs as i386 programs in an
+/// x86-64 guest (nixvm's ia32 compat layer); 32-bit ARM has no nixvm guest.
+pub fn arch_of(name: &str) -> Result<Target, String> {
+    let (cpu, platform) = match name {
+        "amd64" | "x86_64" => (Arch::X86_64, "linux.amd64"),
+        "arm64" | "aarch64" => (Arch::Aarch64, "linux.arm64"),
+        "386" => (Arch::X86_64, "linux.386"),
+        "arm" => return Err("arch arm (32-bit) is not supported by nixvm".into()),
+        _ => return Err(format!("unsupported arch: {name}")),
+    };
+    Ok(Target { cpu, platform })
 }
 
 /// The host's architecture, as Azusa names it.
@@ -76,22 +88,40 @@ pub fn host_arch() -> &'static str {
     }
 }
 
-/// Open the AzusaOS package database for `arch`.
-pub fn open_db(arch: Arch, offline: bool) -> Result<Azusa, String> {
-    azusa::apkg::set_quiet(std::env::var_os("APKG_BUILD_APKG_LOG").is_none());
-    let opts = azusa::OpenOptions {
-        arch,
-        offline,
-        ..azusa::OpenOptions::default()
-    };
-    azusa::open_with(&azusa::default_cache_dir(), &opts)
-        .map_err(|e| format!("failed to open the AzusaOS package database: {e}"))
+/// Open the AzusaOS package database for `target`.
+pub fn open_db(target: Target, offline: bool) -> Result<Azusa, String> {
+    use azusa::apkg;
+    apkg::set_quiet(std::env::var_os("APKG_BUILD_APKG_LOG").is_none());
+    let err = |e: apkg::Error| format!("failed to open the AzusaOS package database: {e}");
+    if target.platform == azusa::platform(target.cpu) {
+        let opts = azusa::OpenOptions {
+            arch: target.cpu,
+            offline,
+            ..azusa::OpenOptions::default()
+        };
+        return azusa::open_with(&azusa::default_cache_dir(), &opts).map_err(err);
+    }
+    // A platform nixvm has no guest of its own for: opened as open_with
+    // does, run on `target.cpu`.
+    let mut cfg = apkg::Config::new(azusa::DATABASE, azusa::default_cache_dir());
+    cfg.archos = apkg::ArchOs::parse(target.platform).expect("a valid platform");
+    cfg.offline = offline;
+    let db = apkg::Db::open(cfg).map_err(err)?;
+    if !offline {
+        let _ = db.update();
+    }
+    Ok(Azusa::from_db_for(db, target.cpu))
 }
 
 impl Vm {
     /// A sandbox whose state (root and `/pkg/main` changes) lives in `state`,
     /// emptied first.
-    pub fn new(az: Azusa, state: &Path, mounts: Vec<HostMount>) -> Result<Self, String> {
+    pub fn new(
+        az: Azusa,
+        platform: &'static str,
+        state: &Path,
+        mounts: Vec<HostMount>,
+    ) -> Result<Self, String> {
         crate::util::remove_all(state).map_err(|e| format!("{}: {e}", state.display()))?;
         for sub in ["root", "pkg-main"] {
             std::fs::create_dir_all(state.join(sub))
@@ -102,6 +132,7 @@ impl Vm {
         let md = std::fs::metadata(state).map_err(|e| e.to_string())?;
         Ok(Self {
             az,
+            platform,
             state: state.to_path_buf(),
             mounts,
             ncpus: std::thread::available_parallelism().map_or(1, usize::from),
@@ -181,7 +212,32 @@ impl Vm {
         if let Some(m) = self.mem_bytes {
             b = b.mem_bytes(m);
         }
-        b.cwd(cwd).command(self.az.pid1(argv))
+        b.cwd(cwd).command(self.pid1(argv))
+    }
+
+    /// PID 1's argv: nixvm's, for a root of `self.platform`'s packages.
+    fn pid1(&self, mut argv: Vec<String>) -> Vec<String> {
+        if self.platform == "linux.386" {
+            // An i686 machine to uname -m, config.guess and common/arch.sh.
+            argv.splice(0..0, ["/usr/bin/setarch".to_string(), "i686".into()]);
+        }
+        let mut pid1 = self.az.pid1(argv);
+        let native = azusa::platform(self.az.arch());
+        if self.platform != native {
+            // makeroot.sh (the amd64 one: see azusa::MAKEROOT_AMD64) with
+            // the platform swapped, run by the platform's own busybox.
+            pid1[0] = pid1[0].replace(native, self.platform);
+            pid1[3] = pid1[3].replace(
+                &format!("sh {}", azusa::MAKEROOT),
+                &format!(
+                    "sed s/{native}/{}/g {} >/tmp/.makeroot.sh && sh /tmp/.makeroot.sh",
+                    self.platform,
+                    azusa::MAKEROOT_AMD64.replace(".linux.amd64", &format!(".{native}"))
+                ),
+            );
+            pid1[4] = pid1[4].replace(native, self.platform);
+        }
+        pid1
     }
 
     /// Run `argv` in `cwd` with exactly the environment `env` (`KEY=VALUE`).
