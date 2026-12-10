@@ -118,6 +118,12 @@ fn expand_braced<'a>(
     vars: &HashMap<String, String>,
     get: &dyn Fn(&str) -> Option<&'a str>,
 ) -> String {
+    if let Some(n) = inner.strip_prefix('#')
+        && !n.is_empty()
+        && n.chars().all(|c| c == '_' || c.is_ascii_alphanumeric())
+    {
+        return get(n).map_or(0, |v| v.chars().count()).to_string();
+    }
     let name_end = inner
         .find(|c: char| !(c == '_' || c.is_ascii_alphanumeric()))
         .unwrap_or(inner.len());
@@ -148,7 +154,88 @@ fn expand_braced<'a>(
             String::new()
         };
     }
-    val.unwrap_or("").to_string()
+    let val = val.unwrap_or("");
+    if let Some(pat) = op.strip_prefix("##") {
+        return strip_prefix_glob(val, &expand(pat, vars), true);
+    }
+    if let Some(pat) = op.strip_prefix('#') {
+        return strip_prefix_glob(val, &expand(pat, vars), false);
+    }
+    if let Some(pat) = op.strip_prefix("%%") {
+        return strip_suffix_glob(val, &expand(pat, vars), true);
+    }
+    if let Some(pat) = op.strip_prefix('%') {
+        return strip_suffix_glob(val, &expand(pat, vars), false);
+    }
+    if let Some(rest) = op.strip_prefix('/') {
+        let (all, rest) = match rest.strip_prefix('/') {
+            Some(r) => (true, r),
+            None => (false, rest),
+        };
+        let (pat, rep) = rest.split_once('/').unwrap_or((rest, ""));
+        return replace_glob(val, &expand(pat, vars), &expand(rep, vars), all);
+    }
+    val.to_string()
+}
+
+/// `${v#pat}` / `${v##pat}`: `v` without its shortest / longest prefix
+/// matching `pat`.
+fn strip_prefix_glob(v: &str, pat: &str, longest: bool) -> String {
+    let idx: Vec<usize> = v.char_indices().map(|(i, _)| i).chain([v.len()]).collect();
+    let mut order: Vec<usize> = idx.clone();
+    if longest {
+        order.reverse();
+    }
+    order
+        .into_iter()
+        .find(|&k| glob_match(pat, &v[..k]))
+        .map_or_else(|| v.to_string(), |k| v[k..].to_string())
+}
+
+/// `${v%pat}` / `${v%%pat}`: `v` without its shortest / longest suffix
+/// matching `pat`.
+fn strip_suffix_glob(v: &str, pat: &str, longest: bool) -> String {
+    let mut order: Vec<usize> = v.char_indices().map(|(i, _)| i).chain([v.len()]).collect();
+    if !longest {
+        order.reverse();
+    }
+    order
+        .into_iter()
+        .find(|&k| glob_match(pat, &v[k..]))
+        .map_or_else(|| v.to_string(), |k| v[..k].to_string())
+}
+
+/// `${v/pat/rep}` (first match) / `${v//pat/rep}` (all), longest matches.
+fn replace_glob(v: &str, pat: &str, rep: &str, all: bool) -> String {
+    if pat.is_empty() {
+        return v.to_string();
+    }
+    let idx: Vec<usize> = v.char_indices().map(|(i, _)| i).chain([v.len()]).collect();
+    let mut out = String::new();
+    let mut i = 0; // index into idx
+    let mut done = false;
+    while i < idx.len() - 1 {
+        let start = idx[i];
+        let m = if done {
+            None
+        } else {
+            (i + 1..idx.len())
+                .rev()
+                .find(|&j| glob_match(pat, &v[start..idx[j]]))
+        };
+        match m {
+            Some(j) => {
+                out.push_str(rep);
+                i = j;
+                done = !all;
+            }
+            None => {
+                out.push_str(&v[start..idx[i + 1]]);
+                i += 1;
+            }
+        }
+    }
+    out
 }
 
 /// Keep the entries of `items` that apply: `VAR:value?content` is `content`
@@ -388,6 +475,17 @@ mod tests {
         assert_eq!(expand("${E:-d}|${E-d}|${E:+y}|${E+y}", &v), "d|||y");
         assert_eq!(expand("\\$PN $ 5$", &v), "$PN $ 5$");
         assert_eq!(expand("$UNSET.", &v), ".");
+        let v = vars(&[("PV", "2.36.1"), ("P", "foo-bar-1"), ("Q", "9.2.p3")]);
+        assert_eq!(expand("${PV%.*}", &v), "2.36");
+        assert_eq!(expand("${PV%%.*}", &v), "2");
+        assert_eq!(expand("${PV#*.}", &v), "36.1");
+        assert_eq!(expand("${PV##*.}", &v), "1");
+        assert_eq!(expand("${Q##*.p}|${Q%%.p*}", &v), "3|9.2");
+        assert_eq!(
+            expand("${P/-/_}|${P//-/_}|${PV//./-}|${P/-}", &v),
+            "foo_bar-1|foo_bar_1|2-36-1|foobar-1"
+        );
+        assert_eq!(expand("${#PV}", &v), "6");
     }
 
     #[test]
