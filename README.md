@@ -1,147 +1,198 @@
 # apkg-build
 
-A package build system for [Azusa OS](https://github.com/AzusaOS). This tool automates the process of downloading, building, and packaging software into SquashFS archives for the Azusa package management system.
+A package build system for [Azusa OS](https://github.com/AzusaOS). It builds
+software from the [azusa-opensource-recipes](https://github.com/AzusaOS/azusa-opensource-recipes)
+repository into SquashFS packages for the Azusa package manager.
+
+Builds run in an AzusaOS userland provided by [nixvm](https://crates.io/crates/nixvm):
+a VM-style sandbox that runs real Linux binaries by emulating Linux syscalls
+(KVM-accelerated on x86-64 Linux, a software CPU elsewhere). There is no QEMU,
+no guest kernel, no root, and no prebuilt image: the root is assembled from
+signed Azusa packages, fetched on demand.
 
 ## Features
 
-- **Multiple build engines**: Supports autoconf, CMake, Meson, and custom build scripts
-- **Automatic engine detection**: Detects the appropriate build system from source files
-- **Cross-architecture builds**: Build packages for amd64, 386, and arm64 via QEMU
-- **Reproducible builds**: Uses `SOURCE_DATE_EPOCH` and deterministic archive options
-- **Smart caching**: Downloads are cached locally and mirrored to S3
-- **Automatic organization**: Separates output into core, libs, dev, doc, and fonts subpackages
+- **Two recipe kinds**: `.sh` build scripts, run as they are, and declarative
+  `build.toml` recipes
+- **Build engines** for `build.toml`: autoconf, CMake, Meson, or custom hooks,
+  detected automatically when not given
+- **Sandboxed**: every command runs in nixvm, against the signed package tree
+  at `/pkg/main`; the host is only touched through the build, output and
+  cache directories
+- **Cross-architecture**: amd64 and arm64 guests (`--arch`)
+- **Reproducible builds**: `SOURCE_DATE_EPOCH` from the recipe's last commit,
+  deterministic archives, root-owned packages
+- **Checked downloads**: sizes and SHA-1/SHA-256/SHA3-256 kept in
+  `metadata.toml`; sources come from the Azusa source cache first
+- **Automatic organization** into core, libs, dev, doc, fonts and module
+  sub-packages
 
 ## Installation
 
+Requires Rust 1.95 or newer.
+
 ```bash
-go build -o apkg-build .
+cargo install --path .
+# or: cargo build --release   (target/release/apkg-build)
 ```
+
+Build in release mode for real use: the whole syscall layer is in-process, and
+an unoptimized build is several times slower.
 
 ## Usage
 
 ```bash
-# Update the recipe repository
-apkg-build update
-
-# Build a package by name
-apkg-build build zlib
-
-# Build a package by category/name
-apkg-build build sys-libs/zlib
-
-# Build a specific version
-apkg-build -version 1.2.13 build sys-libs/zlib
-
-# Build for a different architecture
-apkg-build -arch arm64 build sys-libs/zlib
+apkg-build update                         # git pull the recipes repository
+apkg-build build zlib                     # by name...
+apkg-build build sys-libs/zlib            # ...or category/name
+apkg-build build -V 1.2.13 sys-libs/zlib  # a specific version
+apkg-build build --arch arm64 sys-libs/zlib
+apkg-build build --script sys-libs/zlib   # use the .sh even if there's a build.toml
+apkg-build shell sys-libs/zlib            # interactive shell in the build sandbox
+apkg-build outdated sys-libs/ jq          # compare with upstream (Repology)
+apkg-build convert sys-apps/sed           # draft a build.toml from the .sh scripts
+apkg-build migrate                        # build.yaml/metadata.yaml -> TOML, every package
 ```
+
+Build options:
+
+| Option | Description |
+|--------|-------------|
+| `-V`, `--pkg-version` | Version to build (default: the latest) |
+| `--arch` | `amd64` or `arm64` (default: the host's) |
+| `--script` | Build from the `.sh` script even when there is a `build.toml` |
+| `--keep` | Keep the build directory afterwards (it is always kept on failure) |
+| `--offline` | Use only cached packages and downloads |
+| `-j`, `--jobs` | Guest CPUs (default: all) |
+| `--mem` | Guest memory ceiling in GiB |
+| `--debug` | Scripts: open a shell in the sandbox when the build fails (`DEBUG=1`) |
+| `--out-dir` | Where packages go (`$APKG_OUT`, default `/tmp/apkg`) |
+| `--build-dir` | Host directory used as `/build` (`$APKG_BUILD_DIR`, default `/build` if writable, else `~/.cache/apkg-build/build`) |
+
+Running as root also copies packages to `/var/lib/apkg/unsigned/`, for a local
+apkg daemon to load.
 
 ## Recipe Repository
 
-apkg-build uses recipes from the [azusa-opensource-recipes](https://github.com/AzusaOS/azusa-opensource-recipes) repository. The repository is automatically cloned to one of these locations:
+The repository is used from `$APKG_RECIPES`, `~/apkg-recipes` or
+`~/projects/apkg-recipes`, and otherwise cloned to `~/.cache/apkg-recipes`.
 
-- `$HOME/apkg-recipes`
-- `$HOME/projects/apkg-recipes`
-- `$HOME/.cache/apkg-recipes`
-- `/tmp/apkg-recipes`
-
-## Package Structure
-
-Each package recipe is a directory containing:
+Each package is a directory:
 
 ```
 category/package-name/
-├── build.yaml      # Build configuration
-├── metadata.yaml   # File hashes (auto-generated)
-├── azusa.yaml      # Optional package metadata
-└── files/          # Patches and additional files
-    └── *.patch
+├── build.toml       # declarative recipe, or...
+├── name-1.2.3.sh    # ...build scripts, one per version
+├── metadata.toml    # download sizes & hashes (maintained by builds)
+├── azusa.yaml       # optional package metadata
+└── files/           # patches and other files
 ```
 
-## build.yaml Format
+When a package has both, `build.toml` is used unless `--script` is given.
 
-```yaml
-versions:
-  list:
-    - "1.0.0"
-    - "1.1.0"
-    - "1.2.0"
-  stable: "1.2.0"
+## The Build Sandbox
 
-build:
-  - version: "1.*"              # Version pattern (glob)
-    source:
-      - "https://example.com/pkg-1.2.0.tar.gz"
-      - "https://example.com/extra.zip -> extra.zip"  # Rename syntax
+Each build gets a fresh nixvm sandbox:
 
-    patches:
-      - "001-fix-build.patch"   # From files/ directory
+| Guest path | What it is |
+|------------|------------|
+| `/` | A writable root, initialized by Azusa's `makeroot.sh` (kept under `~/.cache/apkg-build/vm` during the build) |
+| `/pkg/main` | The signed Azusa package tree (cached in `~/.nixvm/apkg`), under a writable overlay |
+| `/build` | The host build directory |
+| `/tmp/apkg` | The host output directory |
+| `/root/azusa-opensource-recipes` | The recipes repository (changes made there are discarded) |
 
-    engine: "autoconf"          # autoconf, cmake, meson, none, or auto
+Host files show as owned by root in the guest, so packages never carry the
+invoking user's uid. The guest has network access; `/build/bin` (first in
+`PATH`) holds a no-op `ldconfig`, as installs that run one would otherwise
+walk every package's libraries.
 
-    options:
-      - autoreconf              # Run autoreconf -fi
-      - light                   # Skip standard configure flags
-      - build_in_tree           # Build in source directory
+## build.toml Format
 
-    arguments:
-      - "--enable-shared"
-      - "--disable-static"
+```toml
+[versions]
+list = ["1.0.0", "1.1.0", "1.2.0"]
+stable = "1.2.0"
 
-    env:
-      - "CFLAGS=-O2"
-      - "S=${WORKDIR}/custom-dir"  # Override source directory
+[[build]]
+version = "1.*"                 # glob; the first matching entry is used
+source = [
+  "https://example.com/pkg-${PV}.tar.gz",
+  "https://example.com/extra.zip -> extra.zip",   # save under another name
+]
+source_script = []              # shell snippets printing more source URLs
+patches = ["001-fix-build.patch"]   # from files/
+engine = "autoconf"             # autoconf, cmake, meson, none, or auto/empty
+options = ["autoreconf"]        # see the engines below; also no_organize
+arguments = ["--enable-shared", "--disable-static"]
+env = [
+  "CFLAGS=-O2",
+  "S=${WORKDIR}/custom-dir",    # override the source directory
+]
+import = [
+  "sys-libs/zlib:1.2",          # package (optionally a version prefix)
+  "libpng",                     # or a pkg-config name
+]
 
-    import:
-      - "sys-libs/zlib:1.2"     # Package dependency with version
-      - "libpng"                # pkg-config dependency
+# hooks: shell commands, run with bash
+configure_pre = []
+configure_post = []
+compile_pre = []
+compile_post = []
+install_pre = []
+install_post = []
 
-    # Build hooks (shell commands)
-    configure_pre: []
-    configure_post: []
-    compile_pre: []
-    compile_post: []
-    install_pre: []
-    install_post: []
+# archive, load the packages into the sandbox's /pkg/main, run post_load,
+# and archive again
+archive_load = false
+post_load = []
 ```
+
+### Conditionals
+
+Any list entry may be prefixed with `VAR:value?`, keeping it only when the
+variable has that value:
+
+```toml
+arguments = ["ARCH:amd64?--enable-sse2", "ARCH:arm64?--enable-neon"]
+```
+
+### Expansion
+
+`source`, `env` values and `arguments` are expanded like shell words:
+`$VAR`, `${VAR}`, `${VAR:-default}`, `${VAR:+alt}`, `${VAR%pat}`,
+`${VAR%%pat}`, `${VAR#pat}`, `${VAR##pat}`, `${VAR/pat/rep}`,
+`${VAR//pat/rep}` and `${#VAR}`.
+
+### Migrating from build.yaml
+
+`apkg-build migrate [package]` rewrites `build.yaml` and `metadata.yaml` as
+`build.toml` and `metadata.toml` (same fields), and checks the result reads
+back identically before deleting the YAML. A version written as a bare YAML
+number that can't be kept exactly (`1.10`) is refused: quote it first.
 
 ## Shell Build Scripts
 
-For packages without a `build.yaml`, apkg-build supports legacy shell scripts. These are self-contained bash scripts that handle the entire build process.
-
-### Script Format
-
-Scripts are named `{package}-{version}.sh` (e.g., `zlib-1.0.8.sh`) and placed in the package directory:
-
-```
-category/package-name/
-├── zlib-1.0.8.sh
-├── zlib-1.2.13.sh
-└── files/
-    └── patches...
-```
-
-### Script Structure
-
-Shell scripts source `common/init.sh` which provides helper functions:
+Scripts are named `{package}-{version}.sh` (a `-rN` revision suffix is
+allowed) and run as they are: from their directory in the recipes repository,
+with `common/init.sh` providing the helpers, exactly as the repository's own
+`build.sh` runs them under bubblewrap.
 
 ```bash
 #!/bin/sh
 source "../../common/init.sh"
 
-get https://example.com/source.tar.gz    # Download and extract
-acheck                                     # Verify build environment
+get https://example.com/${P}.tar.gz   # download and extract
+acheck                                 # check the environment, cut the network
 
-cd "${T}"                                  # Change to temp build dir
-importpkg sys-libs/zlib                   # Import dependencies
-doconf --enable-shared                    # Run configure
-make -j${NPROC}                           # Build
-make install DESTDIR="${D}"               # Install
+cd "${T}"
+importpkg sys-libs/zlib               # dependencies
+doconf --enable-shared                 # configure
+make -j${NPROC}
+make install DESTDIR="${D}"
 
-finalize                                   # Run fixelf, organize, archive
+finalize                               # fixelf, organize, archive
 ```
-
-### Available Functions
 
 | Function | Description |
 |----------|-------------|
@@ -155,57 +206,78 @@ finalize                                   # Run fixelf, organize, archive
 | `aautoreconf` | Run autoreconf |
 | `finalize` | Run fixelf, organize, archive |
 
+`apkg-build convert` drafts a `build.toml` from a package's scripts by
+recognizing these calls; review the result.
+
 ## Build Engines
 
 ### autoconf
 
-Standard GNU Autotools build:
 ```
 ./configure --prefix=... && make && make install
 ```
 
 Options:
-- `autoreconf`: Run `autoreconf -fi` before configure
-- `light`: Skip standard configure flags
-- `213`: Skip `--docdir` flag (for older autoconf)
-- `build_in_tree`: Build in source directory instead of separate build dir
+- `autoreconf`: run `libtoolize` and `autoreconf -fi` first
+- `light`: only `--prefix`, no other standard configure flags
+- `213`: no `--docdir` flag (for older autoconf)
+- `build_in_tree`: build in the source directory instead of `$T`
+
+`config.sub`/`config.guess` are replaced with current ones before configuring.
 
 ### cmake
 
-CMake with Ninja generator:
 ```
 cmake -G Ninja ... && ninja && ninja install
 ```
 
+`CMAKE_ROOT` (in `env`) points at the `CMakeLists.txt` directory when it isn't
+`$S`.
+
 ### meson
 
-Meson build system:
 ```
 meson setup ... && ninja && ninja install
 ```
 
+`MESON_ROOT` (in `env`) points at the `meson.build` directory when it isn't
+`$S`.
+
 ### none
 
-No automatic build commands. Use hooks (`compile_pre`, `install_pre`, etc.) to define custom build steps.
+No build commands; the hooks do everything (in `$S`).
+
+### auto
+
+Picks cmake (`CMakeLists.txt`), meson (`meson.build`, `meson_options.txt`),
+autoconf (`configure`), or autoconf with `autoreconf` (`configure.ac`).
 
 ## Build Variables
 
-The following variables are available in build.yaml and hooks:
+Available to `build.toml` expansion and hooks:
 
 | Variable | Description |
 |----------|-------------|
 | `$P` | Package name with version (e.g., `zlib-1.2.13`) |
 | `$PN` | Package name (e.g., `zlib`) |
 | `$PV` | Package version (e.g., `1.2.13`) |
+| `$PVRF` | Version with OS and arch (e.g., `1.2.13.linux.amd64`) |
+| `$PKG` | `category.name` (e.g., `sys-libs.zlib`) |
 | `$CATEGORY` | Package category (e.g., `sys-libs`) |
 | `$WORKDIR` | Working directory for extracted sources |
 | `$S` | Source directory (auto-detected or set via env) |
 | `$D` | Destination directory (DESTDIR) |
 | `$T` | Temporary build directory |
-| `$FILESDIR` | Path to package's files/ directory |
+| `$FILESDIR` | The package's `files/` directory |
 | `$CHOST` | Target host triplet (e.g., `x86_64-pc-linux-gnu`) |
-| `$ARCH` | Target architecture (amd64, 386, arm64) |
-| `$LIBSUFFIX` | Library suffix (64 for amd64, empty otherwise) |
+| `$ARCH` | Target architecture (`amd64`, `arm64`) |
+| `$OS` | `linux` |
+| `$BITS` | `64` or `32` |
+| `$LIBSUFFIX` | Library suffix (`64` for amd64, empty otherwise) |
+| `$SOURCE_DATE_EPOCH` | Time of the recipe's last commit |
+
+Imports add to `CPPFLAGS`, `LDFLAGS`, `CPATH`, `CMAKE_SYSTEM_INCLUDE_PATH` and
+`CMAKE_SYSTEM_LIBRARY_PATH`.
 
 ## Output Structure
 
@@ -213,38 +285,22 @@ Built packages are organized into subpackages:
 
 | Subpackage | Contents |
 |------------|----------|
-| `.core` | Executables, runtime libraries, configuration |
+| `.core` | Executables, runtime files, configuration |
 | `.libs` | Shared libraries |
 | `.dev` | Headers, static libraries, pkg-config, cmake files |
 | `.doc` | Man pages, info files, documentation |
 | `.fonts` | Font files |
 | `.mod.pyX.Y` | Python version-specific modules |
 
-Output location:
-- SquashFS files: `/tmp/apkg/`
-- If running as root: Also copied to `/var/lib/apkg/unsigned/`
+## Known nixvm 0.0.13 Issues Worked Around
 
-## Cross-Architecture Builds
-
-For non-native architectures, apkg-build automatically launches a QEMU virtual machine:
-
-- **amd64/386**: Uses KVM acceleration (8GB RAM)
-- **arm64**: Software emulation (2GB RAM)
-
-QEMU VMs are configured with:
-- Temporary disk image for build artifacts
-- SSH access for remote command execution
-- Network access for package downloads
-
-## Requirements
-
-- Go 1.16+
-- For local builds:
-  - Standard build tools (gcc, make, etc.)
-  - mksquashfs
-- For QEMU builds:
-  - QEMU with KVM support
-  - Azusa kernel and initrd
+- `readlink` of a package directory under `/pkg/main` fails with `EIO`
+  instead of `EINVAL`, which breaks `realpath` (and gcc finding `cc1`): the
+  sandbox answers `EINVAL` itself.
+- `sendfile` and `copy_file_range` ignore `O_APPEND`, so `cat a >> b`
+  overwrote `b`: both are refused (`ENOSYS`) and tools fall back to
+  read/write.
+- `x86` (386) guests aren't supported.
 
 ## License
 
