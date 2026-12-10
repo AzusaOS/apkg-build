@@ -1,6 +1,7 @@
 //! Building a package: the common setup (directories, sandbox, settings),
 //! and the `build.toml` pipeline — download, patch, import, configure,
-//! compile, install with one of the engines, then [`finalize`](crate::finalize).
+//! compile, install with one of the engines, then finalize (fix ELF
+//! interpreters, split into sub-packages, archive).
 
 use std::collections::HashMap;
 use std::fs;
@@ -18,10 +19,11 @@ pub const GUEST_BUILD: &str = "/build";
 /// Where packages are written in the guest, a host directory.
 pub const GUEST_OUT: &str = "/tmp/apkg";
 
-/// How to build, from the command line.
+/// How to build. [`Settings::new`] gives the defaults; adjust the fields.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct Settings {
-    /// Target architecture, as Azusa names it (`amd64`, `arm64`).
+    /// Target architecture, as Azusa names it (`amd64`, `arm64`, `386`).
     pub arch: String,
     /// Version to build; the latest when `None`.
     pub version: Option<String>,
@@ -46,6 +48,42 @@ pub struct Settings {
 }
 
 impl Settings {
+    /// The defaults for building for `arch`: the latest version, from
+    /// `build.toml` when there is one, all host CPUs;
+    /// * packages written to `$APKG_OUT`, else `/tmp/apkg`;
+    /// * `/build` from `$APKG_BUILD_DIR`, else `/build` if writable, else
+    ///   `~/.cache/apkg-build/build`;
+    /// * downloads and sandbox state under `~/.cache/apkg-build`
+    ///   (`$XDG_CACHE_HOME` honored).
+    pub fn new(arch: &str) -> Self {
+        let cache_dir = default_cache_dir();
+        let build_root = std::env::var_os("APKG_BUILD_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                let b = Path::new(GUEST_BUILD);
+                if writable_dir(b) {
+                    b.to_path_buf()
+                } else {
+                    cache_dir.join("build")
+                }
+            });
+        let out_dir =
+            std::env::var_os("APKG_OUT").map_or_else(|| PathBuf::from(GUEST_OUT), PathBuf::from);
+        Self {
+            arch: arch.to_string(),
+            version: None,
+            prefer_script: false,
+            out_dir,
+            build_root,
+            cache_dir,
+            keep: false,
+            offline: false,
+            jobs: None,
+            mem_gb: None,
+            debug: false,
+        }
+    }
+
     /// The sandbox for building `pkg`, its state under the cache directory.
     pub fn vm(&self, repo: &Path, pkg_tag: &str) -> Result<Vm, String> {
         let target = crate::vm::arch_of(&self.arch)?;
@@ -114,6 +152,20 @@ fn ldconfig_stub(build_root: &Path) -> Result<(), String> {
     fs::create_dir_all(&bin).map_err(|e| format!("{}: {e}", bin.display()))?;
     fs::write(&ldconfig, "#!/bin/sh\nexit 0\n").map_err(|e| e.to_string())?;
     fs::set_permissions(&ldconfig, fs::Permissions::from_mode(0o755)).map_err(|e| e.to_string())
+}
+
+/// `~/.cache/apkg-build` (`$XDG_CACHE_HOME/apkg-build`).
+fn default_cache_dir() -> PathBuf {
+    std::env::var_os("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::home_dir().map(|h| h.join(".cache")))
+        .unwrap_or_else(|| PathBuf::from("/tmp"))
+        .join("apkg-build")
+}
+
+fn writable_dir(p: &Path) -> bool {
+    let probe = p.join(format!(".apkg-build-probe-{}", std::process::id()));
+    fs::write(&probe, b"").is_ok_and(|()| fs::remove_file(&probe).is_ok())
 }
 
 /// `CHOST` and library suffix of an arch.

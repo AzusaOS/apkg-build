@@ -1,25 +1,12 @@
 //! apkg-build: build AzusaOS packages from the azusa-opensource-recipes
 //! repository, in an AzusaOS userland run by nixvm.
 
-mod build;
-mod convert;
-mod fetch;
-mod finalize;
-mod ownmap;
-mod recipe;
-mod repo;
-mod repology;
-mod script;
-mod util;
-mod vm;
-
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use apkg_build::recipe::Package;
+use apkg_build::{Settings, convert, info, repo, repology, vm};
 use clap::{Args, Parser, Subcommand};
-
-use crate::build::{BuildEnv, GUEST_BUILD, GUEST_RECIPES, Settings};
-use crate::recipe::{Package, Recipe};
 
 #[derive(Parser)]
 #[command(
@@ -64,7 +51,7 @@ struct BuildOpts {
     /// Version to build (default: the latest).
     #[arg(short = 'V', long = "pkg-version", alias = "ver")]
     version: Option<String>,
-    /// Target architecture: amd64 or arm64.
+    /// Target architecture: amd64, arm64 or 386.
     #[arg(long, default_value_t = vm::host_arch().to_string())]
     arch: String,
     /// Build from the .sh script even if there is a build.toml.
@@ -94,52 +81,23 @@ struct BuildOpts {
     build_dir: Option<PathBuf>,
 }
 
-fn cache_dir() -> PathBuf {
-    std::env::var_os("XDG_CACHE_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::home_dir().map(|h| h.join(".cache")))
-        .unwrap_or_else(|| PathBuf::from("/tmp"))
-        .join("apkg-build")
-}
-
-fn writable_dir(p: &Path) -> bool {
-    let probe = p.join(format!(".apkg-build-probe-{}", std::process::id()));
-    std::fs::write(&probe, b"").is_ok_and(|()| std::fs::remove_file(&probe).is_ok())
-}
-
 impl BuildOpts {
     fn settings(&self) -> Settings {
-        let cache = cache_dir();
-        let build_root = self
-            .build_dir
-            .clone()
-            .or_else(|| std::env::var_os("APKG_BUILD_DIR").map(PathBuf::from))
-            .unwrap_or_else(|| {
-                let b = Path::new(GUEST_BUILD);
-                if writable_dir(b) {
-                    b.to_path_buf()
-                } else {
-                    cache.join("build")
-                }
-            });
-        let out_dir = self
-            .out_dir
-            .clone()
-            .or_else(|| std::env::var_os("APKG_OUT").map(PathBuf::from))
-            .unwrap_or_else(|| PathBuf::from("/tmp/apkg"));
-        Settings {
-            arch: self.arch.clone(),
-            version: self.version.clone(),
-            prefer_script: self.script,
-            out_dir,
-            build_root,
-            cache_dir: cache,
-            keep: self.keep,
-            offline: self.offline,
-            jobs: self.jobs,
-            mem_gb: self.mem,
-            debug: self.debug,
+        let mut s = Settings::new(&self.arch);
+        s.version.clone_from(&self.version);
+        s.prefer_script = self.script;
+        if let Some(d) = &self.out_dir {
+            s.out_dir.clone_from(d);
         }
+        if let Some(d) = &self.build_dir {
+            s.build_root.clone_from(d);
+        }
+        s.keep = self.keep;
+        s.offline = self.offline;
+        s.jobs = self.jobs;
+        s.mem_gb = self.mem;
+        s.debug = self.debug;
+        s
     }
 }
 
@@ -149,13 +107,8 @@ fn find(repo: &Path, name: &str) -> Result<Package, String> {
 }
 
 fn cmd_build(repo: &Path, name: &str, opts: &BuildOpts) -> Result<(), String> {
-    let pkg = find(repo, name)?;
-    let settings = opts.settings();
-    vm::arch_of(&settings.arch)?;
-    let out = match pkg.recipe(settings.version.as_deref(), settings.prefer_script)? {
-        Recipe::Toml(cfg) => BuildEnv::new(&pkg, &settings, repo, cfg)?.build()?,
-        Recipe::Script(s) => script::build(&pkg, &s, &settings, repo)?,
-    };
+    info!("Using repository found in {}", repo.display());
+    let out = apkg_build::build_package(repo, name, &opts.settings())?;
     if out.is_empty() {
         info!("Build finished, but no package was written");
     }
@@ -163,34 +116,6 @@ fn cmd_build(repo: &Path, name: &str, opts: &BuildOpts) -> Result<(), String> {
         info!("Package: {}", p.display());
     }
     Ok(())
-}
-
-fn cmd_shell(repo: &Path, name: Option<&str>, opts: &BuildOpts) -> Result<i32, String> {
-    let settings = opts.settings();
-    let (cwd, tag) = match name {
-        Some(n) => {
-            let pkg = find(repo, n)?;
-            (
-                format!("{GUEST_RECIPES}/{}", pkg.full_name),
-                format!("shell.{}", pkg.full_name.replace('/', ".")),
-            )
-        }
-        None => (GUEST_RECIPES.to_string(), "shell".to_string()),
-    };
-    let vm = settings.vm(repo, &tag)?;
-    info!(
-        "Shell in the {} sandbox; the recipes are at {GUEST_RECIPES}, /build is {}",
-        settings.arch,
-        settings.build_root.display()
-    );
-    let env = [
-        "HOME=/root".to_string(),
-        "LC_ALL=C.utf8".into(),
-        "PATH=/usr/sbin:/usr/bin:/sbin:/bin".into(),
-    ];
-    let code = vm.interactive(&cwd, vec!["/bin/bash".into(), "-l".into()], &env);
-    vm.cleanup();
-    code
 }
 
 fn main() -> ExitCode {
@@ -207,7 +132,9 @@ fn main() -> ExitCode {
         Cmd::Build { package, opts } => cmd_build(&repo, package, opts)
             .map(|()| 0)
             .map_err(|e| format!("build failed: {e}")),
-        Cmd::Shell { package, opts } => cmd_shell(&repo, package.as_deref(), opts),
+        Cmd::Shell { package, opts } => {
+            apkg_build::shell(&repo, package.as_deref(), &opts.settings())
+        }
         Cmd::Convert { package: Some(p) } => find(&repo, p)
             .and_then(|pkg| convert::convert_package(&pkg))
             .map(|()| 0)
