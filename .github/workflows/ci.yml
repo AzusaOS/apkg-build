@@ -1,0 +1,96 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: Test & lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: rustfmt
+        run: cargo fmt --all --check
+      - name: clippy
+        run: cargo clippy --all-targets -- -D warnings
+      # What a library user gets: no clap, no binary.
+      - name: clippy (library only)
+        run: cargo clippy --lib --no-default-features -- -D warnings
+      - name: test
+        run: cargo test
+
+  msrv:
+    name: MSRV (Rust 1.95)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.95
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: msrv
+      - run: cargo check --all-targets
+
+  # The release binaries: static, libc-free (no glibc, no C runtime), for
+  # the hosts nixvm runs on.
+  fullrust:
+    name: Static libc-free build (fullrust, ${{ matrix.arch }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            target: x86_64-unknown-linux-fullrust
+            machine: "x86-64"
+          - arch: aarch64
+            target: aarch64-unknown-linux-fullrust
+            machine: "ARM aarch64"
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build with the fullrust toolchain
+        uses: KarpelesLab/fullrust@master
+        with:
+          image: ghcr.io/karpeleslab/fullrust:latest
+          target: ${{ matrix.target }}
+          args: --release --bin apkg-build
+      - name: Check the binary is static
+        run: |
+          f=target/${{ matrix.target }}/release/apkg-build
+          file "$f"
+          file "$f" | grep -Eq '${{ matrix.machine }}.*statically linked' || { echo "::error::not a static ${{ matrix.arch }} binary"; exit 1; }
+          if readelf -lW "$f" | grep -q INTERP; then
+            echo "::error::binary has an ELF interpreter"; exit 1
+          fi
+      - name: Run it
+        if: matrix.arch == 'x86_64'
+        run: |
+          target/${{ matrix.target }}/release/apkg-build --version
+          target/${{ matrix.target }}/release/apkg-build --help
+
+  docs:
+    name: Docs
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo doc --no-deps
+        env:
+          RUSTDOCFLAGS: -D warnings

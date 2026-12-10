@@ -29,15 +29,54 @@ signed Azusa packages, fetched on demand.
 
 ## Installation
 
-Requires Rust 1.95 or newer.
+Each [release](https://github.com/AzusaOS/apkg-build/releases) carries static,
+libc-free binaries for x86-64 and aarch64 Linux (built with
+[fullrust](https://github.com/KarpelesLab/fullrust)): they need nothing but a
+Linux kernel.
 
 ```bash
-cargo install --path .
-# or: cargo build --release   (target/release/apkg-build)
+v=v0.1.0  # the release to install
+curl -L "https://github.com/AzusaOS/apkg-build/releases/download/$v/apkg-build-$v-linux-x86_64.tar.gz" | tar xz
+./apkg-build --version
+```
+
+Or from source, with Rust 1.95 or newer:
+
+```bash
+cargo install apkg-build
+# or, from a checkout: cargo install --path .
 ```
 
 Build in release mode for real use: the whole syscall layer is in-process, and
 an unoptimized build is several times slower.
+
+### As a library
+
+The crate is also a library: the command line is its `cli` feature (on by
+default, the only user of clap).
+
+```toml
+apkg-build = { version = "0.1", default-features = false }
+```
+
+```rust
+use apkg_build::{Settings, build_package, repo};
+
+let recipes = repo::ensure()?;
+let mut settings = Settings::new("amd64");
+settings.jobs = Some(8);
+let packages = build_package(&recipes, "sys-libs/zlib", &settings)?;
+```
+
+See [docs.rs](https://docs.rs/apkg-build) for the modules (recipes, the
+sandbox, conversion, Repology).
+
+## Releases
+
+[release-plz](https://release-plz.dev) keeps a release PR open on `master`
+with the next version and its changelog; merging it publishes the crate to
+crates.io, tags the release and attaches the binaries
+(`.github/workflows/release-binaries.yml`).
 
 ## Usage
 
@@ -312,4 +351,4 @@ programs through nixvm's ia32 compatibility layer. Every command runs under
 
 ## License
 
-See the Azusa OS project for licensing information.
+MIT: see [LICENSE](LICENSE).

@@ -1,0 +1,112 @@
+name: Release binaries
+
+# Attaches the `apkg-build` binaries to a GitHub Release. release-plz creates
+# the release and dispatches this workflow (see release-plz.yml); it can also
+# be run by hand to retry an upload without re-tagging.
+#
+# Assets: `apkg-build-<tag>-linux-<arch>.tar.gz` (x86_64, aarch64: the hosts
+# nixvm runs on), each holding the binary, README.md and LICENSE, and
+# `SHA256SUMS` over them.
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to upload to (e.g. v0.1.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  TAG: ${{ inputs.tag }}
+
+concurrency:
+  group: release-binaries-${{ inputs.tag }}
+  cancel-in-progress: false
+
+jobs:
+  # Fully static, libc-free binaries built with the fullrust toolchain: they
+  # run on any Linux kernel with nothing else installed.
+  build:
+    name: build linux-${{ matrix.arch }} (fullrust)
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            target: x86_64-unknown-linux-fullrust
+            machine: "x86-64"
+          - arch: aarch64
+            target: aarch64-unknown-linux-fullrust
+            machine: "ARM aarch64"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: refs/tags/${{ inputs.tag }}
+
+      - name: The tag is the Cargo.toml version
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)
+          if [ "v$version" != "$TAG" ]; then
+            echo "::error::tag $TAG does not match Cargo.toml version $version"
+            exit 1
+          fi
+
+      - name: Build static libc-free binary (fullrust)
+        uses: KarpelesLab/fullrust@master
+        with:
+          image: ghcr.io/karpeleslab/fullrust:latest
+          target: ${{ matrix.target }}
+          args: --release --bin apkg-build
+
+      - name: Check the binary
+        run: |
+          f=target/${{ matrix.target }}/release/apkg-build
+          file "$f"
+          file "$f" | grep -Eq '${{ matrix.machine }}.*statically linked' || { echo "::error::not a static ${{ matrix.arch }} binary"; exit 1; }
+          if [ "${{ matrix.arch }}" = x86_64 ]; then
+            got=$("$f" --version)
+            [ "$got" = "apkg-build ${TAG#v}" ] || { echo "::error::--version says '$got'"; exit 1; }
+          fi
+
+      - name: Pack
+        run: |
+          mkdir -p staging dist
+          cp target/${{ matrix.target }}/release/apkg-build README.md LICENSE staging/
+          tar -C staging -czf "dist/apkg-build-${TAG}-linux-${{ matrix.arch }}.tar.gz" .
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: apkg-build-${{ matrix.arch }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  # One job uploads every archive with their SHA256SUMS, so the sums are of
+  # exactly the archives published.
+  upload:
+    name: upload assets and SHA256SUMS
+    needs: build
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: apkg-build-*
+          path: dist
+          merge-multiple: true
+
+      - name: Checksums
+        run: |
+          cd dist
+          ls apkg-build-*.tar.gz >/dev/null || { echo "::error::nothing was built"; exit 1; }
+          sha256sum apkg-build-*.tar.gz > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Upload to the release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release upload "$TAG" dist/apkg-build-*.tar.gz dist/SHA256SUMS --clobber --repo "$GITHUB_REPOSITORY"
