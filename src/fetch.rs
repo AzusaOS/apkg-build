@@ -16,6 +16,8 @@ fn request(url: &str) -> Result<rsurl::Request, String> {
         .map_err(|e| format!("{url}: {e}"))?
         .follow_redirects(true)
         .header("User-Agent", USER_AGENT)
+        // raw bytes: the streaming reader doesn't undo a Content-Encoding
+        .header("Accept-Encoding", "identity")
         .connect_timeout(Duration::from_secs(30))
         .read_timeout(Some(Duration::from_secs(120))))
 }

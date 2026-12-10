@@ -95,7 +95,10 @@ fn query(project: &str) -> Result<String, String> {
     let Some(body) = fetch::get(&format!("{API}{project}"))? else {
         return Ok(String::new());
     };
-    let pkgs: Vec<RepologyPkg> = serde_json::from_slice(&body).map_err(|e| e.to_string())?;
+    let pkgs: Vec<RepologyPkg> = serde_json::from_slice(&body).map_err(|e| {
+        let head = String::from_utf8_lossy(&body[..body.len().min(80)]).into_owned();
+        format!("{e} (response starts with {head:?})")
+    })?;
     Ok(pkgs
         .into_iter()
         .filter(|p| p.status == "newest")
