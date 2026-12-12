@@ -43,6 +43,7 @@ pub mod recipe;
 pub mod repo;
 pub mod repology;
 mod script;
+mod shconv;
 pub mod vm;
 
 use std::path::{Path, PathBuf};

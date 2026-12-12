@@ -1,9 +1,11 @@
 //! Converters to `build.toml`:
 //!
-//! * [`convert_package`]: from `{name}-{version}.sh` scripts, by recognizing
-//!   the usual `common/init.sh` calls (`get`, `doconf`, `docmake`,
-//!   `importpkg`, `apatch`, …). Heuristic: the result needs review, and the
-//!   scripts themselves stay buildable as they are.
+//! * [`convert_package`]: from `{name}-{version}.sh` scripts. Scripts of
+//!   the usual shape (`get`, `apatch`, `importpkg`, one of `doconf`,
+//!   `docmake`, `domeson`, `perlsetup`, `python_do_standard_package`, plain
+//!   `make`, then `finalize`) become engine settings and hooks; any other
+//!   is kept whole as a `script` hook. Review the result; the scripts stay
+//!   buildable as they are.
 //! * [`migrate_package`]: from the former `build.yaml` / `metadata.yaml`,
 //!   losslessly.
 
@@ -16,255 +18,115 @@ use serde::Deserialize;
 use crate::info;
 use crate::recipe::{
     BUILD_TOML, BUILD_YAML, BuildConfig, FileInfo, Instructions, METADATA_TOML, METADATA_YAML,
-    Metadata, Package, Versions, all_packages, write_atomic,
+    Metadata, Package, Versions, all_packages, strip_revision, write_atomic,
 };
+use crate::shconv::{self, Kind};
 
-/// What a build script does, as far as it can be told.
-#[derive(Debug, Default)]
-struct ShellScript {
-    version: String,
-    source_url: String,
-    engine: String,
-    options: Vec<String>,
-    arguments: Vec<String>,
-    import: Vec<String>,
-    patches: Vec<String>,
-    env: Vec<String>,
-    configure_pre: Vec<String>,
-    compile_pre: Vec<String>,
-    install_post: Vec<String>,
-}
-
-fn parse_shell_script(version: &str, text: &str) -> ShellScript {
-    let mut s = ShellScript {
-        version: version.to_string(),
-        ..ShellScript::default()
-    };
-    let lines: Vec<&str> = text.lines().collect();
-    for (i, line) in lines.iter().enumerate() {
-        let line = line.trim();
-        if line.is_empty()
-            || line.starts_with('#')
-            || line.starts_with("source ")
-            || line == "acheck"
-        {
-            continue;
-        }
-        if let Some(rest) = line
-            .strip_prefix("get ")
-            .or_else(|| line.strip_prefix("download "))
-        {
-            s.source_url = rest
-                .split_whitespace()
-                .next()
-                .unwrap_or("")
-                .trim_matches('"')
-                .to_string();
-        } else if let Some(rest) = line.strip_prefix("importpkg ") {
-            s.import.extend(rest.split_whitespace().map(String::from));
-        } else if line.starts_with("apatch ") {
-            s.patches.extend(filesdir_refs(line));
-        } else if line.starts_with("patch ") && line.contains('<') {
-            if let Some(p) = line
-                .split_once('<')
-                .and_then(|(_, r)| filesdir_refs(r).into_iter().next())
-            {
-                s.patches.push(p);
-            }
-        } else if let Some(rest) = line.strip_prefix("doconflight") {
-            s.engine = "autoconf".into();
-            s.options.push("light".into());
-            s.arguments.extend(split_args(rest));
-        } else if let Some(rest) = line.strip_prefix("doconf213") {
-            s.engine = "autoconf".into();
-            s.options.push("213".into());
-            s.arguments.extend(split_args(rest));
-        } else if let Some(rest) = line.strip_prefix("doconf") {
-            s.engine = "autoconf".into();
-            s.arguments.extend(split_args(rest));
-        } else if let Some(p) = line.find("docmake") {
-            s.engine = "cmake".into();
-            if let Some(root) = line.split_once("CMAKE_ROOT=").map(|(_, r)| r) {
-                let root = root.trim_start_matches(['"', '\'']);
-                let end = root.find(['"', '\'', ' ', '\t']).unwrap_or(root.len());
-                s.env.push(format!("CMAKE_ROOT={}", &root[..end]));
-            }
-            s.arguments.extend(split_args(&line[p + "docmake".len()..]));
-        } else if let Some(rest) = line.strip_prefix("domeson") {
-            s.engine = "meson".into();
-            s.arguments.extend(split_args(rest));
-        } else if line == "aautoreconf" || line.starts_with("aautoreconf ") {
-            s.options.push("autoreconf".into());
-        } else if let Some(rest) = line.strip_prefix("export ") {
-            s.env.push(rest.to_string());
-        } else if line.starts_with("sed ") {
-            s.configure_pre.push(line.to_string());
-        } else if line.starts_with("ln ") {
-            let parts: Vec<&str> = line.split_whitespace().collect();
-            if parts.len() >= 3
-                && let Some((dir, _)) = parts[parts.len() - 1].rsplit_once('/')
-                && !dir.is_empty()
-            {
-                s.configure_pre.push(format!("mkdir -p {dir}"));
-            }
-            s.configure_pre.push(line.to_string());
-        } else if line.starts_with("make ") && !line.contains("install") {
-            if !line.starts_with("make -j") {
-                s.compile_pre.push(line.to_string());
-            }
-        } else if line == "finalize"
-            || line.starts_with("cd ")
-            || line == "make"
-            || line.starts_with("make install")
-        {
-            // what the engine does anyway
-        } else if i > lines.len() / 2
-            && ["ln ", "mkdir ", "cp ", "mv ", "install "]
-                .iter()
-                .any(|p| line.starts_with(p))
-        {
-            s.install_post.push(line.to_string());
-        }
+/// The `build.toml` for a package's scripts: one `[[build]]` entry for
+/// the newest, matching every version (`*`), and one per older version
+/// whose script converts differently. Versions are listed without their
+/// `-rN` revision. The second value tells whether every script converted
+/// declaratively (see [`crate::shconv`]).
+fn config_from_scripts(scripts: &[(String, String)]) -> (BuildConfig, bool) {
+    let mut by_version: Vec<(String, Instructions, Kind)> = Vec::new();
+    for (version, text) in scripts {
+        let v = strip_revision(version).to_string();
+        let (i, kind) = shconv::convert(text);
+        // the latest revision of a version wins (scripts come oldest first)
+        by_version.retain(|(x, _, _)| *x != v);
+        by_version.push((v, i, kind));
     }
-    if s.engine.is_empty() {
-        s.engine = "auto".into();
-    }
-    s
-}
-
-/// The `files/` names referenced as `"${FILESDIR}/x"` / `$FILESDIR/x` in `s`.
-fn filesdir_refs(s: &str) -> Vec<String> {
-    let mut res = Vec::new();
-    let mut rest = s;
-    while let Some(p) = rest.find("$") {
-        let after = &rest[p + 1..];
-        let after = after
-            .strip_prefix("{FILESDIR}/")
-            .or_else(|| after.strip_prefix("FILESDIR/"));
-        match after {
-            Some(a) => {
-                let end = a.find(['"', '\'', ' ', '\t']).unwrap_or(a.len());
-                if end > 0 {
-                    res.push(a[..end].to_string());
-                }
-                rest = &a[end..];
-            }
-            None => rest = &rest[p + 1..],
-        }
-    }
-    res
-}
-
-/// Split shell words, quotes removed (no escapes, as recipes rarely need).
-fn split_args(s: &str) -> Vec<String> {
-    let mut args = Vec::new();
-    let mut cur = String::new();
-    let mut quote: Option<char> = None;
-    let mut any = false;
-    for c in s.trim().chars() {
-        match (quote, c) {
-            (None, '"' | '\'') => {
-                quote = Some(c);
-                any = true;
-            }
-            (Some(q), c) if c == q => quote = None,
-            (None, ' ' | '\t') => {
-                if any {
-                    args.push(std::mem::take(&mut cur));
-                    any = false;
-                }
-            }
-            _ => {
-                cur.push(c);
-                any = true;
+    let all_declarative = by_version.iter().all(|(_, _, k)| *k == Kind::Declarative);
+    let same =
+        |a: &Instructions, b: &Instructions| toml::to_string(a).ok() == toml::to_string(b).ok();
+    let mut build: Vec<Instructions> = Vec::new();
+    if let Some((_, latest, _)) = by_version.last() {
+        for (v, i, _) in &by_version[..by_version.len() - 1] {
+            if !same(i, latest) {
+                build.push(Instructions {
+                    version: v.clone(),
+                    ..i.clone()
+                });
             }
         }
+        build.push(latest.clone());
     }
-    if any {
-        args.push(cur);
-    }
-    args
-}
-
-fn generate_build_config(scripts: &[ShellScript]) -> BuildConfig {
-    let versions: Vec<String> = scripts.iter().map(|s| s.version.clone()).collect();
-    // the latest script is the template for all versions
-    let latest = scripts.last().expect("at least one script");
-    let i = Instructions {
-        version: "*".into(),
-        source: if latest.source_url.is_empty() {
-            vec![]
-        } else {
-            vec![latest.source_url.clone()]
+    let list: Vec<String> = by_version.into_iter().map(|(v, _, _)| v).collect();
+    (
+        BuildConfig {
+            versions: Some(Versions {
+                stable: list.last().cloned().unwrap_or_default(),
+                list,
+            }),
+            build,
         },
-        engine: if latest.engine == "auto" {
-            String::new()
-        } else {
-            latest.engine.clone()
-        },
-        options: latest.options.clone(),
-        arguments: latest.arguments.clone(),
-        import: latest.import.clone(),
-        patches: latest.patches.clone(),
-        env: latest.env.clone(),
-        configure_pre: latest.configure_pre.clone(),
-        compile_pre: latest.compile_pre.clone(),
-        install_post: latest.install_post.clone(),
-        ..Instructions::default()
-    };
-    BuildConfig {
-        versions: Some(Versions {
-            stable: versions.last().cloned().unwrap_or_default(),
-            list: versions,
-        }),
-        build: vec![i],
-    }
+        all_declarative,
+    )
 }
 
 /// Write `build.toml` for a package from its shell scripts.
 pub fn convert_package(pkg: &Package) -> Result<(), String> {
+    convert_scripts(pkg).map(|_| ())
+}
+
+/// [`convert_package`], telling whether it was all declarative.
+fn convert_scripts(pkg: &Package) -> Result<bool, String> {
     let scripts = pkg.scripts();
     if scripts.is_empty() {
         return Err("no shell scripts found".into());
     }
-    let parsed: Vec<ShellScript> = scripts
+    let texts: Vec<(String, String)> = scripts
         .iter()
         .filter_map(|s| match fs::read_to_string(&s.path) {
-            Ok(t) => Some(parse_shell_script(&s.version, &t)),
+            Ok(t) => Some((s.version.clone(), t)),
             Err(e) => {
                 info!("Warning: failed to read {}: {e}", s.path.display());
                 None
             }
         })
         .collect();
-    if parsed.is_empty() {
+    if texts.is_empty() {
         return Err("no readable shell scripts".into());
     }
-    let cfg = generate_build_config(&parsed);
+    let (cfg, declarative) = config_from_scripts(&texts);
     let text = toml::to_string_pretty(&cfg).map_err(|e| e.to_string())?;
     let p = pkg.dir.join(BUILD_TOML);
     write_atomic(&p, text.as_bytes()).map_err(|e| format!("{}: {e}", p.display()))?;
-    info!("Created {}", p.display());
-    Ok(())
+    info!(
+        "Created {}{}",
+        p.display(),
+        if declarative {
+            ""
+        } else {
+            " (some scripts kept as a `script` hook)"
+        }
+    );
+    Ok(declarative)
 }
 
 /// Convert every package with scripts and no `build.toml`; `limit` 0 is all.
 pub fn convert_all(repo: &Path, limit: usize) {
-    let mut converted = 0;
+    let (mut converted, mut declarative) = (0, 0);
     for pkg in all_packages(repo) {
         if pkg.has_toml() || pkg.scripts().is_empty() {
             continue;
         }
         info!("Converting {}...", pkg.full_name);
-        match convert_package(&pkg) {
-            Ok(()) => converted += 1,
+        match convert_scripts(&pkg) {
+            Ok(d) => {
+                converted += 1;
+                declarative += usize::from(d);
+            }
             Err(e) => info!("  Error: {e}"),
         }
         if limit > 0 && converted >= limit {
             break;
         }
     }
-    info!("Converted {converted} packages");
+    info!(
+        "Converted {converted} packages: {declarative} declaratively, {} with scripts kept as hooks",
+        converted - declarative
+    );
 }
 
 // ---- build.yaml → build.toml ---------------------------------------------
@@ -470,41 +332,32 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_a_typical_script() {
-        let s = parse_shell_script(
-            "1.3.1",
-            r#"#/bin/sh
-source "../../common/init.sh"
+    fn scripts_to_a_config() {
+        let new = "get https://x/${P}.tar.gz\ncd \"${T}\"\nCMAKE_ROOT=\"${S}/build/cmake\" docmake -DFOO=1\nfinalize\n";
+        let old = "get https://x/${P}.tar.gz\ncd \"${T}\"\ndocmake\nfinalize\n";
+        let (cfg, declarative) = config_from_scripts(&[
+            ("1.0".into(), old.into()),
+            ("1.1".into(), new.into()),
+            ("1.2-r1".into(), new.into()),
+        ]);
+        assert!(declarative);
+        let v = cfg.versions.unwrap();
+        assert_eq!(v.list, ["1.0", "1.1", "1.2"]);
+        assert_eq!(v.stable, "1.2");
+        assert_eq!(cfg.build.len(), 2);
+        assert_eq!(cfg.build[0].version, "1.0");
+        assert!(cfg.build[0].arguments.is_empty());
+        assert_eq!(cfg.build[1].version, "*");
+        assert_eq!(cfg.build[1].env, ["CMAKE_ROOT=${S}/build/cmake"]);
+        assert_eq!(cfg.build[1].arguments, ["-DFOO=1"]);
 
-get http://zlib.net/${P}.tar.gz
-acheck
-
-cd "${T}"
-importpkg sys-libs/zlib libpng
-apatch "${FILESDIR}/fix-1.patch" "$FILESDIR/fix-2.patch"
-doconflight --enable-shared "--with-x=a b"
-make
-make install DESTDIR=${D}
-
-finalize
-"#,
-        );
-        assert_eq!(s.source_url, "http://zlib.net/${P}.tar.gz");
-        assert_eq!(s.engine, "autoconf");
-        assert_eq!(s.options, ["light"]);
-        assert_eq!(s.arguments, ["--enable-shared", "--with-x=a b"]);
-        assert_eq!(s.import, ["sys-libs/zlib", "libpng"]);
-        assert_eq!(s.patches, ["fix-1.patch", "fix-2.patch"]);
-        let cfg = generate_build_config(&[s]);
-        assert_eq!(cfg.versions.unwrap().stable, "1.3.1");
-    }
-
-    #[test]
-    fn cmake_root() {
-        let s = parse_shell_script("1", "CMAKE_ROOT=\"${S}/build/cmake\" docmake -DFOO=1\n");
-        assert_eq!(s.engine, "cmake");
-        assert_eq!(s.env, ["CMAKE_ROOT=${S}/build/cmake"]);
-        assert!(s.arguments.contains(&"-DFOO=1".to_string()));
+        let (cfg, declarative) = config_from_scripts(&[(
+            "2".into(),
+            "get https://x/a.tgz\nfoo | bar\nfinalize\n".into(),
+        )]);
+        assert!(!declarative);
+        assert_eq!(cfg.build[0].engine, "none");
+        assert_eq!(cfg.build[0].script, ["cd \"${WORKDIR}\"\nfoo | bar\n"]);
     }
 
     #[test]

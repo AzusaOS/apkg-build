@@ -340,8 +340,17 @@ finalize                               # fixelf, organize, archive
 | `aautoreconf` | Run autoreconf |
 | `finalize` | Run fixelf, organize, archive |
 
-`apkg-build convert` drafts a `build.toml` from a package's scripts by
-recognizing these calls; review the result.
+`apkg-build convert` writes a `build.toml` from a package's scripts. A
+script of the usual shape (downloads, patches, imports, exports, one
+`doconf`/`docmake`/`domeson`/`perlsetup`/`pythonsetup`/
+`python_do_standard_package`/`dowaf` call or a plain `make` and
+`make install`, then `finalize`) becomes engine settings, with the commands
+around the engine call as `prepare` and `install_post` hooks. Any other
+script is kept whole: its leading downloads as `source`, the rest as the
+`script` hook of engine `none`, which runs it with the same helpers and
+variables. An older version whose script converts differently gets its own
+`[[build]]` entry. Review the result. (Of the repository's 1559 packages
+with scripts, 1244 convert declaratively.)
 
 ## Build Engines
 
