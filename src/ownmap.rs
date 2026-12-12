@@ -7,12 +7,6 @@
 //! uid into packages. This wrapper shows the host user's files as owned by
 //! root (as a user namespace mapping the user to root would), and takes
 //! `chown` as done: the host user can't give files away anyway.
-//!
-//! Root also ignores directory permissions: a build extracting a tarball
-//! with a `0555` directory, or running `sed -i` in one, expects to create
-//! and remove entries there. The host user can't, so an entry operation
-//! refused with `EACCES` is retried with the host user's own parent
-//! directories made writable for the moment, their mode restored after.
 
 use std::io;
 use std::sync::Arc;
@@ -35,53 +29,6 @@ impl<F: MountFs> OwnerMap<F> {
     pub fn new(inner: F, uid: u32, gid: u32) -> Self {
         Self { inner, uid, gid }
     }
-
-    /// `op`, as root would see it: refused with `EACCES`, it runs again
-    /// with the parent directories of `rels` that the host user owns but
-    /// can't write made writable, then their modes are put back.
-    fn as_root<T>(
-        &mut self,
-        rels: &[&str],
-        mut op: impl FnMut(&mut F) -> io::Result<T>,
-    ) -> io::Result<T> {
-        let res = op(&mut self.inner);
-        if !matches!(&res, Err(e) if e.raw_os_error() == Some(EACCES)) {
-            return res;
-        }
-        let mut opened: Vec<(&str, u32)> = Vec::new();
-        for rel in rels {
-            let dir = parent(rel);
-            if opened.iter().any(|(d, _)| *d == dir) {
-                continue;
-            }
-            let Some(a) = self.inner.stat(dir) else {
-                continue;
-            };
-            let perm = a.mode & 0o7777;
-            if a.uid == self.uid
-                && perm & 0o300 != 0o300
-                && self.inner.set_mode(dir, perm | 0o700).is_ok()
-            {
-                opened.push((dir, perm));
-            }
-        }
-        if opened.is_empty() {
-            return res;
-        }
-        let res = op(&mut self.inner);
-        for (dir, perm) in opened {
-            let _ = self.inner.set_mode(dir, perm);
-        }
-        res
-    }
-}
-
-const EACCES: i32 = 13;
-
-/// The directory `rel` is in (`""` for the mount's root).
-fn parent(rel: &str) -> &str {
-    let rel = rel.trim_end_matches('/');
-    rel.rsplit_once('/').map_or("", |(d, _)| d)
 }
 
 impl<F: MountFs> MountFs for OwnerMap<F> {
@@ -137,19 +84,19 @@ impl<F: MountFs> MountFs for OwnerMap<F> {
         self.inner.write_at(rel, off, buf)
     }
     fn create(&mut self, rel: &str, mode: u32) -> io::Result<()> {
-        self.as_root(&[rel], |fs| fs.create(rel, mode))
+        self.inner.create(rel, mode)
     }
     fn mkdir(&mut self, rel: &str, mode: u32) -> io::Result<()> {
-        self.as_root(&[rel], |fs| fs.mkdir(rel, mode))
+        self.inner.mkdir(rel, mode)
     }
     fn mknod(&mut self, rel: &str, mode: u32) -> io::Result<()> {
-        self.as_root(&[rel], |fs| fs.mknod(rel, mode))
+        self.inner.mknod(rel, mode)
     }
     fn unlink(&mut self, rel: &str) -> io::Result<()> {
-        self.as_root(&[rel], |fs| fs.unlink(rel))
+        self.inner.unlink(rel)
     }
     fn rmdir(&mut self, rel: &str) -> io::Result<()> {
-        self.as_root(&[rel], |fs| fs.rmdir(rel))
+        self.inner.rmdir(rel)
     }
     fn truncate(&mut self, rel: &str, len: u64) -> io::Result<()> {
         self.inner.truncate(rel, len)
@@ -168,16 +115,16 @@ impl<F: MountFs> MountFs for OwnerMap<F> {
         self.inner.set_mode(rel, mode)
     }
     fn symlink(&mut self, target: &str, linkpath: &str) -> io::Result<()> {
-        self.as_root(&[linkpath], |fs| fs.symlink(target, linkpath))
+        self.inner.symlink(target, linkpath)
     }
     fn readlink(&mut self, rel: &str) -> io::Result<String> {
         self.inner.readlink(rel)
     }
     fn rename(&mut self, from: &str, to: &str) -> io::Result<()> {
-        self.as_root(&[from, to], |fs| fs.rename(from, to))
+        self.inner.rename(from, to)
     }
     fn link(&mut self, old_rel: &str, new_rel: &str) -> io::Result<()> {
-        self.as_root(&[new_rel], |fs| fs.link(old_rel, new_rel))
+        self.inner.link(old_rel, new_rel)
     }
     fn allocate(&mut self, rel: &str, off: u64, len: u64) -> io::Result<()> {
         self.inner.allocate(rel, off, len)
@@ -219,47 +166,5 @@ mod tests {
         assert!(fs.set_owner("missing", Some(1), None).is_err());
         fs.symlink("f", "l").unwrap();
         assert_eq!(fs.readlink("l").unwrap(), "f");
-    }
-
-    #[test]
-    fn parents() {
-        assert_eq!(parent("a/b/c"), "a/b");
-        assert_eq!(parent("a/b/"), "a");
-        assert_eq!(parent("a"), "");
-    }
-
-    /// Root writes in a read-only directory; its mode is kept.
-    #[test]
-    fn read_only_directories_are_writable_as_root() {
-        use nixvm::fs::Passthrough;
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        let dir = std::env::temp_dir().join(format!("apkg-ownmap-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(dir.join("ro")).unwrap();
-        let meta = std::fs::metadata(&dir).unwrap();
-        let mut fs = OwnerMap::new(Passthrough::new(&dir), meta.uid(), meta.gid());
-        fs.create("ro/old", 0o644).unwrap();
-        fs.set_mode("ro", 0o555).unwrap();
-        let ro_mode = || {
-            std::fs::metadata(dir.join("ro"))
-                .unwrap()
-                .permissions()
-                .mode()
-                & 0o777
-        };
-        if fs.inner.create("ro/probe", 0o644).is_ok() {
-            // Running as real root: nothing to emulate.
-            std::fs::set_permissions(dir.join("ro"), PermissionsExt::from_mode(0o755)).unwrap();
-            std::fs::remove_dir_all(&dir).unwrap();
-            return;
-        }
-        fs.create("ro/new", 0o644).unwrap();
-        fs.mkdir("ro/sub", 0o755).unwrap();
-        fs.rename("ro/new", "ro/sub/moved").unwrap();
-        fs.unlink("ro/old").unwrap();
-        assert_eq!(ro_mode(), 0o555);
-        assert!(dir.join("ro/sub/moved").exists());
-        std::fs::set_permissions(dir.join("ro"), PermissionsExt::from_mode(0o755)).unwrap();
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

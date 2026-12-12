@@ -7,18 +7,24 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use crate::image::Image;
 use crate::plan::{self, Layout, Step};
 use crate::recipe::{BuildConfig, FileInfo, Instructions, Metadata, Package};
 use crate::util::{self, expand, filter_conditionals, glob_match, lexists};
-use crate::vm::{HostMount, Output, Vm};
+use crate::vm::{HostMount, ImageMount, Output, Vm};
 use crate::{fetch, info};
 
 /// Where the recipes repository is in the guest (as `common/build.sh` puts it).
 pub const GUEST_RECIPES: &str = "/root/azusa-opensource-recipes";
-/// The build directory in the guest, a host directory.
+/// The build directory in the guest: the image's `/build`.
 pub const GUEST_BUILD: &str = "/build";
-/// Where packages are written in the guest, a host directory.
+/// Where packages are written in the guest: the image's `/out`, copied to
+/// [`Settings::out_dir`] after.
 pub const GUEST_OUT: &str = "/tmp/apkg";
+/// The image's directory mounted at [`GUEST_BUILD`].
+pub const IMAGE_BUILD: &str = "/build";
+/// The image's directory mounted at [`GUEST_OUT`].
+pub const IMAGE_OUT: &str = "/out";
 
 /// How to build. [`Settings::new`] gives the defaults; adjust the fields.
 #[derive(Debug, Clone)]
@@ -32,11 +38,16 @@ pub struct Settings {
     pub prefer_script: bool,
     /// Host directory receiving the `.squashfs` packages.
     pub out_dir: PathBuf,
-    /// Host directory mounted at `/build`.
+    /// Host directory holding the builds' disk images, a sparse ext4 file
+    /// each (`<package>-<version>.<arch>.ext4`), removed after the build
+    /// unless [`Settings::keep`].
     pub build_root: PathBuf,
+    /// The size of a build's disk image, in bytes: what the build can write
+    /// at most. The file is sparse: it takes on the host's disk what's in it.
+    pub disk_size: u64,
     /// Host directory for downloads and sandbox state.
     pub cache_dir: PathBuf,
-    /// Keep the build directory afterwards.
+    /// Keep the build's disk image afterwards.
     pub keep: bool,
     /// Use only cached packages and sources.
     pub offline: bool,
@@ -57,22 +68,14 @@ impl Settings {
     /// The defaults for building for `arch`: the latest version, from
     /// `build.toml` when there is one, all host CPUs;
     /// * packages written to `$APKG_OUT`, else `/tmp/apkg`;
-    /// * `/build` from `$APKG_BUILD_DIR`, else `/build` if writable, else
-    ///   `~/.cache/apkg-build/build`;
+    /// * build images (a 128 GiB sparse ext4 file each) in
+    ///   `$APKG_BUILD_DIR`, else `~/.cache/apkg-build/build`;
     /// * downloads and sandbox state under `~/.cache/apkg-build`
     ///   (`$XDG_CACHE_HOME` honored).
     pub fn new(arch: &str) -> Self {
         let cache_dir = default_cache_dir();
         let build_root = std::env::var_os("APKG_BUILD_DIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                let b = Path::new(GUEST_BUILD);
-                if writable_dir(b) {
-                    b.to_path_buf()
-                } else {
-                    cache_dir.join("build")
-                }
-            });
+            .map_or_else(|| cache_dir.join("build"), PathBuf::from);
         let out_dir =
             std::env::var_os("APKG_OUT").map_or_else(|| PathBuf::from(GUEST_OUT), PathBuf::from);
         Self {
@@ -81,6 +84,7 @@ impl Settings {
             prefer_script: false,
             out_dir,
             build_root,
+            disk_size: crate::image::DEFAULT_SIZE,
             cache_dir,
             keep: false,
             offline: false,
@@ -103,29 +107,29 @@ impl Settings {
         for d in [&self.out_dir, &self.build_root] {
             fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
         }
-        ldconfig_stub(&self.build_root)?;
-        let mounts = vec![
-            // writable, but what a build writes there is dropped
-            HostMount {
-                host: repo.to_path_buf(),
-                guest: GUEST_RECIPES.into(),
-                read_only: false,
-                scratch: true,
-            },
-            HostMount {
-                host: self.build_root.clone(),
+        let path = self
+            .build_root
+            .join(format!("{pkg_tag}.{}.ext4", self.arch));
+        let image =
+            Image::create(&path, self.disk_size).map_err(|e| format!("{}: {e}", path.display()))?;
+        ldconfig_stub(&image)?;
+        let image_mounts = vec![
+            ImageMount {
+                dir: IMAGE_BUILD.into(),
                 guest: GUEST_BUILD.into(),
-                read_only: false,
-                scratch: false,
             },
-            HostMount {
-                host: self.out_dir.clone(),
+            ImageMount {
+                dir: IMAGE_OUT.into(),
                 guest: GUEST_OUT.into(),
-                read_only: false,
-                scratch: false,
             },
         ];
-        let mut vm = Vm::new(az, target.platform, &state, mounts)?;
+        // writable, but what a build writes there is dropped
+        let mounts = vec![HostMount {
+            host: repo.to_path_buf(),
+            guest: GUEST_RECIPES.into(),
+            scratch: true,
+        }];
+        let mut vm = Vm::new(az, target.platform, &state, image, image_mounts, mounts)?;
         if let Some(j) = self.jobs {
             vm.set_ncpus(j);
         }
@@ -179,32 +183,38 @@ impl Settings {
         }
         Ok(Some(dir.to_path_buf()))
     }
-
-    /// The host path of guest path `p`, when it is in a host directory.
-    pub fn host_path(&self, p: &str) -> Option<PathBuf> {
-        let under = |prefix: &str, host: &Path| {
-            let rest = p.strip_prefix(prefix)?;
-            (rest.is_empty() || rest.starts_with('/'))
-                .then(|| host.join(rest.trim_start_matches('/')))
-        };
-        under(GUEST_BUILD, &self.build_root).or_else(|| under(GUEST_OUT, &self.out_dir))
-    }
 }
 
 /// A no-op `ldconfig` in `/build/bin`, first in the build's PATH (as the
 /// QEMU guest had). Installs run a bare `ldconfig`, and the guest's
 /// `/etc/ld.so.conf` names every package's library directory: it would
 /// fetch thousands of packages. Archiving runs glibc's by its full path.
-fn ldconfig_stub(build_root: &Path) -> Result<(), String> {
-    use std::os::unix::fs::PermissionsExt;
-    let bin = build_root.join("bin");
-    let ldconfig = bin.join("ldconfig");
-    if ldconfig.exists() {
-        return Ok(());
+fn ldconfig_stub(image: &Image) -> Result<(), String> {
+    let bin = format!("{IMAGE_BUILD}/bin");
+    image
+        .mkdir_all(&bin, 0o755)
+        .and_then(|()| image.write(&format!("{bin}/ldconfig"), b"#!/bin/sh\nexit 0\n", 0o755))
+        .map_err(|e| format!("{}: {e}", image.path().display()))
+}
+
+/// Copy the packages `made` (paths in `image`) to host directory `out_dir`;
+/// returns their host paths.
+pub(crate) fn export(
+    image: &Image,
+    made: &[String],
+    out_dir: &Path,
+) -> Result<Vec<PathBuf>, String> {
+    let mut out = Vec::new();
+    for p in made {
+        let name = p.rsplit('/').next().unwrap_or(p);
+        let host = out_dir.join(name);
+        image
+            .copy_out(p, &host)
+            .map_err(|e| format!("{}: {e}", host.display()))?;
+        crate::finalize::publish_unsigned(&host);
+        out.push(host);
     }
-    fs::create_dir_all(&bin).map_err(|e| format!("{}: {e}", bin.display()))?;
-    fs::write(&ldconfig, "#!/bin/sh\nexit 0\n").map_err(|e| e.to_string())?;
-    fs::set_permissions(&ldconfig, fs::Permissions::from_mode(0o755)).map_err(|e| e.to_string())
+    Ok(out)
 }
 
 /// `~/.cache/apkg-build` (`$XDG_CACHE_HOME/apkg-build`).
@@ -214,11 +224,6 @@ fn default_cache_dir() -> PathBuf {
         .or_else(|| std::env::home_dir().map(|h| h.join(".cache")))
         .unwrap_or_else(|| PathBuf::from("/tmp"))
         .join("apkg-build")
-}
-
-fn writable_dir(p: &Path) -> bool {
-    let probe = p.join(format!(".apkg-build-probe-{}", std::process::id()));
-    fs::write(&probe, b"").is_ok_and(|()| fs::remove_file(&probe).is_ok())
 }
 
 /// `CHOST` and library suffix of an arch.
@@ -369,11 +374,22 @@ impl<'a> BuildEnv<'a> {
         expand(s, &self.vars)
     }
 
-    /// The host path of guest path `p` (in the build or output directory).
-    pub fn host(&self, p: &str) -> PathBuf {
-        self.settings
-            .host_path(p)
-            .unwrap_or_else(|| panic!("{p} is not in a host directory"))
+    /// The build's disk.
+    pub fn img(&self) -> &Image {
+        self.vm.image()
+    }
+
+    /// The image's path of guest path `p` (in the build or output directory).
+    pub fn img_path(&self, p: &str) -> String {
+        self.vm
+            .image_path(p)
+            .unwrap_or_else(|| panic!("{p} is not in the build's image"))
+    }
+
+    /// Copy the packages `made` (image paths) to [`Settings::out_dir`];
+    /// returns their host paths.
+    pub fn export(&self, made: &[String]) -> Result<Vec<PathBuf>, String> {
+        export(self.img(), made, &self.settings.out_dir)
     }
 
     /// `/pkg/main/{category}.{name}.{kind}.{pvrf}`.
@@ -427,10 +443,12 @@ impl<'a> BuildEnv<'a> {
     }
 
     fn init_dir(&self) -> Result<(), String> {
-        let base = self.host(&self.base);
-        util::remove_all(&base).map_err(|e| format!("{}: {e}", base.display()))?;
+        let base = self.img_path(&self.base);
+        let img = self.img();
+        img.remove_all(&base).map_err(|e| format!("{base}: {e}"))?;
         for sub in ["work", "dist", "temp"] {
-            fs::create_dir_all(base.join(sub)).map_err(|e| format!("{}: {e}", base.display()))?;
+            img.mkdir_all(&format!("{base}/{sub}"), 0o755)
+                .map_err(|e| format!("{base}: {e}"))?;
         }
         Ok(())
     }
@@ -475,8 +493,16 @@ impl<'a> BuildEnv<'a> {
         }
     }
 
-    /// The whole build.
+    /// The whole build; returns the packages written to
+    /// [`Settings::out_dir`]. The image goes afterwards, failed or not,
+    /// unless [`Settings::keep`].
     pub fn build(&mut self) -> Result<Vec<PathBuf>, String> {
+        let res = self.build_in_image().and_then(|made| self.export(&made));
+        self.vm.cleanup(self.settings.keep);
+        res
+    }
+
+    fn build_in_image(&mut self) -> Result<Vec<String>, String> {
         if self.i.engine.is_empty() && !self.i.script.is_empty() {
             self.i.engine = "none".into();
         }
@@ -503,9 +529,9 @@ impl<'a> BuildEnv<'a> {
 
         self.apply_patches()?;
         if self.i.engine.is_empty() || self.i.engine == "auto" {
-            let s = self.host(&self.src);
-            let (engine, opts) =
-                plan::detect_engine(|f| s.join(f).exists()).ok_or("could not detect build type")?;
+            let s = self.img_path(&self.src);
+            let (engine, opts) = plan::detect_engine(|f| self.img().exists(&format!("{s}/{f}")))
+                .ok_or("could not detect build type")?;
             info!("detected build engine: {engine}");
             self.i.engine = engine.to_string();
             self.i.options.extend(opts.iter().map(|o| (*o).to_string()));
@@ -543,10 +569,6 @@ impl<'a> BuildEnv<'a> {
             out = self.archive()?;
         }
 
-        if !self.settings.keep {
-            let _ = util::remove_all(&self.host(&self.base));
-        }
-        self.vm.cleanup();
         Ok(out)
     }
 
@@ -576,7 +598,9 @@ impl<'a> BuildEnv<'a> {
                     self.vars.insert(key, value);
                 }
                 Step::Write { path, text } => {
-                    fs::write(self.host(&path), text).map_err(|e| format!("{path}: {e}"))?;
+                    self.img()
+                        .write(&self.img_path(&path), text.as_bytes(), 0o644)
+                        .map_err(|e| format!("{path}: {e}"))?;
                 }
                 Step::Gnuconfig => self.update_gnuconfig()?,
             }
@@ -596,8 +620,8 @@ impl<'a> BuildEnv<'a> {
     fn hook(&mut self, dir: &str, script: &str) -> Result<(), String> {
         info!("build: running in {dir}: {}", script.trim());
         let env_out = format!("{}/.hook-env", self.base);
-        let host_out = self.host(&env_out);
-        let _ = fs::remove_file(&host_out);
+        let img_out = self.img_path(&env_out);
+        let _ = self.img().remove(&img_out);
         let argv = [
             "/bin/bash".to_string(),
             "-c".into(),
@@ -614,8 +638,11 @@ impl<'a> BuildEnv<'a> {
                     format!("hook `{}` failed with exit code {code}", first_line(script))
                 }
             })?;
-        let env = fs::read(&host_out).map_err(|e| format!("hook environment: {e}"))?;
-        let _ = fs::remove_file(&host_out);
+        let env = self
+            .img()
+            .read(&img_out)
+            .map_err(|e| format!("hook environment: {e}"))?;
+        let _ = self.img().remove(&img_out);
         plan::apply_hook_env(&mut self.vars, &env);
         if let Some(s) = self.vars.get("S").filter(|s| !s.is_empty()) {
             self.src.clone_from(s);
@@ -671,8 +698,10 @@ impl<'a> BuildEnv<'a> {
 
     /// Copy a downloaded file to the work directory and extract it there.
     fn extract(&mut self, fname: &str, tgt: &Path) -> Result<(), String> {
-        let work_tgt = self.host(&self.workdir).join(fname);
-        util::clone_file(tgt, &work_tgt).map_err(|e| format!("{}: {e}", work_tgt.display()))?;
+        let work_tgt = format!("{}/{fname}", self.img_path(&self.workdir));
+        self.img()
+            .copy_in(tgt, &work_tgt)
+            .map_err(|e| format!("{work_tgt}: {e}"))?;
         let Some(cmd) = extract_cmd(fname) else {
             return Ok(());
         };
@@ -748,15 +777,15 @@ impl<'a> BuildEnv<'a> {
     }
 
     fn detect_src(&mut self) {
-        let work = self.host(&self.workdir);
-        let mut dirs: Vec<String> = fs::read_dir(&work)
+        let work = self.img_path(&self.workdir);
+        let dirs: Vec<String> = self
+            .img()
+            .read_dir(&work)
             .into_iter()
             .flatten()
-            .flatten()
-            .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
-            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|(_, k)| *k == crate::image::Kind::Dir)
+            .map(|(n, _)| n)
             .collect();
-        dirs.sort();
         if let Some(d) = dirs.first() {
             self.src = format!("{}/{d}", self.workdir);
             self.vars.insert("S".into(), self.src.clone());
@@ -914,18 +943,20 @@ impl<'a> BuildEnv<'a> {
     /// Replace the `config.sub`/`config.guess` of the sources with current
     /// ones.
     fn update_gnuconfig(&self) -> Result<(), String> {
-        let work = self.host(&self.workdir);
-        let flist = util::find_files(&work, &["config.sub", "config.guess"]);
+        let work = self.img_path(&self.workdir);
+        let flist = self
+            .img()
+            .find_files(&work, &["config.sub", "config.guess"]);
         if flist.is_empty() {
             return Ok(());
         }
         let mut script = String::from("set -e\n");
         for f in &flist {
-            info!("upgrading {}", f.display());
-            let base = f.file_name().unwrap().to_string_lossy();
+            info!("upgrading {f}");
+            let base = f.rsplit('/').next().unwrap_or(f);
             script.push_str(&format!(
                 "cp -f /pkg/main/sys-devel.gnuconfig.core/share/gnuconfig/{base} {}\n",
-                util::shell_quote(&format!("{}/{}", self.workdir, f.display()))
+                util::shell_quote(&format!("{}/{f}", self.workdir))
             ));
         }
         self.sh_in("/", &script)

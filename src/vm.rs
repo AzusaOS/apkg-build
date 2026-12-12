@@ -3,15 +3,19 @@
 //! Each command runs in a fresh nixvm sandbox over the same state, so a
 //! build's commands see each other's results:
 //!
-//! * `/` is a writable root kept in a host directory, initialized by
+//! * `/` is a writable root kept in the build's [`Image`], initialized by
 //!   AzusaOS's `makeroot.sh` on the first command (see [`nixvm::azusa`]);
 //! * `/pkg/main` is the signed package tree (fetched on demand and cached in
-//!   `~/.nixvm/apkg`) under a writable overlay, as the bubblewrap sandbox of
-//!   `common/env.sh` sets it up — `archive_load` installs into it;
-//! * host directories are mounted where the build expects them (the build
-//!   directory at `/build`, the package output at `/tmp/apkg`, …).
+//!   `~/.nixvm/apkg`) under a writable overlay, its changes in the image too,
+//!   as the bubblewrap sandbox of `common/env.sh` sets it up — `archive_load`
+//!   installs into it;
+//! * more of the image is mounted where the build expects it (the build
+//!   directory at `/build`, the package output at `/tmp/apkg`), and host
+//!   directories read-only or as scratch (the recipes).
 //!
-//! What lives in host directories is shown as root's (see [`OwnerMap`]).
+//! What the guest writes stays in the image: nothing of it reaches the
+//! host's filesystem, but the packages copied out of it afterwards. Host
+//! directories are shown as root's (see [`OwnerMap`]).
 
 use std::io::Write;
 use std::os::unix::fs::MetadataExt;
@@ -22,18 +26,31 @@ use nixvm::azusa::{self, Azusa};
 use nixvm::fs::{MountFs, Overlay, Passthrough, TmpFs};
 use nixvm::sandbox::{Capture, Network, Sandbox, SandboxBuilder};
 
+use crate::image::Image;
 use crate::info;
 use crate::ownmap::OwnerMap;
 use crate::util::shell_quote;
 
-/// A host directory mounted in the guest.
+/// The image's directory holding the guest root's changes.
+pub const IMAGE_ROOT: &str = "/root";
+/// The image's directory holding `/pkg/main`'s changes.
+pub const IMAGE_PKG_MAIN: &str = "/pkg-main";
+
+/// A directory of the build's image mounted in the guest.
+#[derive(Debug, Clone)]
+pub struct ImageMount {
+    /// The image's directory.
+    pub dir: String,
+    pub guest: String,
+}
+
+/// A host directory mounted in the guest: read-only, or writable with the
+/// changes kept in memory for one command (`scratch`). The guest never
+/// writes to the host.
 #[derive(Debug, Clone)]
 pub struct HostMount {
     pub host: PathBuf,
     pub guest: String,
-    /// Read-only, or writable with changes kept in memory for one command
-    /// (`scratch`).
-    pub read_only: bool,
     pub scratch: bool,
 }
 
@@ -51,6 +68,8 @@ pub struct Vm {
     az: Azusa,
     platform: &'static str,
     state: PathBuf,
+    image: Image,
+    image_mounts: Vec<ImageMount>,
     mounts: Vec<HostMount>,
     ncpus: usize,
     mem_bytes: Option<u64>,
@@ -131,27 +150,36 @@ pub fn open_db_with(
 }
 
 impl Vm {
-    /// A sandbox whose state (root and `/pkg/main` changes) lives in `state`,
-    /// emptied first (its `root` and `pkg-main`; what else is there stays
-    /// until [`Vm::cleanup`]).
+    /// A sandbox whose root and `/pkg/main` changes live in `image`, which
+    /// also serves `image_mounts`; host state (made if missing) in `state`.
+    /// Both go at [`Vm::cleanup`].
     pub fn new(
         az: Azusa,
         platform: &'static str,
         state: &Path,
+        image: Image,
+        image_mounts: Vec<ImageMount>,
         mounts: Vec<HostMount>,
     ) -> Result<Self, String> {
-        for sub in ["root", "pkg-main"] {
-            let d = state.join(sub);
-            crate::util::remove_all(&d).map_err(|e| format!("{}: {e}", d.display()))?;
-            std::fs::create_dir_all(&d).map_err(|e| format!("{}: {e}", d.display()))?;
+        let err = |e: std::io::Error| format!("{}: {e}", image.path().display());
+        std::fs::create_dir_all(state).map_err(|e| format!("{}: {e}", state.display()))?;
+        for dir in [IMAGE_ROOT, IMAGE_PKG_MAIN]
+            .into_iter()
+            .chain(image_mounts.iter().map(|m| m.dir.as_str()))
+        {
+            image.mkdir_all(dir, 0o755).map_err(err)?;
         }
         // common/init.sh's envcheck wants proof of a sandboxed /pkg/main.
-        let _ = std::fs::create_dir_all(state.join("root/.pkg-main-rw"));
+        image
+            .mkdir_all(&format!("{IMAGE_ROOT}/.pkg-main-rw"), 0o755)
+            .map_err(err)?;
         let md = std::fs::metadata(state).map_err(|e| e.to_string())?;
         Ok(Self {
             az,
             platform,
             state: state.to_path_buf(),
+            image,
+            image_mounts,
             mounts,
             ncpus: std::thread::available_parallelism().map_or(1, usize::from),
             mem_bytes: None,
@@ -172,20 +200,39 @@ impl Vm {
         self.mem_bytes = Some(bytes);
     }
 
-    /// Host path of the guest's `/pkg/main` overlay upper directory.
-    pub fn pkg_main_upper(&self) -> PathBuf {
-        self.state.join("pkg-main")
+    /// The build's disk.
+    pub fn image(&self) -> &Image {
+        &self.image
     }
 
-    /// Remove the sandbox's state.
-    pub fn cleanup(&self) {
+    /// The image's path of guest path `p`, when an image mount has it.
+    pub fn image_path(&self, p: &str) -> Option<String> {
+        self.image_mounts.iter().find_map(|m| {
+            let rest = p.strip_prefix(m.guest.as_str())?;
+            (rest.is_empty() || rest.starts_with('/')).then(|| format!("{}{rest}", m.dir))
+        })
+    }
+
+    /// The image's directory of the guest's `/pkg/main` overlay upper.
+    pub fn pkg_main_upper(&self) -> &'static str {
+        IMAGE_PKG_MAIN
+    }
+
+    /// Remove the sandbox's state, and its image unless `keep`.
+    pub fn cleanup(&self, keep: bool) {
         let _ = crate::util::remove_all(&self.state);
+        if keep {
+            let _ = self.image.flush();
+            info!("Build image kept: {}", self.image.path().display());
+        } else {
+            let _ = std::fs::remove_file(self.image.path());
+        }
     }
 
     fn builder(&self, cwd: &str, argv: Vec<String>) -> SandboxBuilder {
         let (uid, gid) = (self.uid, self.gid);
-        let root = self.state.join("root");
-        let pkg_main = self.pkg_main_upper();
+        let root = self.image.mount(IMAGE_ROOT);
+        let pkg_main = self.image.mount(IMAGE_PKG_MAIN);
         let az = self.az.clone();
         let mut b = Sandbox::builder()
             .arch(self.az.arch())
@@ -193,27 +240,29 @@ impl Vm {
             .ncpus(self.ncpus)
             .network(Network::Host)
             .mount("/", move || {
-                let upper = OwnerMap::new(Passthrough::new(&root), uid, gid);
                 with_mount_points(Box::new(Overlay::new(
                     Box::new(TmpFs::new()),
-                    Box::new(upper),
+                    Box::new(root.clone()),
                 )))
             })
             .mount(azusa::PKG_MAIN, move || {
-                let upper = OwnerMap::new(Passthrough::new(&pkg_main), uid, gid);
-                Box::new(Overlay::new(az.pkg_fs(), Box::new(upper))) as Box<dyn MountFs>
+                Box::new(Overlay::new(az.pkg_fs(), Box::new(pkg_main.clone()))) as Box<dyn MountFs>
             });
+        for m in &self.image_mounts {
+            let fs = self.image.mount(&m.dir);
+            b = b.mount(m.guest.clone(), move || -> Box<dyn MountFs> {
+                Box::new(fs.clone())
+            });
+        }
         for m in &self.mounts {
             let host = m.host.clone();
-            let (ro, scratch) = (m.read_only, m.scratch);
+            let scratch = m.scratch;
             b = b.mount(m.guest.clone(), move || -> Box<dyn MountFs> {
+                let lower = OwnerMap::new(Passthrough::read_only(&host), uid, gid);
                 if scratch {
-                    let lower = OwnerMap::new(Passthrough::read_only(&host), uid, gid);
                     Box::new(Overlay::new(Box::new(lower), Box::new(TmpFs::new())))
-                } else if ro {
-                    Box::new(OwnerMap::new(Passthrough::read_only(&host), uid, gid))
                 } else {
-                    Box::new(OwnerMap::new(Passthrough::new(&host), uid, gid))
+                    Box::new(lower)
                 }
             });
         }

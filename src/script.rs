@@ -6,11 +6,10 @@
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
-use std::time::SystemTime;
 
-use crate::build::{GUEST_BUILD, GUEST_RECIPES, Settings};
+use crate::build::{GUEST_BUILD, GUEST_OUT, GUEST_RECIPES, IMAGE_OUT, Settings};
 use crate::recipe::{Package, Script};
-use crate::{finalize, info, util};
+use crate::{info, util};
 
 /// The environment a script starts with (`common/env.sh`'s, plus
 /// `SOURCE_DATE_EPOCH`).
@@ -51,10 +50,6 @@ pub fn build(
         &format!("{}.{}-{}", pkg.category(), pkg.name(), script.version),
     )?;
 
-    let pkgbase = format!("{GUEST_BUILD}/{}-{}", pkg.name(), script.version);
-    let host_base = settings.host_path(&pkgbase).unwrap();
-    let started = SystemTime::now();
-
     let exec = if fs::metadata(&script.path).is_ok_and(|m| m.permissions().mode() & 0o111 != 0) {
         format!("./{}", util::shell_quote(&file))
     } else {
@@ -69,34 +64,23 @@ pub fn build(
         format!("dbus-uuidgen --ensure=/etc/machine-id 2>/dev/null || true; exec {exec}"),
     ]);
     // the host's terminal: DEBUG=1 drops into an interactive shell on error
-    let code = vm.interactive(&cwd, argv, &[])?;
-
-    if !settings.keep {
-        let _ = util::remove_all(&host_base);
-    }
-    vm.cleanup();
-    if code != 0 {
-        return Err(format!("{file} failed with exit code {code}"));
-    }
-
-    // what the script wrote: the packages of this name, made since it started
-    let prefix = format!("{}.{}.", pkg.category(), pkg.name());
-    let mut out: Vec<PathBuf> = fs::read_dir(&settings.out_dir)
-        .map_err(|e| format!("{}: {e}", settings.out_dir.display()))?
-        .flatten()
-        .filter(|e| {
-            let n = e.file_name().to_string_lossy().into_owned();
-            n.starts_with(&prefix)
-                && n.ends_with(".squashfs")
-                && e.metadata()
-                    .and_then(|m| m.modified())
-                    .is_ok_and(|t| t >= started)
-        })
-        .map(|e| e.path())
-        .collect();
-    out.sort();
-    for p in &out {
-        finalize::publish_unsigned(p);
-    }
-    Ok(out)
+    let res = vm.interactive(&cwd, argv, &[]).and_then(|code| {
+        if code != 0 {
+            return Err(format!("{file} failed with exit code {code}"));
+        }
+        // what the script wrote: the packages of this name
+        let prefix = format!("{}.{}.", pkg.category(), pkg.name());
+        let img = vm.image();
+        let made: Vec<String> = img
+            .read_dir(IMAGE_OUT)
+            .map_err(|e| format!("{GUEST_OUT}: {e}"))?
+            .into_iter()
+            .map(|(n, _)| n)
+            .filter(|n| n.starts_with(&prefix) && n.ends_with(".squashfs"))
+            .map(|n| format!("{IMAGE_OUT}/{n}"))
+            .collect();
+        crate::build::export(img, &made, &settings.out_dir)
+    });
+    vm.cleanup(settings.keep);
+    res
 }

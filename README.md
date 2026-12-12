@@ -101,13 +101,14 @@ Build options:
 | `-V`, `--pkg-version` | Version to build (default: the latest) |
 | `--arch` | `amd64`, `arm64` or `386` (default: the host's) |
 | `--script` | Build from the `.sh` script even when there is a `build.toml` |
-| `--keep` | Keep the build directory afterwards (it is always kept on failure) |
+| `--keep` | Keep the build's disk image afterwards, failed or not (its path is printed) |
 | `--offline` | Use only cached packages and downloads |
 | `-j`, `--jobs` | Guest CPUs (default: all) |
 | `--mem` | Guest memory ceiling in GiB |
 | `--debug` | Scripts: open a shell in the sandbox when the build fails (`DEBUG=1`) |
 | `--out-dir` | Where packages go (`$APKG_OUT`, default `/tmp/apkg`) |
-| `--build-dir` | Host directory used as `/build` (`$APKG_BUILD_DIR`, default `/build` if writable, else `~/.cache/apkg-build/build`) |
+| `--build-dir` | Where the builds' disk images go (`$APKG_BUILD_DIR`, default `~/.cache/apkg-build/build`) |
+| `--disk-size GIB` | The most a build can write (default 128): the image is sparse, so it takes only what's written |
 | `--unsigned PATH` | An unsigned package (`<name>.<os>.<arch>.squashfs`) or a directory of them, served in `/pkg/main` over the repository's, to build against packages not released yet; repeatable |
 
 Running as root also copies packages to `/var/lib/apkg/unsigned/`, for a local
@@ -133,20 +134,26 @@ When a package has both, `build.toml` is used unless `--script` is given.
 
 ## The Build Sandbox
 
-Each build gets a fresh nixvm sandbox:
+Each build gets a fresh nixvm sandbox and its own disk: an ext4 filesystem in
+a sparse image file (`<package>-<version>.<arch>.ext4` in the build directory),
+made with [fstool](https://crates.io/crates/fstool). Everything the build
+writes goes to that disk, never to a host directory; the packages are copied
+out of it at the end, and the image is removed (`--keep` keeps it, to mount or
+open with fstool).
 
 | Guest path | What it is |
 |------------|------------|
-| `/` | A writable root, initialized by Azusa's `makeroot.sh` (kept under `~/.cache/apkg-build/vm` during the build) |
-| `/pkg/main` | The signed Azusa package tree (cached in `~/.nixvm/apkg`), under a writable overlay; on an AzusaOS host, the host's own `/pkg/main` for its architecture (`NIXVM_HOST_PKG=0` to use the index instead) |
-| `/build` | The host build directory |
-| `/tmp/apkg` | The host output directory |
-| `/root/azusa-opensource-recipes` | The recipes repository (changes made there are discarded) |
+| `/` | A writable root, initialized by Azusa's `makeroot.sh`, its changes on the build's disk |
+| `/pkg/main` | The signed Azusa package tree (cached in `~/.nixvm/apkg`), under a writable overlay on the build's disk; on an AzusaOS host, the host's own `/pkg/main` for its architecture (`NIXVM_HOST_PKG=0` to use the index instead) |
+| `/build` | The build directory, on the build's disk |
+| `/tmp/apkg` | Where packages are written, on the build's disk (copied to `--out-dir` after) |
+| `/root/azusa-opensource-recipes` | The recipes repository, read from the host (changes made there are discarded) |
 
-Host files show as owned by root in the guest, so packages never carry the
-invoking user's uid. The guest has network access; `/build/bin` (first in
-`PATH`) holds a no-op `ldconfig`, as installs that run one would otherwise
-walk every package's libraries.
+On its disk the build is root, as on a real machine: files keep the owners and
+modes it gives them, and the host user's permissions don't come into it. The
+guest has network access; `/build/bin` (first in `PATH`) holds a no-op
+`ldconfig`, as installs that run one would otherwise walk every package's
+libraries.
 
 ## build.toml Format
 

@@ -2,29 +2,31 @@
 //! sub-packages (core, libs, dev, doc, fonts, mod), and archive each as a
 //! SquashFS package.
 //!
-//! The install directory (`$D`) is a host directory, so the file shuffling
-//! happens here on the host; tools (patchelf, ldconfig, objcopy,
-//! mksquashfs) run in the guest. Symlinks in `$D` point to `/pkg/main/…`,
-//! which is resolved inside `$D` ([`BuildEnv::resolve`]), never on the host.
+//! The install directory (`$D`) is in the build's image, and the file
+//! shuffling happens from here, through the image; tools (patchelf,
+//! ldconfig, objcopy, mksquashfs) run in the guest. Symlinks in `$D` point
+//! to `/pkg/main/…`, which is resolved inside `$D` ([`BuildEnv::resolve`]).
 
 use std::collections::VecDeque;
 use std::fs;
-use std::io::{Read, Seek, SeekFrom};
-use std::os::unix::fs::{PermissionsExt, symlink};
-use std::path::{Path, PathBuf};
+use std::io;
+use std::path::Path;
 
 use crate::build::{BuildEnv, GUEST_OUT};
+use crate::image::{Image, Kind};
 use crate::info;
-use crate::util::{self, find_files, is_real_dir, lexists, shell_quote, trim_os_arch};
+use crate::util::{shell_quote, trim_os_arch};
 
 const PATCHELF: &str = "/pkg/main/dev-util.patchelf.core/bin/patchelf";
 
-/// The `PT_INTERP` of an ELF file: `Ok(None)` for an ELF without one (or not
-/// an ELF at all).
-pub fn elf_interpreter(path: &Path) -> std::io::Result<Option<String>> {
-    let mut f = fs::File::open(path)?;
+/// The `PT_INTERP` of an ELF file, read with `read_at` (offset and buffer;
+/// bytes read, short only at the end): `Ok(None)` for an ELF without one
+/// (or not an ELF at all).
+pub fn elf_interpreter(
+    read_at: &mut dyn FnMut(u64, &mut [u8]) -> io::Result<usize>,
+) -> io::Result<Option<String>> {
     let mut h = [0u8; 64];
-    let n = f.read(&mut h)?;
+    let n = read_at(0, &mut h)?;
     if n < 52 || &h[..4] != b"\x7fELF" {
         return Ok(None);
     }
@@ -68,8 +70,7 @@ pub fn elf_interpreter(path: &Path) -> std::io::Result<Option<String>> {
         return Ok(None);
     }
     for i in 0..u64::from(phnum) {
-        f.seek(SeekFrom::Start(phoff + i * u64::from(phentsize)))?;
-        if f.read_exact(&mut ph).is_err() {
+        if read_at(phoff + i * u64::from(phentsize), &mut ph)? != ph.len() {
             return Ok(None);
         }
         if u32_at(&ph, 0) != 3 {
@@ -84,8 +85,9 @@ pub fn elf_interpreter(path: &Path) -> std::io::Result<Option<String>> {
             return Ok(None);
         }
         let mut buf = vec![0u8; size as usize];
-        f.seek(SeekFrom::Start(off))?;
-        f.read_exact(&mut buf)?;
+        if read_at(off, &mut buf)? != buf.len() {
+            return Ok(None);
+        }
         let s = buf.split(|&b| b == 0).next().unwrap_or(&[]);
         return Ok(Some(String::from_utf8_lossy(s).into_owned()));
     }
@@ -107,15 +109,26 @@ fn fixed_interpreter(interp: &str) -> Option<&'static str> {
 }
 
 impl BuildEnv<'_> {
-    /// Host path of `p` (`/pkg/main/…`) in `$D`, not following symlinks.
-    fn d(&self, p: &str) -> PathBuf {
-        self.host(&self.dist).join(p.trim_start_matches('/'))
+    /// The image's path of `p` (`/pkg/main/…`) in `$D`, not following
+    /// symlinks.
+    fn d(&self, p: &str) -> String {
+        format!(
+            "{}/{}",
+            self.img_path(&self.dist),
+            p.trim_start_matches('/')
+        )
     }
 
-    /// Host path `p` resolves to inside `$D`: symlinks followed, absolute
-    /// targets taken relative to `$D`. `None` if it doesn't exist.
-    pub fn resolve(&self, p: &str) -> Option<PathBuf> {
-        let root = self.host(&self.dist);
+    /// `p` in `$D` is a directory, not a symlink to one.
+    fn d_real_dir(&self, p: &str) -> bool {
+        self.img().is_dir(&self.d(p))
+    }
+
+    /// The image's path `p` resolves to inside `$D`: symlinks followed,
+    /// absolute targets taken relative to `$D`. `None` if it doesn't exist.
+    pub fn resolve(&self, p: &str) -> Option<String> {
+        let img = self.img();
+        let root = self.img_path(&self.dist);
         let mut todo: VecDeque<String> = p
             .split('/')
             .filter(|c| !c.is_empty())
@@ -132,14 +145,14 @@ impl BuildEnv<'_> {
                 }
                 _ => cur.push(c),
             }
-            let hp = root.join(cur.join("/"));
-            let md = fs::symlink_metadata(&hp).ok()?;
+            let hp = format!("{root}/{}", cur.join("/"));
+            let md = img.lstat(&hp)?;
             if md.is_symlink() {
                 hops += 1;
                 if hops > 40 {
                     return None;
                 }
-                let t = fs::read_link(&hp).ok()?.to_string_lossy().into_owned();
+                let t = img.readlink(&hp).ok()?;
                 cur.pop();
                 if t.starts_with('/') {
                     cur.clear();
@@ -149,39 +162,39 @@ impl BuildEnv<'_> {
                 }
             }
         }
-        Some(root.join(cur.join("/")))
+        Some(format!("{root}/{}", cur.join("/")))
     }
 
     /// `p` in `$D` is a directory, symlinks followed.
     fn d_is_dir(&self, p: &str) -> bool {
-        self.resolve(p).is_some_and(|h| is_real_dir(&h))
+        self.resolve(p).is_some_and(|h| self.img().is_dir(&h))
     }
 
     // ---- fixelf ---------------------------------------------------------
 
     pub fn fix_elf(&self) -> Result<(), String> {
         info!("Running fixelf...");
-        let dist = self.host(&self.dist);
+        let img = self.img();
+        let dist = self.img_path(&self.dist);
         let mut todo = Vec::new();
-        util::walk(&dist, &mut |p, ft| {
-            if !ft.is_file() {
+        img.walk(&dist, &mut |rel, kind| {
+            if kind != Kind::File {
                 return;
             }
-            let Ok(md) = fs::metadata(p) else { return };
-            if md.permissions().mode() & 0o100 == 0 {
+            let p = format!("{dist}/{rel}");
+            if img.lstat(&p).is_none_or(|m| m.mode & 0o100 == 0) {
                 return;
             }
-            match elf_interpreter(p) {
+            match elf_interpreter(&mut |off, buf| img.read_at(&p, off, buf)) {
                 Ok(Some(interp)) => {
                     if let Some(to) = fixed_interpreter(&interp) {
-                        let rel = p.strip_prefix(&dist).unwrap_or(p);
-                        todo.push((format!("{}/{}", self.dist, rel.display()), to));
+                        todo.push((format!("{}/{rel}", self.dist), to));
                     } else if !interp.starts_with("/pkg/main/") {
-                        info!("Unknown interpreter: {interp} ({})", p.display());
+                        info!("Unknown interpreter: {interp} ($D/{rel})");
                     }
                 }
                 Ok(None) => {}
-                Err(e) => info!("fixelf: {}: {e}", p.display()),
+                Err(e) => info!("fixelf: $D/{rel}: {e}"),
             }
         });
         if todo.is_empty() {
@@ -221,14 +234,15 @@ impl BuildEnv<'_> {
     fn org_move_lib(&self) -> Result<(), String> {
         info!("Fixing libs...");
         // no .la files: https://wiki.gentoo.org/wiki/Project:Quality_Assurance/Handling_Libtool_Archives
-        let dist = self.host(&self.dist);
-        for p in find_files(&dist, &["*.la"]) {
-            info!("remove: $D/{}", p.display());
-            let _ = fs::remove_file(dist.join(p));
+        let img = self.img();
+        let dist = self.img_path(&self.dist);
+        for p in img.find_files(&dist, &["*.la"]) {
+            info!("remove: $D/{p}");
+            let _ = img.remove(&format!("{dist}/{p}"));
         }
         for sub in ["lib", "lib32", "lib64"] {
             let src = format!("{}/{sub}", self.dir("core"));
-            if is_real_dir(&self.d(&src)) {
+            if self.d_real_dir(&src) {
                 self.move_and_link_dir(&src, &format!("{}/{sub}", self.dir("libs")))?;
             }
         }
@@ -240,20 +254,21 @@ impl BuildEnv<'_> {
             return Ok(());
         }
         let lib = self.lib();
+        let img = self.img();
         for typ in ["core", "libs", "dev"] {
             let base = self.d(&self.dir(typ));
-            let (l, l64) = (base.join("lib"), base.join(&lib));
-            if lexists(&l) && !lexists(&l64) {
+            let (l, l64) = (format!("{base}/lib"), format!("{base}/{lib}"));
+            if img.exists(&l) && !img.exists(&l64) {
                 info!("rename {}/lib to {lib}", self.dir(typ));
-                fs::rename(&l, &l64).map_err(|e| e.to_string())?;
-                symlink(&lib, &l).map_err(|e| e.to_string())?;
-            } else if is_real_dir(&l) && is_real_dir(&l64) {
+                img.rename(&l, &l64).map_err(|e| e.to_string())?;
+                img.symlink(&lib, &l).map_err(|e| e.to_string())?;
+            } else if img.is_dir(&l) && img.is_dir(&l64) {
                 info!("merge {}/lib into {lib}", self.dir(typ));
-                move_contents(&l, &l64)?;
-                fs::remove_dir(&l).map_err(|e| format!("{}: {e}", l.display()))?;
+                move_contents(img, &l, &l64)?;
+                img.remove(&l).map_err(|e| format!("{l}: {e}"))?;
             }
-            if is_real_dir(&l64) && !lexists(&l) {
-                symlink(&lib, &l).map_err(|e| e.to_string())?;
+            if img.is_dir(&l64) && !img.exists(&l) {
+                img.symlink(&lib, &l).map_err(|e| e.to_string())?;
             }
         }
         Ok(())
@@ -268,26 +283,24 @@ impl BuildEnv<'_> {
         } else {
             &["lib64", "lib32"]
         };
+        let img = self.img();
         for sub in subs {
             let src = self.d(&format!("{libs}/{sub}"));
-            if !is_real_dir(&src) {
+            if !img.is_dir(&src) {
                 continue;
             }
             let tgt = self.d(&format!("{dev}/{sub}"));
-            fs::create_dir_all(&tgt).map_err(|e| format!("{}: {e}", tgt.display()))?;
-            if *sub == "lib64" && !lexists(&self.d(&format!("{dev}/lib"))) {
-                symlink("lib64", self.d(&format!("{dev}/lib"))).map_err(|e| e.to_string())?;
+            img.mkdir_all(&tgt, 0o755)
+                .map_err(|e| format!("{tgt}: {e}"))?;
+            let dev_lib = self.d(&format!("{dev}/lib"));
+            if *sub == "lib64" && !img.exists(&dev_lib) {
+                img.symlink("lib64", &dev_lib).map_err(|e| e.to_string())?;
             }
-            let mut names: Vec<_> = fs::read_dir(&src)
-                .map_err(|e| e.to_string())?
-                .flatten()
-                .map(|e| e.file_name())
-                .collect();
-            names.sort();
-            for n in names {
-                if !lexists(&tgt.join(&n)) {
-                    let to = format!("{libs}/{sub}/{}", n.to_string_lossy());
-                    symlink(&to, tgt.join(&n)).map_err(|e| e.to_string())?;
+            for (n, _) in img.read_dir(&src).map_err(|e| e.to_string())? {
+                let link = format!("{tgt}/{n}");
+                if !img.exists(&link) {
+                    let to = format!("{libs}/{sub}/{n}");
+                    img.symlink(&to, &link).map_err(|e| e.to_string())?;
                 }
             }
         }
@@ -295,17 +308,19 @@ impl BuildEnv<'_> {
     }
 
     fn org_move_etc(&self) -> Result<(), String> {
+        let img = self.img();
         let etc = self.d("/etc");
-        if !is_real_dir(&etc) {
+        if !img.is_dir(&etc) {
             return Ok(());
         }
         let tgt = self.d(&format!("{}/etc", self.dir("core")));
-        if lexists(&tgt) {
-            move_contents(&etc, &tgt)?;
-            fs::remove_dir(&etc).map_err(|e| e.to_string())
+        if img.exists(&tgt) {
+            move_contents(img, &etc, &tgt)?;
+            img.remove(&etc).map_err(|e| e.to_string())
         } else {
-            fs::create_dir_all(self.d(&self.dir("core"))).map_err(|e| e.to_string())?;
-            fs::rename(&etc, &tgt).map_err(|e| e.to_string())
+            img.mkdir_all(&self.d(&self.dir("core")), 0o755)
+                .map_err(|e| e.to_string())?;
+            img.rename(&etc, &tgt).map_err(|e| e.to_string())
         }
     }
 
@@ -319,34 +334,33 @@ impl BuildEnv<'_> {
         );
         for sub in ["pkgconfig", "cmake"] {
             let p = format!("{libs}/{lib}/{sub}");
-            if self.d_is_dir(&p) && is_real_dir(&self.d(&p)) {
+            if self.d_is_dir(&p) && self.d_real_dir(&p) {
                 self.move_and_link_dir(&p, &format!("{dev}/{sub}"))?;
             }
             let p = format!("{core}/share/{sub}");
-            if self.d_is_dir(&p) && is_real_dir(&self.d(&p)) {
+            if self.d_is_dir(&p) && self.d_real_dir(&p) {
                 self.move_and_link_dir(&p, &format!("{dev}/{sub}"))?;
             }
         }
         let p = format!("{core}/include");
-        if is_real_dir(&self.d(&p)) {
+        if self.d_real_dir(&p) {
             self.move_and_link_dir(&p, &format!("{dev}/include"))?;
         }
+        let img = self.img();
         let libdir = format!("{libs}/{lib}");
-        if let Some(h) = self.resolve(&libdir).filter(|h| is_real_dir(h)) {
-            for f in find_files(&h, &["*.a"]) {
-                let f = f.display().to_string();
+        if let Some(h) = self.resolve(&libdir).filter(|h| img.is_dir(h)) {
+            for f in img.find_files(&h, &["*.a"]) {
                 self.move_and_link_file(&format!("{libdir}/{f}"), &format!("{dev}/{lib}/{f}"))?;
             }
         }
         // deterministic archives
-        let devh = self.d(&dev);
-        let list = find_files(&devh, &["*.a"]);
+        let list = img.find_files(&self.d(&dev), &["*.a"]);
         if !list.is_empty() {
             let mut script = String::new();
             for f in list {
                 script.push_str(&format!(
                     "objcopy --enable-deterministic-archives {}\n",
-                    shell_quote(&format!("{}{dev}/{}", self.dist, f.display()))
+                    shell_quote(&format!("{}{dev}/{f}", self.dist))
                 ));
             }
             self.sh_in("/", &script)?;
@@ -358,7 +372,7 @@ impl BuildEnv<'_> {
         let (core, doc) = (self.dir("core"), self.dir("doc"));
         for sub in ["man", "info"] {
             for src in [format!("{core}/{sub}"), format!("{core}/share/{sub}")] {
-                if is_real_dir(&self.d(&src)) {
+                if self.d_real_dir(&src) {
                     self.move_and_link_dir(&src, &format!("{doc}/{sub}"))?;
                 }
             }
@@ -368,15 +382,18 @@ impl BuildEnv<'_> {
 
     fn org_fix_udev(&self) -> Result<(), String> {
         let (core, libs) = (self.dir("core"), self.dir("libs"));
+        let img = self.img();
         let udev = self.d("/lib/udev");
-        if is_real_dir(&udev) {
+        if img.is_dir(&udev) {
             // badly installed udev rules
-            fs::create_dir_all(self.d(&core)).map_err(|e| e.to_string())?;
-            fs::rename(&udev, self.d(&format!("{core}/udev"))).map_err(|e| e.to_string())?;
-            let _ = fs::remove_dir(self.d("/lib"));
+            img.mkdir_all(&self.d(&core), 0o755)
+                .map_err(|e| e.to_string())?;
+            img.rename(&udev, &self.d(&format!("{core}/udev")))
+                .map_err(|e| e.to_string())?;
+            let _ = img.remove(&self.d("/lib"));
         }
         let p = format!("{libs}/{}/udev", self.lib());
-        if is_real_dir(&self.d(&p)) {
+        if self.d_real_dir(&p) {
             self.move_and_link_dir(&p, &format!("{core}/udev"))?;
         }
         Ok(())
@@ -387,22 +404,22 @@ impl BuildEnv<'_> {
         if self.pkg.full_name == "media-fonts/font-util" {
             return Ok(());
         }
+        let img = self.img();
         let main = self.d("/pkg/main");
-        let Ok(rd) = fs::read_dir(&main) else {
+        let Ok(rd) = img.read_dir(&main) else {
             return Ok(());
         };
-        for e in rd.flatten() {
-            let name = e.file_name().to_string_lossy().into_owned();
+        for (name, _) in rd {
             if !name.starts_with("media-fonts.font-util.core") {
                 continue;
             }
-            let fonts = main.join(&name).join("share/fonts");
-            if !is_real_dir(&fonts) {
+            let fonts = format!("{main}/{name}/share/fonts");
+            if !img.is_dir(&fonts) {
                 continue;
             }
             let tgt = self.d(&self.dir("fonts"));
-            fs::create_dir_all(&tgt).map_err(|e| e.to_string())?;
-            move_contents(&fonts, &tgt)?;
+            img.mkdir_all(&tgt, 0o755).map_err(|e| e.to_string())?;
+            move_contents(img, &fonts, &tgt)?;
         }
         Ok(())
     }
@@ -415,15 +432,14 @@ impl BuildEnv<'_> {
         let Some(h) = self.resolve(&libdir) else {
             return Ok(());
         };
-        let Ok(rd) = fs::read_dir(&h) else {
+        let Ok(rd) = self.img().read_dir(&h) else {
             return Ok(());
         };
-        let mut subs: Vec<String> = rd
-            .flatten()
-            .map(|e| e.file_name().to_string_lossy().into_owned())
+        let subs: Vec<String> = rd
+            .into_iter()
+            .map(|(n, _)| n)
             .filter(|n| n.starts_with("python"))
             .collect();
-        subs.sort();
         for sub in subs {
             // this belongs in a python module package: which python is it?
             let prefix = sub.trim_start_matches("python");
@@ -441,7 +457,9 @@ impl BuildEnv<'_> {
             let ver = link.rsplit('/').next().unwrap_or(link);
             let ver = trim_os_arch(ver.trim_start_matches("dev-lang.python.core."));
             let modd = format!("{}.py{ver}", self.dir("mod"));
-            fs::create_dir_all(self.d(&format!("{modd}/lib"))).map_err(|e| e.to_string())?;
+            self.img()
+                .mkdir_all(&self.d(&format!("{modd}/lib")), 0o755)
+                .map_err(|e| e.to_string())?;
             self.move_and_link_dir(&format!("{libdir}/{sub}"), &format!("{modd}/lib/{sub}"))?;
         }
         Ok(())
@@ -451,57 +469,58 @@ impl BuildEnv<'_> {
     /// symlink to `dst`. Both are `/pkg/main/…` paths.
     fn move_and_link_dir(&self, src: &str, dst: &str) -> Result<(), String> {
         info!("Move & link {src} to {dst}");
+        let img = self.img();
         let (hs, hd) = (self.d(src), self.d(dst));
-        fs::create_dir_all(&hd).map_err(|e| format!("{}: {e}", hd.display()))?;
-        move_contents(&hs, &hd)?;
-        fs::remove_dir(&hs).map_err(|e| format!("{}: {e}", hs.display()))?;
-        symlink(dst, &hs).map_err(|e| format!("{}: {e}", hs.display()))
+        img.mkdir_all(&hd, 0o755)
+            .map_err(|e| format!("{hd}: {e}"))?;
+        move_contents(img, &hs, &hd)?;
+        img.remove(&hs).map_err(|e| format!("{hs}: {e}"))?;
+        img.symlink(dst, &hs).map_err(|e| format!("{hs}: {e}"))
     }
 
     fn move_and_link_file(&self, src: &str, dst: &str) -> Result<(), String> {
         info!("Move & link {src} to {dst}");
+        let img = self.img();
         let (hs, hd) = (self.d(src), self.d(dst));
-        if let Some(parent) = hd.parent() {
-            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        if let Some((parent, _)) = hd.rsplit_once('/') {
+            img.mkdir_all(parent, 0o755).map_err(|e| e.to_string())?;
         }
-        fs::rename(&hs, &hd).map_err(|e| format!("{}: {e}", hs.display()))?;
-        symlink(dst, &hs).map_err(|e| format!("{}: {e}", hs.display()))
+        img.rename(&hs, &hd).map_err(|e| format!("{hs}: {e}"))?;
+        img.symlink(dst, &hs).map_err(|e| format!("{hs}: {e}"))
     }
 
     // ---- archive --------------------------------------------------------
 
-    /// Make the `.squashfs` packages; returns their host paths.
-    pub fn archive(&self) -> Result<Vec<PathBuf>, String> {
+    /// Make the `.squashfs` packages; returns their paths in the image.
+    pub fn archive(&self) -> Result<Vec<String>, String> {
+        let img = self.img();
         let info_file = self.pkg.dir.join("azusa.yaml");
         let tgt = self.d(&self.dir("core"));
         // into the core package, when there is one (as `archive` does)
-        if info_file.is_file() && is_real_dir(&tgt) {
-            fs::copy(&info_file, tgt.join("azusa.yaml"))
+        if info_file.is_file() && img.is_dir(&tgt) {
+            img.copy_in(&info_file, &format!("{tgt}/azusa.yaml"))
                 .map_err(|e| format!("failed to copy azusa.yaml: {e}"))?;
         }
 
         // suid files are worth a warning
-        util::walk(&self.host(&self.dist), &mut |p, ft| {
-            if ft.is_file() && fs::metadata(p).is_ok_and(|m| m.permissions().mode() & 0o6000 != 0) {
-                info!(
-                    "WARNING: package contains a suid/sgid file: {}",
-                    p.display()
-                );
+        let dist = self.img_path(&self.dist);
+        img.walk(&dist, &mut |rel, kind| {
+            if kind == Kind::File
+                && img
+                    .lstat(&format!("{dist}/{rel}"))
+                    .is_some_and(|m| m.mode & 0o6000 != 0)
+            {
+                info!("WARNING: package contains a suid/sgid file: $D/{rel}");
             }
         });
 
         if self.i.has_option("skip_symlinks") {
             // keep the packages out of azusa.symlinks, as skipsymlinks
-            for e in fs::read_dir(self.d("/pkg/main"))
-                .into_iter()
-                .flatten()
-                .flatten()
-            {
-                info!(
-                    "Marking {} as excluded from global symlinks",
-                    e.file_name().to_string_lossy()
-                );
-                fs::write(e.path().join(".skipsymlinks"), b"").map_err(|e| e.to_string())?;
+            let main = self.d("/pkg/main");
+            for (name, _) in img.read_dir(&main).into_iter().flatten() {
+                info!("Marking {name} as excluded from global symlinks");
+                img.write(&format!("{main}/{name}/.skipsymlinks"), b"", 0o644)
+                    .map_err(|e| e.to_string())?;
             }
         }
 
@@ -509,16 +528,20 @@ impl BuildEnv<'_> {
         let mut conf: Vec<String> = Vec::new();
         for sub in ["lib64", "lib32", "lib"] {
             let dir = format!("{libs}/{sub}");
-            if is_real_dir(&self.d(&dir)) {
+            if self.d_real_dir(&dir) {
                 conf.push(format!("{dir}\n"));
-                if is_real_dir(&self.d(&format!("{dir}/{}", self.chost))) {
+                if self.d_real_dir(&format!("{dir}/{}", self.chost)) {
                     conf.push(format!("{dir}/{}\n", self.chost));
                 }
             }
         }
         if !conf.is_empty() {
-            fs::write(self.d(&format!("{libs}/.ld.so.conf")), conf.concat())
-                .map_err(|e| format!("while creating .ld.so.conf: {e}"))?;
+            img.write(
+                &self.d(&format!("{libs}/.ld.so.conf")),
+                conf.concat().as_bytes(),
+                0o644,
+            )
+            .map_err(|e| format!("while creating .ld.so.conf: {e}"))?;
             self.run(&[
                 "/pkg/main/sys-libs.glibc.core/sbin/ldconfig",
                 "--format=new",
@@ -533,17 +556,12 @@ impl BuildEnv<'_> {
         }
 
         let main = self.d("/pkg/main");
-        let mut subs: Vec<String> = fs::read_dir(&main)
-            .map_err(|e| {
-                format!(
-                    "{}: {e} (did the install put anything in $D/pkg/main?)",
-                    main.display()
-                )
-            })?
-            .flatten()
-            .map(|e| e.file_name().to_string_lossy().into_owned())
+        let subs: Vec<String> = img
+            .read_dir(&main)
+            .map_err(|e| format!("$D/pkg/main: {e} (did the install put anything there?)"))?
+            .into_iter()
+            .map(|(n, _)| n)
             .collect();
-        subs.sort();
         let mut out = Vec::new();
         for sub in subs {
             let squash = format!(
@@ -560,9 +578,7 @@ impl BuildEnv<'_> {
                 "-noappend",
             ])
             .map_err(|e| format!("while running mksquashfs: {e}"))?;
-            let host = self.host(&squash);
-            publish_unsigned(&host);
-            out.push(host);
+            out.push(self.img_path(&squash));
         }
         Ok(out)
     }
@@ -570,13 +586,15 @@ impl BuildEnv<'_> {
     /// Install what was just archived into the sandbox's `/pkg/main`, as the
     /// apkg daemon loading `/var/lib/apkg/unsigned` would.
     pub fn load_archive(&self) -> Result<(), String> {
+        let img = self.img();
         let main = self.d("/pkg/main");
         let upper = self.vm.pkg_main_upper();
-        for e in fs::read_dir(&main).map_err(|e| e.to_string())?.flatten() {
-            info!("Loading {} into /pkg/main", e.file_name().to_string_lossy());
-            let tgt = upper.join(e.file_name());
-            let _ = util::remove_all(&tgt);
-            copy_tree(&e.path(), &tgt).map_err(|err| format!("{}: {err}", e.path().display()))?;
+        for (name, _) in img.read_dir(&main).map_err(|e| e.to_string())? {
+            info!("Loading {name} into /pkg/main");
+            let tgt = format!("{upper}/{name}");
+            let _ = img.remove_all(&tgt);
+            img.copy_tree(&format!("{main}/{name}"), &tgt)
+                .map_err(|err| format!("$D/pkg/main/{name}: {err}"))?;
         }
         Ok(())
     }
@@ -613,39 +631,20 @@ pub fn publish_unsigned(squash: &Path) {
     }
 }
 
-/// Move everything in `src` into `dst`, merging directories that exist in
-/// both.
-fn move_contents(src: &Path, dst: &Path) -> Result<(), String> {
-    for e in fs::read_dir(src)
-        .map_err(|e| format!("{}: {e}", src.display()))?
-        .flatten()
-    {
-        let to = dst.join(e.file_name());
-        if is_real_dir(&e.path()) && is_real_dir(&to) {
-            move_contents(&e.path(), &to)?;
-            fs::remove_dir(e.path()).map_err(|err| err.to_string())?;
+/// Move everything in `src` into `dst` (image paths), merging directories
+/// that exist in both.
+fn move_contents(img: &Image, src: &str, dst: &str) -> Result<(), String> {
+    for (name, kind) in img.read_dir(src).map_err(|e| format!("{src}: {e}"))? {
+        let (from, to) = (format!("{src}/{name}"), format!("{dst}/{name}"));
+        if kind == Kind::Dir && img.is_dir(&to) {
+            move_contents(img, &from, &to)?;
+            img.remove(&from).map_err(|err| err.to_string())?;
         } else {
-            fs::rename(e.path(), &to).map_err(|err| format!("{}: {err}", e.path().display()))?;
+            img.rename(&from, &to)
+                .map_err(|err| format!("{from}: {err}"))?;
         }
     }
     Ok(())
-}
-
-/// Copy a tree, symlinks as symlinks, modes kept.
-fn copy_tree(src: &Path, dst: &Path) -> std::io::Result<()> {
-    let md = fs::symlink_metadata(src)?;
-    if md.is_symlink() {
-        symlink(fs::read_link(src)?, dst)
-    } else if md.is_dir() {
-        fs::create_dir_all(dst)?;
-        for e in fs::read_dir(src)? {
-            let e = e?;
-            copy_tree(&e.path(), &dst.join(e.file_name()))?;
-        }
-        fs::set_permissions(dst, md.permissions())
-    } else {
-        fs::copy(src, dst).map(|_| ())
-    }
 }
 
 #[cfg(test)]
@@ -654,18 +653,21 @@ mod tests {
 
     #[test]
     fn reads_the_interpreter_of_an_elf() {
+        let of = |data: Vec<u8>| {
+            elf_interpreter(&mut |off, buf| {
+                let rest = data.get(off as usize..).unwrap_or(&[]);
+                let n = rest.len().min(buf.len());
+                buf[..n].copy_from_slice(&rest[..n]);
+                Ok(n)
+            })
+            .unwrap()
+        };
         // whatever runs this test is a dynamic executable
         let exe = std::env::current_exe().unwrap();
-        let interp = elf_interpreter(&exe).unwrap();
+        let interp = of(fs::read(&exe).unwrap());
         assert!(interp.is_some_and(|i| i.contains("ld-")), "{exe:?}");
-        let txt = std::env::temp_dir().join(format!("apkg-build-elf-{}", std::process::id()));
-        fs::write(
-            &txt,
-            b"#!/bin/sh\necho not an elf, but long enough to have a header....\n",
-        )
-        .unwrap();
-        assert_eq!(elf_interpreter(&txt).unwrap(), None);
-        fs::remove_file(&txt).unwrap();
+        let txt = b"#!/bin/sh\necho not an elf, but long enough to have a header....\n";
+        assert_eq!(of(txt.to_vec()), None);
     }
 
     #[test]

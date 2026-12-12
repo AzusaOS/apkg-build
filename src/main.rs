@@ -57,7 +57,7 @@ struct BuildOpts {
     /// Build from the .sh script even if there is a build.toml.
     #[arg(long)]
     script: bool,
-    /// Keep the build directory afterwards.
+    /// Keep the build's disk image afterwards (to look into what it did).
     #[arg(long)]
     keep: bool,
     /// Use only cached packages and downloads.
@@ -75,10 +75,14 @@ struct BuildOpts {
     /// Where packages are written [env: APKG_OUT] (default /tmp/apkg).
     #[arg(long)]
     out_dir: Option<PathBuf>,
-    /// Host directory used as /build [env: APKG_BUILD_DIR] (default /build
-    /// if writable, else ~/.cache/apkg-build/build).
+    /// Where the builds' disk images are made [env: APKG_BUILD_DIR]
+    /// (default ~/.cache/apkg-build/build).
     #[arg(long)]
     build_dir: Option<PathBuf>,
+    /// The most a build can write to its disk, in GiB (default 128): the
+    /// image is sparse, so it only takes what's written.
+    #[arg(long, value_name = "GIB")]
+    disk_size: Option<u64>,
     /// An unsigned package the build sees in /pkg/main, over the
     /// repository's (to build against one not released yet): a
     /// `<name>.<os>.<arch>.squashfs` file or a directory of them; repeatable.
@@ -96,6 +100,9 @@ impl BuildOpts {
         }
         if let Some(d) = &self.build_dir {
             s.build_root.clone_from(d);
+        }
+        if let Some(g) = self.disk_size {
+            s.disk_size = g << 30;
         }
         s.keep = self.keep;
         s.offline = self.offline;

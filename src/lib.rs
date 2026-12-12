@@ -37,6 +37,7 @@ pub mod build;
 pub mod convert;
 pub mod fetch;
 mod finalize;
+pub mod image;
 pub mod ownmap;
 mod plan;
 pub mod recipe;
@@ -86,9 +87,9 @@ pub fn shell(repo: &Path, name: Option<&str>, settings: &Settings) -> Result<i32
     };
     let vm = settings.vm(repo, &tag)?;
     info!(
-        "Shell in the {} sandbox; the recipes are at {GUEST_RECIPES}, /build is {}",
+        "Shell in the {} sandbox; the recipes are at {GUEST_RECIPES}, /build is in {}",
         settings.arch,
-        settings.build_root.display()
+        vm.image().path().display()
     );
     let env = [
         "HOME=/root".to_string(),
@@ -96,6 +97,6 @@ pub fn shell(repo: &Path, name: Option<&str>, settings: &Settings) -> Result<i32
         "PATH=/usr/sbin:/usr/bin:/sbin:/bin".into(),
     ];
     let code = vm.interactive(&cwd, vec!["/bin/bash".into(), "-l".into()], &env);
-    vm.cleanup();
+    vm.cleanup(settings.keep);
     code
 }
