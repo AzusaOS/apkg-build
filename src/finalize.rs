@@ -210,6 +210,7 @@ impl BuildEnv<'_> {
         self.org_fix_doc()?;
         self.org_fix_udev()?;
         self.org_fix_fonts()?;
+        self.org_link_dev()?;
         self.org_fix_python()
     }
 
@@ -241,10 +242,53 @@ impl BuildEnv<'_> {
         let lib = self.lib();
         for typ in ["core", "libs", "dev"] {
             let base = self.d(&self.dir(typ));
-            if lexists(&base.join("lib")) && !lexists(&base.join(&lib)) {
+            let (l, l64) = (base.join("lib"), base.join(&lib));
+            if lexists(&l) && !lexists(&l64) {
                 info!("rename {}/lib to {lib}", self.dir(typ));
-                fs::rename(base.join("lib"), base.join(&lib)).map_err(|e| e.to_string())?;
-                symlink(&lib, base.join("lib")).map_err(|e| e.to_string())?;
+                fs::rename(&l, &l64).map_err(|e| e.to_string())?;
+                symlink(&lib, &l).map_err(|e| e.to_string())?;
+            } else if is_real_dir(&l) && is_real_dir(&l64) {
+                info!("merge {}/lib into {lib}", self.dir(typ));
+                move_contents(&l, &l64)?;
+                fs::remove_dir(&l).map_err(|e| format!("{}: {e}", l.display()))?;
+            }
+            if is_real_dir(&l64) && !lexists(&l) {
+                symlink(&lib, &l).map_err(|e| e.to_string())?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Link what the library directories hold from the dev package's (as
+    /// `organize` does), for builds against it.
+    fn org_link_dev(&self) -> Result<(), String> {
+        let (libs, dev) = (self.dir("libs"), self.dir("dev"));
+        let subs: &[&str] = if self.libsuffix.is_empty() {
+            &["lib"]
+        } else {
+            &["lib64", "lib32"]
+        };
+        for sub in subs {
+            let src = self.d(&format!("{libs}/{sub}"));
+            if !is_real_dir(&src) {
+                continue;
+            }
+            let tgt = self.d(&format!("{dev}/{sub}"));
+            fs::create_dir_all(&tgt).map_err(|e| format!("{}: {e}", tgt.display()))?;
+            if *sub == "lib64" && !lexists(&self.d(&format!("{dev}/lib"))) {
+                symlink("lib64", self.d(&format!("{dev}/lib"))).map_err(|e| e.to_string())?;
+            }
+            let mut names: Vec<_> = fs::read_dir(&src)
+                .map_err(|e| e.to_string())?
+                .flatten()
+                .map(|e| e.file_name())
+                .collect();
+            names.sort();
+            for n in names {
+                if !lexists(&tgt.join(&n)) {
+                    let to = format!("{libs}/{sub}/{}", n.to_string_lossy());
+                    symlink(&to, tgt.join(&n)).map_err(|e| e.to_string())?;
+                }
             }
         }
         Ok(())
