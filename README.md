@@ -161,7 +161,7 @@ source = [
   "https://example.com/extra.zip -> extra.zip",   # save under another name
 ]
 source_script = []              # shell snippets printing more source URLs
-patches = ["001-fix-build.patch"]   # from files/
+patches = ["001-fix-build.patch", "gcc15/fix.patch"]   # paths under files/
 engine = "autoconf"             # autoconf, cmake, meson, none, or auto/empty
 options = ["autoreconf"]        # see the engines below; also no_organize
 arguments = ["--enable-shared", "--disable-static"]
@@ -187,6 +187,18 @@ install_post = []
 archive_load = false
 post_load = []
 ```
+
+### Patches
+
+`patches` are paths under the package's `files/` directory (subdirectories
+allowed). Each is applied in the source directory with `patch -Nt`, trying
+`-p1`, then `-p0`, then `-p2`, as the scripts' `apatch` does; one that
+doesn't apply fails the build. A patch that only some versions need goes in a
+`[[build]]` entry matching those versions, or behind a conditional
+(`"PV:1.2.3?fix.patch"`).
+
+The recipes repository is used as it is on disk, so patches not committed yet
+are picked up.
 
 ### Conditionals
 
