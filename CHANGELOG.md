@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.2](https://github.com/AzusaOS/apkg-build/compare/v0.2.1...v0.2.2) - 2026-12-12
+
+### Other
+
+- nixvm 0.0.16
+- how build.toml patches are found and applied
+- Build build.yaml recipes as they are
+
 ## [0.2.1](https://github.com/AzusaOS/apkg-build/compare/v0.2.0...v0.2.1) - 2026-12-10
 
 ### Other
