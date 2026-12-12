@@ -206,6 +206,10 @@ arguments = ["ARCH:amd64?--enable-sse2", "ARCH:arm64?--enable-neon"]
 
 ### Migrating from build.yaml
 
+A package with a `build.yaml` and no `build.toml` is built from the YAML as
+it is (read as `migrate` would convert it); new download hashes go to its
+`metadata.yaml`, as the Go tool kept them.
+
 `apkg-build migrate [package]` rewrites `build.yaml` and `metadata.yaml` as
 `build.toml` and `metadata.toml` (same fields), and checks the result reads
 back identically before deleting the YAML. A version written as a bare YAML

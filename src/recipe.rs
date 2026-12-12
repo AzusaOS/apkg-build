@@ -16,6 +16,11 @@ use crate::util::{compare_versions, glob_match};
 pub const BUILD_TOML: &str = "build.toml";
 /// Downloaded files' sizes and hashes, maintained by the build.
 pub const METADATA_TOML: &str = "metadata.toml";
+/// The former recipe file, still built from where there's no `build.toml`
+/// (`apkg-build migrate` converts it).
+pub const BUILD_YAML: &str = "build.yaml";
+/// The former `metadata.toml`, kept up to date for a `build.yaml` recipe.
+pub const METADATA_YAML: &str = "metadata.yaml";
 
 /// Top-level directories of the recipes repo that aren't categories.
 pub const SKIP_DIRS: &[&str] = &["common", "azusa", "cross-arm64", "cross-mingw32"];
@@ -204,6 +209,16 @@ impl Package {
         self.dir.join(BUILD_TOML).is_file()
     }
 
+    /// A `build.yaml` and no `build.toml`: the recipe is read from YAML.
+    pub fn has_yaml(&self) -> bool {
+        !self.has_toml() && self.dir.join(BUILD_YAML).is_file()
+    }
+
+    /// A `build.toml` or `build.yaml`.
+    pub fn has_config(&self) -> bool {
+        self.has_toml() || self.has_yaml()
+    }
+
     /// The package's build scripts, oldest version first.
     pub fn scripts(&self) -> Vec<Script> {
         let prefix = format!("{}-", self.name());
@@ -244,13 +259,13 @@ impl Package {
     /// How to build the package: `build.toml` unless `prefer_script` (or
     /// there is none), else the script for `version`.
     pub fn recipe(&self, version: Option<&str>, prefer_script: bool) -> Result<Recipe, String> {
-        if self.has_toml() && !prefer_script {
+        if self.has_config() && !prefer_script {
             return self.read_config().map(Recipe::Toml);
         }
         if let Some(s) = self.script(version) {
             return Ok(Recipe::Script(s));
         }
-        if self.has_toml() {
+        if self.has_config() {
             return self.read_config().map(Recipe::Toml);
         }
         match version {
@@ -265,13 +280,22 @@ impl Package {
         }
     }
 
+    /// The recipe: `build.toml`, else `build.yaml`.
     pub fn read_config(&self) -> Result<BuildConfig, String> {
+        if self.has_yaml() {
+            return crate::convert::read_yaml(self).map(|(c, _)| c);
+        }
         let p = self.dir.join(BUILD_TOML);
         let s = fs::read_to_string(&p).map_err(|e| format!("{}: {e}", p.display()))?;
         toml::from_str(&s).map_err(|e| format!("{}: {e}", p.display()))
     }
 
+    /// Downloaded files' sizes and hashes: `metadata.toml`, or for a
+    /// `build.yaml` recipe its `files` and `metadata.yaml`.
     pub fn read_metadata(&self) -> Result<Metadata, String> {
+        if self.has_yaml() {
+            return crate::convert::read_yaml(self).map(|(_, m)| m);
+        }
         let p = self.dir.join(METADATA_TOML);
         match fs::read_to_string(&p) {
             Ok(s) => toml::from_str(&s).map_err(|e| format!("{}: {e}", p.display())),
@@ -280,7 +304,13 @@ impl Package {
         }
     }
 
+    /// Write `meta`: to `metadata.toml`, or `metadata.yaml` for a
+    /// `build.yaml` recipe.
     pub fn save_metadata(&self, meta: &Metadata) -> io::Result<()> {
+        if self.has_yaml() {
+            let s = crate::convert::yaml_metadata(meta).map_err(io::Error::other)?;
+            return write_atomic(&self.dir.join(METADATA_YAML), s.as_bytes());
+        }
         let s = toml::to_string_pretty(meta).map_err(io::Error::other)?;
         write_atomic(&self.dir.join(METADATA_TOML), s.as_bytes())
     }

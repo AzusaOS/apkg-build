@@ -15,8 +15,8 @@ use serde::Deserialize;
 
 use crate::info;
 use crate::recipe::{
-    BUILD_TOML, BuildConfig, FileInfo, Instructions, METADATA_TOML, Metadata, Package, Versions,
-    all_packages, write_atomic,
+    BUILD_TOML, BUILD_YAML, BuildConfig, FileInfo, Instructions, METADATA_TOML, METADATA_YAML,
+    Metadata, Package, Versions, all_packages, write_atomic,
 };
 
 /// What a build script does, as far as it can be told.
@@ -375,11 +375,11 @@ fn contains_token(text: &str, tok: &str) -> bool {
     })
 }
 
-/// Replace a package's `build.yaml` (and `metadata.yaml`) with `build.toml`
-/// and `metadata.toml`.
-pub fn migrate_package(pkg: &Package) -> Result<(), String> {
-    let by = pkg.dir.join("build.yaml");
-    let my = pkg.dir.join("metadata.yaml");
+/// A package's `build.yaml` recipe and its downloaded files (its `files`,
+/// and `metadata.yaml`'s, which win), as `build.toml` would hold them.
+pub fn read_yaml(pkg: &Package) -> Result<(BuildConfig, Metadata), String> {
+    let by = pkg.dir.join(BUILD_YAML);
+    let my = pkg.dir.join(METADATA_YAML);
     let text = fs::read_to_string(&by).map_err(|e| format!("{}: {e}", by.display()))?;
     let y: YamlConfig =
         serde_yaml::from_value(yaml_value(&text).map_err(|e| format!("{}: {e}", by.display()))?)
@@ -400,6 +400,27 @@ pub fn migrate_package(pkg: &Package) -> Result<(), String> {
         versions: y.versions,
         build: y.build,
     };
+    Ok((cfg, meta))
+}
+
+/// `meta` as `metadata.yaml`, in the Go tool's layout (four-space indents).
+pub fn yaml_metadata(meta: &Metadata) -> Result<String, String> {
+    let text = serde_yaml::to_string(meta).map_err(|e| e.to_string())?;
+    Ok(text
+        .lines()
+        .map(|l| {
+            let indent = l.len() - l.trim_start_matches(' ').len();
+            format!("{}{}\n", " ".repeat(indent * 2), &l[indent..])
+        })
+        .collect())
+}
+
+/// Replace a package's `build.yaml` (and `metadata.yaml`) with `build.toml`
+/// and `metadata.toml`.
+pub fn migrate_package(pkg: &Package) -> Result<(), String> {
+    let by = pkg.dir.join(BUILD_YAML);
+    let my = pkg.dir.join(METADATA_YAML);
+    let (cfg, meta) = read_yaml(pkg)?;
     let toml_text = toml::to_string_pretty(&cfg).map_err(|e| e.to_string())?;
     // check it reads back the same before replacing anything
     let back: BuildConfig = toml::from_str(&toml_text).map_err(|e| format!("round trip: {e}"))?;
@@ -430,7 +451,7 @@ pub fn migrate_package(pkg: &Package) -> Result<(), String> {
 pub fn migrate_all(repo: &Path) -> (usize, usize) {
     let (mut ok, mut failed) = (0, 0);
     for pkg in all_packages(repo) {
-        if !pkg.dir.join("build.yaml").exists() {
+        if !pkg.dir.join(BUILD_YAML).exists() {
             continue;
         }
         match migrate_package(&pkg) {
@@ -496,5 +517,45 @@ finalize
         let v = yaml_value("build:\n  - version: '*'\n    source: https://x/y.tgz\n").unwrap();
         let y: YamlConfig = serde_yaml::from_value(v).unwrap();
         assert_eq!(y.build[0].source, ["https://x/y.tgz"]);
+    }
+
+    #[test]
+    fn a_yaml_recipe_is_read_and_its_metadata_kept_in_yaml() {
+        let dir = std::env::temp_dir().join(format!("apkg-build-yaml-{}", std::process::id()));
+        let pd = dir.join("sys-apps/ed");
+        fs::create_dir_all(&pd).unwrap();
+        fs::write(
+            pd.join(BUILD_YAML),
+            "versions:\n  list:\n    - \"1.20\"\n  stable: \"1.20\"\nbuild:\n  - version: '*'\n    source: https://x/${P}.tar.lz\n",
+        )
+        .unwrap();
+        fs::write(
+            pd.join(METADATA_YAML),
+            "files:\n    ed-1.20.tar.lz:\n        size: 3\n        added: 0001-01-01T00:00:00Z\n        hashes:\n            sha1: aa\n",
+        )
+        .unwrap();
+        let pkg = Package::find(&dir, "sys-apps/ed").unwrap();
+        assert!(pkg.has_yaml() && pkg.has_config());
+        let cfg = pkg.read_config().unwrap();
+        assert_eq!(cfg.build[0].source, ["https://x/${P}.tar.lz"]);
+        let mut meta = pkg.read_metadata().unwrap();
+        assert_eq!(meta.files["ed-1.20.tar.lz"].added, None);
+        meta.files.insert(
+            "ed-1.21.tar.lz".into(),
+            FileInfo {
+                size: 5,
+                added: Some("2026-12-12T00:00:00Z".into()),
+                hashes: [("sha256".to_string(), "bb".to_string())].into(),
+            },
+        );
+        pkg.save_metadata(&meta).unwrap();
+        assert!(!pkg.dir.join(METADATA_TOML).exists());
+        let text = fs::read_to_string(pd.join(METADATA_YAML)).unwrap();
+        assert!(
+            text.contains("\n    ed-1.21.tar.lz:\n        size: 5\n"),
+            "{text}"
+        );
+        assert_eq!(pkg.read_metadata().unwrap().files.len(), 2);
+        fs::remove_dir_all(&dir).unwrap();
     }
 }
