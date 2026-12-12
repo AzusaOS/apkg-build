@@ -778,7 +778,15 @@ impl<'a> BuildEnv<'a> {
         if fetch::download(&cache_url, tgt).is_ok() {
             return Ok(());
         }
-        fetch::download(url, tgt)?;
+        if let Err(e) = fetch::download(url, tgt) {
+            // as the scripts' download: Gentoo's mirrors may have it
+            let mirrored = fetch::gentoo_mirrors(fname)
+                .iter()
+                .any(|m| fetch::download(m, tgt).is_ok());
+            if !mirrored {
+                return Err(e);
+            }
+        }
         // mirror the file to the source cache, when we can
         if which("aws") {
             let st = std::process::Command::new("aws")
@@ -973,9 +981,15 @@ fn pypi_sdist(json: &[u8]) -> Option<String> {
         .map(String::from)
 }
 
-fn first_line(s: &str) -> &str {
+/// A hook, short: its first line, and how many more there are.
+fn first_line(s: &str) -> String {
     let s = s.trim();
-    s.lines().next().unwrap_or(s)
+    let mut lines = s.lines();
+    let first = lines.next().unwrap_or(s);
+    match lines.count() {
+        0 => first.to_string(),
+        n => format!("{first} …(+{n} lines)"),
+    }
 }
 
 /// `prog` is in the host's PATH.
@@ -1002,6 +1016,12 @@ mod tests {
         assert_eq!(extract_cmd("a.zip").unwrap(), ["unzip", "-q", "a.zip"]);
         assert_eq!(extract_cmd("a.gz").unwrap(), ["gunzip", "a.gz"]);
         assert!(extract_cmd("a.patch").is_none());
+    }
+
+    #[test]
+    fn hook_names() {
+        assert_eq!(first_line(" make\n"), "make");
+        assert_eq!(first_line("cd x\nmake\nmake install\n"), "cd x …(+2 lines)");
     }
 
     #[test]

@@ -67,6 +67,18 @@ pub fn download(url: &str, tgt: &Path) -> Result<(), String> {
     std::fs::rename(&tmp, tgt).map_err(|e| format!("{}: {e}", tgt.display()))
 }
 
+/// Where Gentoo's distfiles mirrors keep `fname` (in a directory named by
+/// the first byte of its name's BLAKE2b), as the scripts' `download` falls
+/// back to.
+pub fn gentoo_mirrors(fname: &str) -> Vec<String> {
+    let h = hex::encode(blake2::Blake2b512::digest(fname.as_bytes()));
+    let dir = &h[..2];
+    vec![
+        format!("https://ftp.iij.ad.jp/pub/linux/gentoo/distfiles/{dir}/{fname}"),
+        format!("https://distfiles.gentoo.org/distfiles/{dir}/{fname}"),
+    ]
+}
+
 /// The `sha1`, `sha256` and `sha3-256` of a file, hex.
 pub fn hash_file(path: &Path) -> io::Result<Vec<(&'static str, String)>> {
     let mut f = File::open(path)?;
@@ -93,6 +105,14 @@ pub fn hash_file(path: &Path) -> io::Result<Vec<(&'static str, String)>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gentoo_layout() {
+        assert_eq!(
+            gentoo_mirrors("libsepol-3.12.tar.gz")[0],
+            "https://ftp.iij.ad.jp/pub/linux/gentoo/distfiles/5c/libsepol-3.12.tar.gz"
+        );
+    }
 
     #[test]
     fn hashes_a_file() {
