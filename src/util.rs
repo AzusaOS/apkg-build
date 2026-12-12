@@ -238,31 +238,41 @@ fn replace_glob(v: &str, pat: &str, rep: &str, all: bool) -> String {
     out
 }
 
-/// Keep the entries of `items` that apply: `VAR:value?content` is `content`
-/// when `vars[VAR] == value` and dropped otherwise; anything else is kept.
+/// Keep the entries of `items` that apply. `VAR:pattern?content` is
+/// `content` when `vars[VAR]` matches `pattern` and dropped otherwise;
+/// `VAR!pattern?content` is the opposite. A pattern is one or more
+/// alternatives separated by `|`, each a glob (`*`, `[...]`): `ARCH:amd64`,
+/// `ARCH!arm64|386`, `PV:1.*`. Anything else is kept as it is.
 pub fn filter_conditionals(items: &[String], vars: &HashMap<String, String>) -> Vec<String> {
     items
         .iter()
-        .filter_map(|item| {
-            let Some((cond, content)) = item.split_once('?') else {
-                return Some(item.clone());
-            };
-            let Some((name, value)) = cond.split_once(':') else {
-                return Some(item.clone());
-            };
-            // a name must look like a variable and the value like a word,
-            // or this is no conditional (`https://host/x?a=b` has a ':'
-            // before its '?')
-            let token = |s: &str, extra: &str| {
-                s.chars()
-                    .all(|c| c.is_ascii_alphanumeric() || extra.contains(c))
-            };
-            if name.is_empty() || !token(name, "_") || !token(value, "_.-+") {
-                return Some(item.clone());
+        .filter_map(|item| match conditional(item) {
+            None => Some(item.clone()),
+            Some((name, negate, pattern, content)) => {
+                let v = vars.get(name).map_or("", String::as_str);
+                let hit = pattern.split('|').any(|p| glob_match(p, v));
+                (hit != negate).then(|| content.to_string())
             }
-            (vars.get(name).map_or("", String::as_str) == value).then(|| content.to_string())
         })
         .collect()
+}
+
+/// `VAR:pattern?content` / `VAR!pattern?content` split as (name, negated,
+/// pattern, content); `None` when `item` isn't a conditional.
+fn conditional(item: &str) -> Option<(&str, bool, &str, &str)> {
+    let (cond, content) = item.split_once('?')?;
+    let at = cond.find([':', '!'])?;
+    let (name, pattern) = (&cond[..at], &cond[at + 1..]);
+    // a name must look like a variable and the pattern like words, or this
+    // is no conditional (`https://host/x?a=b` has a ':' before its '?')
+    let token = |s: &str, extra: &str| {
+        s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || extra.contains(c))
+    };
+    if name.is_empty() || !token(name, "_") || !token(pattern, "_.-+|*[]") {
+        return None;
+    }
+    Some((name, cond.as_bytes()[at] == b'!', pattern, content))
 }
 
 /// Shell-style glob match of a whole string (`*`, `?`, `[...]`, `[!...]`),
@@ -497,13 +507,28 @@ mod tests {
             "plain",
             "https://x/y?a=b",
             "foo?bar",
+            "ARCH!amd64?not-amd64",
+            "ARCH!arm64|386?not-arm",
+            "ARCH:arm64|amd64?either",
+            "ARCH:amd*?glob",
+            "UNSET:?empty",
+            "UNSET!?set",
         ]
         .iter()
         .map(|s| (*s).to_string())
         .collect();
         assert_eq!(
             filter_conditionals(&items, &v),
-            ["yes", "plain", "https://x/y?a=b", "foo?bar"]
+            [
+                "yes",
+                "plain",
+                "https://x/y?a=b",
+                "foo?bar",
+                "not-arm",
+                "either",
+                "glob",
+                "empty"
+            ]
         );
     }
 
