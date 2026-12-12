@@ -10,8 +10,8 @@ use std::path::{Path, PathBuf};
 use crate::image::Image;
 use crate::plan::{self, Layout, Step};
 use crate::recipe::{BuildConfig, FileInfo, Instructions, Metadata, Package};
-use crate::util::{self, expand, filter_conditionals, glob_match, lexists};
-use crate::vm::{HostMount, ImageMount, Output, Vm};
+use crate::util::{self, expand, filter_conditionals, glob_match};
+use crate::vm::{HostMount, ImageMount, Output, Root, Vm};
 use crate::{fetch, info};
 
 /// Where the recipes repository is in the guest (as `common/build.sh` puts it).
@@ -57,6 +57,13 @@ pub struct Settings {
     pub mem_gb: Option<u64>,
     /// Scripts: `DEBUG=1`, a shell in the sandbox when the build fails.
     pub debug: bool,
+    /// Bootstrap mode: build on this distribution root instead of
+    /// AzusaOS's, without apkg (see [`crate::bootstrap`]): a registry
+    /// reference, or `debian` / `alpine`.
+    pub bootstrap: Option<String>,
+    /// Bootstrap mode: more of the distribution's packages to install with
+    /// the build tools.
+    pub bootstrap_packages: Vec<String>,
     /// Unsigned packages the build sees in `/pkg/main`, over the
     /// repository's (to build against packages not released yet): each a
     /// `<name>.<os>.<arch>.squashfs` image (as builds write them) or a
@@ -92,6 +99,8 @@ impl Settings {
             mem_gb: None,
             debug: false,
             unsigned: Vec::new(),
+            bootstrap: None,
+            bootstrap_packages: Vec::new(),
         }
     }
 
@@ -102,8 +111,45 @@ impl Settings {
             .cache_dir
             .join("vm")
             .join(format!("{pkg_tag}.{}", self.arch));
-        let unsigned = self.link_unsigned(&state.join("unsigned"), target.platform)?;
-        let az = crate::vm::open_db_with(target, self.offline, unsigned.as_deref())?;
+        let root = match &self.bootstrap {
+            Some(image) => {
+                let root = crate::bootstrap::prepare(
+                    &crate::bootstrap::image_ref(image),
+                    &self.arch,
+                    &self.bootstrap_packages,
+                    &self.cache_dir,
+                )?;
+                let tools = Image::open_read_only(&root.tools)
+                    .map_err(|e| format!("{}: {e}", root.tools.display()))?;
+                let unsigned = self
+                    .unsigned_images(target.platform)?
+                    .into_iter()
+                    .map(|p| {
+                        let name = p.file_name().unwrap().to_string_lossy();
+                        let name = name.trim_end_matches(".squashfs").to_string();
+                        (name, p)
+                    })
+                    .collect();
+                Root::Distro {
+                    root,
+                    tools,
+                    unsigned,
+                }
+            }
+            None if target.platform == "linux.arm" => {
+                return Err(
+                    "there are no AzusaOS packages for arm yet: build with --bootstrap".into(),
+                );
+            }
+            None => {
+                let unsigned = self.link_unsigned(&state.join("unsigned"), target.platform)?;
+                Root::Azusa(crate::vm::open_db_with(
+                    target,
+                    self.offline,
+                    unsigned.as_deref(),
+                )?)
+            }
+        };
         for d in [&self.out_dir, &self.build_root] {
             fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
         }
@@ -129,24 +175,34 @@ impl Settings {
             guest: GUEST_RECIPES.into(),
             scratch: true,
         }];
-        let mut vm = Vm::new(az, target.platform, &state, image, image_mounts, mounts)?;
+        let bootstrap = matches!(root, Root::Distro { .. });
+        let mut vm = Vm::new(root, target.platform, &state, image, image_mounts, mounts)?;
         if let Some(j) = self.jobs {
             vm.set_ncpus(j);
         }
         if let Some(m) = self.mem_gb {
             vm.set_mem_bytes(m << 30);
         }
+        if bootstrap {
+            let argv = [
+                "/bin/sh".to_string(),
+                "-c".into(),
+                crate::bootstrap::SHIM.into(),
+            ];
+            let env = [
+                format!("A={}", self.arch),
+                format!("C={}", arch_info(&self.arch)?.0),
+                "PATH=/usr/sbin:/usr/bin:/sbin:/bin".into(),
+            ];
+            vm.run("/", &argv, &env, Output::Inherit)
+                .map_err(|e| format!("bootstrap shim: {e}"))?;
+        }
         Ok(vm)
     }
 
-    /// Links to the [`Settings::unsigned`] images in `dir`, made afresh,
-    /// for apkg to serve; `None` when there are none. Images for another
-    /// platform than `platform` are left out, with a note.
-    fn link_unsigned(&self, dir: &Path, platform: &str) -> Result<Option<PathBuf>, String> {
-        util::remove_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-        if self.unsigned.is_empty() {
-            return Ok(None);
-        }
+    /// The [`Settings::unsigned`] images for `platform`, others left out
+    /// with a note.
+    fn unsigned_images(&self, platform: &str) -> Result<Vec<PathBuf>, String> {
         let mut images = Vec::new();
         for p in &self.unsigned {
             let p = fs::canonicalize(p).map_err(|e| format!("{}: {e}", p.display()))?;
@@ -165,19 +221,36 @@ impl Settings {
                 return Err(format!("{}: not a .squashfs package", p.display()));
             }
         }
-        fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         let suffix = format!(".{platform}.squashfs");
+        let mut seen = std::collections::HashSet::new();
+        let mut out = Vec::new();
         for img in images {
             let name = img.file_name().unwrap().to_string_lossy().into_owned();
             if !name.ends_with(&suffix) {
                 info!("Unsigned package {name} isn't for {platform}: left out");
                 continue;
             }
-            info!("Unsigned package: {name}");
-            let link = dir.join(&name);
-            if lexists(&link) {
+            if !seen.insert(name.clone()) {
                 return Err(format!("unsigned package {name} given twice"));
             }
+            info!("Unsigned package: {name}");
+            out.push(img);
+        }
+        Ok(out)
+    }
+
+    /// Links to the [`Settings::unsigned`] images in `dir`, made afresh,
+    /// for apkg to serve; `None` when there are none. Images for another
+    /// platform than `platform` are left out, with a note.
+    fn link_unsigned(&self, dir: &Path, platform: &str) -> Result<Option<PathBuf>, String> {
+        util::remove_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        if self.unsigned.is_empty() {
+            return Ok(None);
+        }
+        let images = self.unsigned_images(platform)?;
+        fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        for img in images {
+            let link = dir.join(img.file_name().unwrap());
             std::os::unix::fs::symlink(&img, &link)
                 .map_err(|e| format!("{}: {e}", link.display()))?;
         }
@@ -232,6 +305,7 @@ fn arch_info(arch: &str) -> Result<(&'static str, &'static str, u32), String> {
         "amd64" => Ok(("x86_64-pc-linux-gnu", "64", 64)),
         "arm64" => Ok(("aarch64-unknown-linux-gnu", "", 64)),
         "386" => Ok(("i686-pc-linux-gnu", "", 32)),
+        "arm" => Ok(("armv7a-unknown-linux-gnueabihf", "", 32)),
         _ => Err(format!("unsupported arch: {arch}")),
     }
 }

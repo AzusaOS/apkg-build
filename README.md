@@ -20,7 +20,8 @@ signed Azusa packages, fetched on demand.
 - **Sandboxed**: every command runs in nixvm, against the signed package tree
   at `/pkg/main`; the host is only touched through the build, output and
   cache directories
-- **Cross-architecture**: amd64, arm64 and 386 guests (`--arch`)
+- **Cross-architecture**: amd64, arm64 and 386 guests (`--arch`), and 32-bit ARM in bootstrap mode
+- **Bootstrap mode**: build on a Debian (or other) root without apkg, for new architectures or when Azusa itself is broken
 - **Reproducible builds**: `SOURCE_DATE_EPOCH` from the recipe's last commit,
   deterministic archives, root-owned packages
 - **Checked downloads**: sizes and SHA-1/SHA-256/SHA3-256 kept in
@@ -99,7 +100,7 @@ Build options:
 | Option | Description |
 |--------|-------------|
 | `-V`, `--pkg-version` | Version to build (default: the latest) |
-| `--arch` | `amd64`, `arm64` or `386` (default: the host's) |
+| `--arch` | `amd64`, `arm64`, `386`, or `arm` with `--bootstrap` (default: the host's) |
 | `--script` | Build from the `.sh` script even when there is a `build.toml` |
 | `--keep` | Keep the build's disk image afterwards, failed or not (its path is printed) |
 | `--offline` | Use only cached packages and downloads |
@@ -109,6 +110,8 @@ Build options:
 | `--out-dir` | Where packages go (`$APKG_OUT`, default `/tmp/apkg`) |
 | `--build-dir` | Where the builds' disk images go (`$APKG_BUILD_DIR`, default `~/.cache/apkg-build/build`) |
 | `--disk-size GIB` | The most a build can write (default 128): the image is sparse, so it takes only what's written |
+| `--bootstrap[=IMAGE]` | Build on a distribution's root instead of AzusaOS's, without apkg (see [Bootstrap Mode](#bootstrap-mode)); `IMAGE` is `debian` (the default), `alpine` or a registry reference |
+| `--bootstrap-pkg NAME` | Bootstrap mode: one more of the distribution's packages to install with the build tools; repeatable |
 | `--unsigned PATH` | An unsigned package (`<name>.<os>.<arch>.squashfs`) or a directory of them, served in `/pkg/main` over the repository's, to build against packages not released yet; repeatable |
 
 Running as root also copies packages to `/var/lib/apkg/unsigned/`, for a local
@@ -154,6 +157,45 @@ modes it gives them, and the host user's permissions don't come into it. The
 guest has network access; `/build/bin` (first in `PATH`) holds a no-op
 `ldconfig`, as installs that run one would otherwise walk every package's
 libraries.
+
+## Bootstrap Mode
+
+`--bootstrap` builds without AzusaOS's package tree: to start a new
+architecture, or to rebuild a critical package while apkg or the package is
+broken. The build runs on a stock distribution root pulled from a container
+registry, Debian 13 by default (glibc, as Azusa is), pinned by digest:
+
+```bash
+apkg-build build sys-libs/zlib --bootstrap
+apkg-build build media-libs/libpng --bootstrap --unsigned /tmp/apkg   # against the zlib just built
+apkg-build shell --bootstrap
+```
+
+- **Tools.** The first time an image is used for an architecture, its
+  compilers and build tools (`build-essential`, autotools, cmake, meson, perl,
+  python, squashfs-tools, patchelf and so on) are installed with its package
+  manager (apt or apk). They're kept as a layer of their own in
+  `~/.cache/apkg-build/bootstrap`, so later builds start right away; the root
+  image is in `~/.cache/apkg-build/images`.
+- **`/pkg/main`** holds only the `--unsigned` packages, each mounted read-only
+  under its name and apkg's version-less names (`sys-libs.zlib.libs`,
+  `sys-libs.zlib.libs.linux.amd64`). That's how a package built in bootstrap
+  mode feeds the next build: pass the output directory as `--unsigned`.
+- **Shim.** Recipes and the build steps expect some Azusa paths. Bootstrap mode
+  points them at the distribution's files when no unsigned package provides
+  them: `azusa.symlinks.core` (its pkg-config files, unsigned packages' first,
+  and aclocal), gnuconfig, patchelf and ldconfig. It also links the toolchain
+  under Azusa's `CHOST` names (`x86_64-pc-linux-gnu-gcc`…) and makes `/bin/sh`
+  bash.
+- **What you get.** The packages have Azusa's layout, but their programs link
+  against the distribution's libraries where no unsigned package provided
+  them. They're a first stage, to be rebuilt normally once the Azusa packages
+  they need exist.
+
+32-bit ARM (`--arch arm`) is only available in bootstrap mode, since there are
+no Azusa arm packages yet. It runs the image's `linux/arm/v7` build as 32-bit
+programs on an aarch64 guest, under `setarch linux32`. Debian's armhf `apt`
+can't verify repository signatures under nixvm yet (KarpelesLab/nixvm#37).
 
 ## build.toml Format
 
@@ -460,9 +502,10 @@ Built packages are organized into subpackages:
 ## Architectures
 
 amd64 and arm64 run on nixvm guests of their own (an arm64 guest on an x86-64
-host is emulated, and much slower). 32-bit ARM (`arm`) can't be built: nixvm
-0.0.14 runs 32-bit ARM programs, but the recipes' `common/arch.sh` doesn't
-know the architecture.
+host is emulated, and much slower). 32-bit ARM (`arm`) has no Azusa packages
+yet: it builds in [bootstrap mode](#bootstrap-mode) only. The recipes'
+`common/arch.sh` doesn't know the architecture either, so `.sh` recipes don't
+build for it yet.
 
 ### 386
 

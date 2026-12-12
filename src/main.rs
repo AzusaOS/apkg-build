@@ -51,7 +51,7 @@ struct BuildOpts {
     /// Version to build (default: the latest).
     #[arg(short = 'V', long = "pkg-version", alias = "ver")]
     version: Option<String>,
-    /// Target architecture: amd64, arm64 or 386.
+    /// Target architecture: amd64, arm64, 386, or arm (--bootstrap only).
     #[arg(long, default_value_t = vm::host_arch().to_string())]
     arch: String,
     /// Build from the .sh script even if there is a build.toml.
@@ -83,6 +83,16 @@ struct BuildOpts {
     /// image is sparse, so it only takes what's written.
     #[arg(long, value_name = "GIB")]
     disk_size: Option<u64>,
+    /// Bootstrap mode: build on a distribution's root instead of AzusaOS's,
+    /// without apkg (to start a new architecture, or while apkg or a
+    /// critical package is broken). IMAGE: debian (the default), alpine, or
+    /// a registry reference. Only --unsigned packages are in /pkg/main.
+    #[arg(long, value_name = "IMAGE", num_args = 0..=1, default_missing_value = "debian")]
+    bootstrap: Option<String>,
+    /// Bootstrap mode: a package of the distribution to install with the
+    /// build tools; repeatable.
+    #[arg(long, value_name = "NAME")]
+    bootstrap_pkg: Vec<String>,
     /// An unsigned package the build sees in /pkg/main, over the
     /// repository's (to build against one not released yet): a
     /// `<name>.<os>.<arch>.squashfs` file or a directory of them; repeatable.
@@ -110,6 +120,8 @@ impl BuildOpts {
         s.mem_gb = self.mem;
         s.debug = self.debug;
         s.unsigned.clone_from(&self.unsigned);
+        s.bootstrap.clone_from(&self.bootstrap);
+        s.bootstrap_packages.clone_from(&self.bootstrap_pkg);
         s
     }
 }

@@ -166,6 +166,12 @@ checksum = "8f7f11958434c85b6efac08f8299dc08bd263184ce080232e2168940cda4368e"
 
 [[package]]
 name = "compcol"
+version = "0.7.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fbe9a1760292869e621e78fe025e3588acfbf29b2947758aacd2eb31cc179dd3"
+
+[[package]]
+name = "compcol"
 version = "0.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "bbbbf6bd3532a52d89b1247fce23780714c161dbd6adbaca6760517e1d61bafc"
@@ -212,7 +218,7 @@ version = "0.5.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "918145fae45e574d1a02726a88388ff568831a2e88de432ded1ac738e187a7ab"
 dependencies = [
- "compcol",
+ "compcol 0.8.3",
  "uuid",
 ]
 
@@ -349,8 +355,11 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0d73eb8f9e716ec7084d8222c5115bf455d350971fceb13d6fdee7e17d132aec"
 dependencies = [
  "apkg",
+ "compcol 0.7.9",
+ "fstool",
  "oscall",
  "purecrypto",
+ "rsemu",
  "rsurl",
 ]
 
@@ -394,7 +403,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b731129add2ff5c383543ad98bbd081c58c71df3debb0bfa3ca8e27b7ffa5102"
 dependencies = [
  "cacrt",
- "compcol",
+ "compcol 0.8.3",
 ]
 
 [[package]]
@@ -413,12 +422,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "985ede7b27e96936c369ba18787c9178af0ef38d130792fc88e936242a7071c4"
 
 [[package]]
+name = "rsemu"
+version = "0.0.33"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5f41972ac7f97aa186be4b61b06109bd6873e5a411299fb9d7b62f1fdc30ae37"
+
+[[package]]
 name = "rsurl"
 version = "0.1.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f2bd78855acdaca918b848ebf8fafe211f41ae3cbffbcb86fc0b26de4010e9a2"
 dependencies = [
- "compcol",
+ "compcol 0.8.3",
  "futures-channel",
  "futures-util",
  "js-sys",

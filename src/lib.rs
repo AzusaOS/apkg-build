@@ -33,6 +33,7 @@
 
 pub mod util;
 
+pub mod bootstrap;
 pub mod build;
 pub mod convert;
 pub mod fetch;

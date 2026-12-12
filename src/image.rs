@@ -36,6 +36,7 @@ pub struct Image {
 struct Inner {
     fs: ext::Ext,
     dev: FileBackend,
+    read_only: bool,
 }
 
 impl fmt::Debug for Image {
@@ -94,9 +95,36 @@ impl Image {
         let mut fs = ext::Ext::format_with(&mut dev, &opts).map_err(to_io)?;
         Filesystem::flush(&mut fs, &mut dev).map_err(to_io)?;
         Ok(Self {
-            inner: Arc::new(Mutex::new(Inner { fs, dev })),
+            inner: Arc::new(Mutex::new(Inner {
+                fs,
+                dev,
+                read_only: false,
+            })),
             path: path.to_path_buf(),
         })
+    }
+
+    /// The image at `path`, read-only: nothing is ever written to the file,
+    /// so other processes can use it at the same time.
+    ///
+    /// # Errors
+    /// The file can't be opened, or isn't an ext filesystem.
+    pub fn open_read_only(path: &Path) -> io::Result<Self> {
+        let mut dev = FileBackend::open_read_only(path).map_err(to_io)?;
+        let fs = ext::Ext::open(&mut dev).map_err(to_io)?;
+        Ok(Self {
+            inner: Arc::new(Mutex::new(Inner {
+                fs,
+                dev,
+                read_only: true,
+            })),
+            path: path.to_path_buf(),
+        })
+    }
+
+    /// Opened with [`Image::open_read_only`].
+    pub fn read_only(&self) -> bool {
+        self.lock().read_only
     }
 
     /// The image file.
@@ -143,7 +171,10 @@ impl Image {
     /// An I/O error.
     pub fn flush(&self) -> io::Result<()> {
         let mut g = self.lock();
-        let Inner { fs, dev } = &mut *g;
+        if g.read_only {
+            return Ok(());
+        }
+        let Inner { fs, dev, .. } = &mut *g;
         Filesystem::flush(fs, dev).map_err(to_io)?;
         dev.sync().map_err(to_io)
     }
@@ -230,7 +261,7 @@ impl Image {
     /// `p` isn't a readable file.
     pub fn read(&self, p: &str) -> io::Result<Vec<u8>> {
         let mut g = self.lock();
-        let Inner { fs, dev } = &mut *g;
+        let Inner { fs, dev, .. } = &mut *g;
         let mut r = fs.read_file(dev, Path::new(&norm(p))).map_err(to_io)?;
         let mut v = Vec::new();
         r.read_to_end(&mut v)?;
@@ -286,7 +317,7 @@ impl Image {
     /// `p` can't be read, or `host` written.
     pub fn copy_out(&self, p: &str, host: &Path) -> io::Result<()> {
         let mut g = self.lock();
-        let Inner { fs, dev } = &mut *g;
+        let Inner { fs, dev, .. } = &mut *g;
         let mut r = fs.read_file(dev, Path::new(&norm(p))).map_err(to_io)?;
         let tmp = host.with_extension("part");
         let mut f = std::fs::File::create(&tmp)?;
@@ -406,7 +437,9 @@ impl Image {
 
 impl Drop for Inner {
     fn drop(&mut self) {
-        let _ = Filesystem::flush(&mut self.fs, &mut self.dev);
+        if !self.read_only {
+            let _ = Filesystem::flush(&mut self.fs, &mut self.dev);
+        }
     }
 }
 
@@ -776,7 +809,7 @@ impl MountFs for ImageMount {
     }
 
     fn read_only(&self) -> bool {
-        false
+        self.img.read_only()
     }
 
     fn write_at(&mut self, rel: &str, off: u64, buf: &[u8]) -> io::Result<usize> {

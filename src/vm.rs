@@ -23,9 +23,10 @@ use std::path::{Path, PathBuf};
 
 use nixvm::Arch;
 use nixvm::azusa::{self, Azusa};
-use nixvm::fs::{MountFs, Overlay, Passthrough, TmpFs};
+use nixvm::fs::{FsToolMount, MountFs, Overlay, Passthrough, TmpFs};
 use nixvm::sandbox::{Capture, Network, Sandbox, SandboxBuilder};
 
+use crate::bootstrap::DistroRoot;
 use crate::image::Image;
 use crate::info;
 use crate::ownmap::OwnerMap;
@@ -62,10 +63,25 @@ pub enum Output<'a> {
     Capture(&'a mut String),
 }
 
+/// What the guest's root is made of.
+#[derive(Debug)]
+pub enum Root {
+    /// AzusaOS: `makeroot.sh` over the package tree apkg serves.
+    Azusa(Azusa),
+    /// A distribution's root with the build tools installed (bootstrap
+    /// mode, see [`crate::bootstrap`]); `/pkg/main` holds only `unsigned`
+    /// (`(name, squashfs file)`), mounted read-only.
+    Distro {
+        root: DistroRoot,
+        tools: Image,
+        unsigned: Vec<(String, PathBuf)>,
+    },
+}
+
 /// The sandbox a package is built in.
 #[derive(Debug)]
 pub struct Vm {
-    az: Azusa,
+    root: Root,
     platform: &'static str,
     state: PathBuf,
     image: Image,
@@ -92,7 +108,9 @@ pub fn arch_of(name: &str) -> Result<Target, String> {
         "amd64" | "x86_64" => (Arch::X86_64, "linux.amd64"),
         "arm64" | "aarch64" => (Arch::Aarch64, "linux.arm64"),
         "386" => (Arch::X86_64, "linux.386"),
-        "arm" => return Err("arch arm (32-bit) is not supported by nixvm".into()),
+        // 32-bit ARM programs on an aarch64 guest; no Azusa packages yet,
+        // so only in bootstrap mode
+        "arm" => (Arch::Aarch64, "linux.arm"),
         _ => return Err(format!("unsupported arch: {name}")),
     };
     Ok(Target { cpu, platform })
@@ -154,7 +172,7 @@ impl Vm {
     /// also serves `image_mounts`; host state (made if missing) in `state`.
     /// Both go at [`Vm::cleanup`].
     pub fn new(
-        az: Azusa,
+        root: Root,
         platform: &'static str,
         state: &Path,
         image: Image,
@@ -174,8 +192,21 @@ impl Vm {
             .mkdir_all(&format!("{IMAGE_ROOT}/.pkg-main-rw"), 0o755)
             .map_err(err)?;
         let md = std::fs::metadata(state).map_err(|e| e.to_string())?;
+        if let Root::Distro { unsigned, .. } = &root {
+            // mount points, and apkg's version-less names
+            for (name, _) in unsigned {
+                image
+                    .mkdir_all(&format!("{IMAGE_PKG_MAIN}/{name}"), 0o755)
+                    .map_err(err)?;
+                for alias in crate::bootstrap::aliases(name).into_iter().flatten() {
+                    let link = format!("{IMAGE_PKG_MAIN}/{alias}");
+                    let _ = image.remove(&link);
+                    image.symlink(name, &link).map_err(err)?;
+                }
+            }
+        }
         Ok(Self {
-            az,
+            root,
             platform,
             state: state.to_path_buf(),
             image,
@@ -231,23 +262,62 @@ impl Vm {
 
     fn builder(&self, cwd: &str, argv: Vec<String>) -> SandboxBuilder {
         let (uid, gid) = (self.uid, self.gid);
-        let root = self.image.mount(IMAGE_ROOT);
+        let upper = self.image.mount(IMAGE_ROOT);
         let pkg_main = self.image.mount(IMAGE_PKG_MAIN);
-        let az = self.az.clone();
         let mut b = Sandbox::builder()
-            .arch(self.az.arch())
             .no_work_dir()
             .ncpus(self.ncpus)
-            .network(Network::Host)
-            .mount("/", move || {
-                with_mount_points(Box::new(Overlay::new(
-                    Box::new(TmpFs::new()),
-                    Box::new(root.clone()),
-                )))
-            })
-            .mount(azusa::PKG_MAIN, move || {
-                Box::new(Overlay::new(az.pkg_fs(), Box::new(pkg_main.clone()))) as Box<dyn MountFs>
-            });
+            .network(Network::Host);
+        match &self.root {
+            Root::Azusa(az) => {
+                let az = az.clone();
+                b = b
+                    .arch(az.arch())
+                    .mount("/", move || {
+                        with_mount_points(Box::new(Overlay::new(
+                            Box::new(TmpFs::new()),
+                            Box::new(upper.clone()),
+                        )))
+                    })
+                    .mount(azusa::PKG_MAIN, move || {
+                        Box::new(Overlay::new(az.pkg_fs(), Box::new(pkg_main.clone())))
+                            as Box<dyn MountFs>
+                    });
+            }
+            Root::Distro {
+                root,
+                tools,
+                unsigned,
+            } => {
+                let lower = root.lower.clone();
+                let tools = tools.mount("/");
+                b = b
+                    .arch(root.cpu)
+                    .mount("/", move || {
+                        let image: Box<dyn MountFs> = match FsToolMount::open_squashfs(&lower) {
+                            Ok(m) => Box::new(m),
+                            Err(_) => Box::new(TmpFs::new()),
+                        };
+                        let base = Overlay::new(image, Box::new(tools.clone()));
+                        with_mount_points(Box::new(Overlay::new(
+                            Box::new(base),
+                            Box::new(upper.clone()),
+                        )))
+                    })
+                    .mount(azusa::PKG_MAIN, move || {
+                        Box::new(pkg_main.clone()) as Box<dyn MountFs>
+                    });
+                for (name, file) in unsigned {
+                    let file = file.clone();
+                    b = b.mount(format!("{}/{name}", azusa::PKG_MAIN), move || {
+                        match FsToolMount::open_squashfs(&file) {
+                            Ok(m) => Box::new(m) as Box<dyn MountFs>,
+                            Err(_) => Box::new(TmpFs::new()),
+                        }
+                    });
+                }
+            }
+        }
         for m in &self.image_mounts {
             let fs = self.image.mount(&m.dir);
             b = b.mount(m.guest.clone(), move || -> Box<dyn MountFs> {
@@ -274,12 +344,21 @@ impl Vm {
 
     /// PID 1's argv: nixvm's, for a root of `self.platform`'s packages.
     fn pid1(&self, mut argv: Vec<String>) -> Vec<String> {
+        let az = match &self.root {
+            Root::Azusa(az) => az,
+            Root::Distro { root, .. } => {
+                if root.linux32 {
+                    argv.splice(0..0, ["/usr/bin/setarch".to_string(), "linux32".into()]);
+                }
+                return argv;
+            }
+        };
         if self.platform == "linux.386" {
             // An i686 machine to uname -m, config.guess and common/arch.sh.
             argv.splice(0..0, ["/usr/bin/setarch".to_string(), "i686".into()]);
         }
-        let mut pid1 = self.az.pid1(argv);
-        let native = azusa::platform(self.az.arch());
+        let mut pid1 = az.pid1(argv);
+        let native = azusa::platform(az.arch());
         if self.platform != native {
             // makeroot.sh (the amd64 one: see azusa::MAKEROOT_AMD64) with
             // the platform swapped, run by the platform's own busybox.
@@ -363,7 +442,7 @@ fn display_cmd(argv: &[String]) -> String {
 
 /// `fs` with the directories nixvm's synthetic filesystems are mounted on
 /// (as `nixvm::azusa::Root` makes them), so `makeroot.sh` leaves them alone.
-fn with_mount_points(mut fs: Box<dyn MountFs>) -> Box<dyn MountFs> {
+pub(crate) fn with_mount_points(mut fs: Box<dyn MountFs>) -> Box<dyn MountFs> {
     for dir in ["dev", "proc", "sys", "tmp", "pkg", "pkg/main"] {
         if fs.stat(dir).is_none() {
             let _ = fs.mkdir(dir, 0o755);

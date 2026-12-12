@@ -25,7 +25,7 @@ cli = ["dep:clap"]
 # The build sandbox: an AzusaOS userland (signed packages at /pkg/main, a
 # root made by makeroot.sh) run by nixvm's syscall-level VM, in place of the
 # QEMU guest + SSH the Go version used.
-nixvm = { version = "0.0.16", default-features = false, features = ["apkg"] }
+nixvm = { version = "0.0.16", default-features = false, features = ["apkg", "images", "rsemu"] }
 # build images: ext4 in a sparse file (the version nixvm uses)
 fstool = { version = "0.5.8", default-features = false, features = ["std", "ext"] }
 # HTTP(S) for source downloads and Repology; the same client nixvm/apkg use.

@@ -104,6 +104,9 @@ fn fixed_interpreter(interp: &str) -> Option<&'static str> {
         "/lib/ld-linux-aarch64.so.1" => {
             Some("/pkg/main/sys-libs.glibc.libs.linux.arm64/lib/ld-linux-aarch64.so.1")
         }
+        "/lib/ld-linux-armhf.so.3" => {
+            Some("/pkg/main/sys-libs.glibc.libs.linux.arm/lib/ld-linux-armhf.so.3")
+        }
         _ => None,
     }
 }
