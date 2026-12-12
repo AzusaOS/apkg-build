@@ -38,6 +38,7 @@ pub mod convert;
 pub mod fetch;
 mod finalize;
 pub mod ownmap;
+mod plan;
 pub mod recipe;
 pub mod repo;
 pub mod repology;

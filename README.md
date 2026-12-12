@@ -14,8 +14,9 @@ signed Azusa packages, fetched on demand.
 
 - **Two recipe kinds**: `.sh` build scripts, run as they are, and declarative
   `build.toml` recipes
-- **Build engines** for `build.toml`: autoconf, CMake, Meson, or custom hooks,
-  detected automatically when not given
+- **Build engines** for `build.toml`: autoconf, CMake, Meson, make, Python,
+  Perl, waf, or custom shell hooks (with the scripts' helpers), detected
+  automatically when not given
 - **Sandboxed**: every command runs in nixvm, against the signed package tree
   at `/pkg/main`; the host is only touched through the build, output and
   cache directories
@@ -161,23 +162,28 @@ source = [
   "https://example.com/extra.zip -> extra.zip",   # save under another name
 ]
 source_script = []              # shell snippets printing more source URLs
-patches = ["001-fix-build.patch", "gcc15/fix.patch"]   # paths under files/
-engine = "autoconf"             # autoconf, cmake, meson, none, or auto/empty
-options = ["autoreconf"]        # see the engines below; also no_organize
-arguments = ["--enable-shared", "--disable-static"]
+patches = ["001-fix-build.patch", "gcc15/*.patch"]   # paths under files/, globs allowed
+engine = "autoconf"             # see Build Engines; auto/empty to detect
+options = ["autoreconf"]        # see the engines and Options below
+arguments = ["--enable-shared", "--disable-static"]   # configure arguments
+compile_args = []               # extra make/ninja arguments (targets, VAR=value)
+install_args = []               # extra install arguments; a target replaces `install`
 env = [
   "CFLAGS=-O2",
+  "CXXFLAGS=${CXXFLAGS} -include cstdint",
   "S=${WORKDIR}/custom-dir",    # override the source directory
 ]
 import = [
   "sys-libs/zlib:1.2",          # package (optionally a version prefix)
-  "libpng",                     # or a pkg-config name
+  "libpng",                     # or a pkg-config name, an absolute path, X
 ]
 
-# hooks: shell commands, run with bash
+# hooks: shell, see below
+prepare = []                    # in $S, after patches and imports, before the engine
 configure_pre = []
 configure_post = []
 compile_pre = []
+script = ""                     # the build itself, for engine none
 compile_post = []
 install_pre = []
 install_post = []
@@ -188,33 +194,105 @@ archive_load = false
 post_load = []
 ```
 
+Steps, in order: download and extract the sources, apply `patches`, import,
+apply `env`, run `prepare`, run the engine (with its hooks), then fixelf,
+organize and archive (see `options`).
+
+### Sources
+
+Each `source` entry is downloaded (from the Azusa source cache first),
+checked against `metadata.toml` and extracted into `$WORKDIR`; `$S` is the
+first directory extracted. Besides URLs:
+
+- `pypi` / `pypi:name`: the source release of the PyPI project (`$PN` by
+  default) at `$PV`, as the scripts' `pythondownload` finds it.
+- `git+URL#ref`: a checkout of a tag, branch or commit, by the scripts'
+  `fetchgit` (with submodules; from the source cache when it has it). Not
+  hashed.
+
+```toml
+source = ["pypi"]
+source = ["git+https://github.com/google/snappy.git#${PV}"]
+```
+
+### Hooks
+
+Hooks are shell, run by bash. Each may be a list of snippets or one
+(multi-line) string; each snippet runs in its own bash, with:
+
+- the recipes' `common/init.sh` helpers loaded, as in a build script:
+  `apatch`, `aautoreconf`, `importpkg`, `dobin`, `dosbin`, `doman`, `dodoc`,
+  `makepkgconfig`, `inherit` (then `pythonsetup`, `perlsetup`, `dowaf`, …),
+  `ver_cut`, `die`, … and their variables (`$LIB_SUFFIX`, `$NPROC`,
+  `$CHPATH`, `$BASEDIR`, `$ROOTDIR`, `$MULTILIB`);
+- `set -eo pipefail`: a failing command fails the build;
+- the variables it **exports** kept for every later step (hooks and engine
+  commands alike): `export CFLAGS="$CFLAGS -fcommon"` in `prepare` is seen by
+  configure. Plain assignments and the working directory don't carry over.
+
+```toml
+prepare = [
+  "sed -i -e 's/-Werror//' Makefile",
+  "apatch \"$FILESDIR\"/extra.patch",
+]
+install_post = '''
+dodoc README NEWS
+ln -snf foo "${D}/pkg/main/${PKG}.core.${PVRF}/bin/bar"
+'''
+```
+
+Hooks run in `$S`, except with cmake and meson (`$T`, the build directory)
+and autoconf (`$T` for the compile and install hooks, the configure script's
+directory for `configure_post`).
+
+### Options
+
+| Option | Effect |
+|--------|--------|
+| `autoreconf` | autoconf: run `aautoreconf` before configuring |
+| `light` | autoconf: only `--prefix` (`doconflight`) |
+| `213` | autoconf: no `--docdir` and `--localstatedir` (`doconf213`) |
+| `build_in_tree` | autoconf: build in the configure script's directory, not `$T` |
+| `serial` | no `-jN` for make/ninja |
+| `no_install` | skip the engine's install command (install in hooks instead) |
+| `no_fixelf` | don't fix ELF interpreters |
+| `no_organize` | don't organize `$D` into core/libs/dev/doc |
+| `skip_symlinks` | mark the packages as left out of the global symlinks (`skipsymlinks`) |
+
 ### Patches
 
 `patches` are paths under the package's `files/` directory (subdirectories
-allowed). Each is applied in the source directory with `patch -Nt`, trying
-`-p1`, then `-p0`, then `-p2`, as the scripts' `apatch` does; one that
-doesn't apply fails the build. A patch that only some versions need goes in a
-`[[build]]` entry matching those versions, or behind a conditional
-(`"PV:1.2.3?fix.patch"`).
+allowed, and globs: `gcc15/*.patch`, applied in version order). Each is
+applied in the source directory with `patch -Nt`, trying `-p1`, then `-p0`,
+then `-p2`, as the scripts' `apatch` does; one that doesn't apply fails the
+build. A patch that only some versions need goes in a `[[build]]` entry
+matching those versions, or behind a conditional (`"PV:1.2.3?fix.patch"`).
 
 The recipes repository is used as it is on disk, so patches not committed yet
 are picked up.
 
 ### Conditionals
 
-Any list entry may be prefixed with `VAR:value?`, keeping it only when the
-variable has that value:
+Any list entry may be prefixed with `VAR:pattern?`, keeping it only when the
+variable matches the pattern, or `VAR!pattern?`, keeping it only when it
+doesn't. A pattern is one or more globs separated by `|`:
 
 ```toml
-arguments = ["ARCH:amd64?--enable-sse2", "ARCH:arm64?--enable-neon"]
+arguments = [
+  "ARCH:amd64?--enable-sse2",
+  "ARCH:arm64?--enable-neon",
+  "ARCH!amd64|arm64?--disable-asm",
+  "PV:1.*?--with-legacy",
+]
 ```
 
 ### Expansion
 
-`source`, `env` values and `arguments` are expanded like shell words:
-`$VAR`, `${VAR}`, `${VAR:-default}`, `${VAR:+alt}`, `${VAR%pat}`,
-`${VAR%%pat}`, `${VAR#pat}`, `${VAR##pat}`, `${VAR/pat/rep}`,
-`${VAR//pat/rep}` and `${#VAR}`.
+`source`, `env` values, `arguments`, `compile_args` and `install_args` are
+expanded like shell words: `$VAR`, `${VAR}`, `${VAR:-default}`,
+`${VAR:+alt}`, `${VAR%pat}`, `${VAR%%pat}`, `${VAR#pat}`, `${VAR##pat}`,
+`${VAR/pat/rep}`, `${VAR//pat/rep}` and `${#VAR}`. Hooks are shell: they
+expand their own.
 
 ### Migrating from build.yaml
 
@@ -267,46 +345,56 @@ recognizing these calls; review the result.
 
 ## Build Engines
 
-### autoconf
+| Engine | Like the script's | Does |
+|--------|-------------------|------|
+| `autoconf` | `doconf` | `configure` (`$CONFPATH`, else `$S/configure`) in `$T`, `make`, `make install` |
+| `cmake` | `docmake` | `cmake -G Ninja` in `$T` (`$CMAKE_ROOT`, else `$S`), `ninja`, `ninja install` |
+| `meson` | `domeson` | `meson setup` in `$T` (`$MESON_ROOT`, else `$S`), `ninja`, `ninja install` |
+| `make` | `make; make install` | in `$S`: `make <arguments>`, `make install DESTDIR=$D <arguments>` |
+| `python` | `python_do_standard_package` | `pythonsetup <arguments>` in `$S`, for each Python; imports `sys-libs/llvm-libunwind`; archive only (no fixelf, organize) |
+| `perl` | `perlsetup` | `perlsetup <arguments>` in `$S`, for each Perl |
+| `waf` | `dowaf` | `dowaf <arguments>` |
+| `none` | | the hooks and `script` only, in `$S` |
 
-```
-./configure --prefix=... && make && make install
-```
+`compile_args` go to the compile command (`make`, `ninja`) and
+`install_args` to the install command; a target among `install_args`
+replaces `install` (`install_args = ["install-strip"]`). For `python`,
+`perl` and `waf`, configure, compile and install are one helper call: the
+`_pre` hooks run before it and the `_post` hooks after.
 
-Options:
-- `autoreconf`: run `libtoolize` and `autoreconf -fi` first
-- `light`: only `--prefix`, no other standard configure flags
-- `213`: no `--docdir` flag (for older autoconf)
-- `build_in_tree`: build in the source directory instead of `$T`
-
-`config.sub`/`config.guess` are replaced with current ones before configuring.
-
-### cmake
-
-```
-cmake -G Ninja ... && ninja && ninja install
-```
-
-`CMAKE_ROOT` (in `env`) points at the `CMakeLists.txt` directory when it isn't
-`$S`.
-
-### meson
-
-```
-meson setup ... && ninja && ninja install
-```
-
-`MESON_ROOT` (in `env`) points at the `meson.build` directory when it isn't
-`$S`.
-
-### none
-
-No build commands; the hooks do everything (in `$S`).
+autoconf passes the standard Azusa paths (`--prefix`, `--sysconfdir=/etc`,
+`--localstatedir=/var`, `--host`/`--build`, `--includedir`, `--libdir`,
+`--datarootdir`, `--mandir`, `--docdir`), as `doconf` does, and replaces
+`config.sub`/`config.guess` with current ones first.
 
 ### auto
 
-Picks cmake (`CMakeLists.txt`), meson (`meson.build`, `meson_options.txt`),
-autoconf (`configure`), or autoconf with `autoreconf` (`configure.ac`).
+With no `engine` (or `auto`), it is picked from the files in `$S`: cmake
+(`CMakeLists.txt`), meson (`meson.build`), autoconf (`configure`), autoconf
+with `autoreconf` (`configure.ac`), waf (`wscript`), perl (`Makefile.PL`),
+python (`pyproject.toml`, `setup.py`), make (`Makefile`). A `script` and no
+engine means `none`.
+
+### From a script to build.toml
+
+| In a script | In build.toml |
+|-------------|---------------|
+| `get URL [name]` | `source = ["URL"]` / `["URL -> name"]` |
+| `fetchgit URL tag` | `source = ["git+URL#tag"]` |
+| `python_do_standard_package` | `source = ["pypi"]`, `engine = "python"` |
+| `apatch "$FILESDIR"/x.patch` | `patches = ["x.patch"]` |
+| `importpkg a b` | `import = ["a", "b"]` |
+| `export VAR=value` | `env = ["VAR=value"]` |
+| `aautoreconf; doconf args` | `engine = "autoconf"`, `options = ["autoreconf"]`, `arguments = [...]` |
+| `cd "$S"; doconf` | `options = ["build_in_tree"]` |
+| `doconflight` / `doconf213` | `options = ["light"]` / `["213"]` |
+| `docmake args` / `domeson args` | `engine = "cmake"` / `"meson"`, `arguments = [...]` |
+| `make TARGET VAR=x; make install VAR=x DESTDIR="$D"` | `engine = "make"`, `arguments = ["VAR=x"]`, `compile_args = ["TARGET"]` |
+| `sed -i …` before building | `prepare = [...]` |
+| commands after `make install` | `install_post` |
+| `case "$ARCH"` | conditionals (`"ARCH:arm64?…"`) |
+| `archive` without `fixelf`/`organize` | `options = ["no_fixelf", "no_organize"]` |
+| anything else | hooks, or `script` with no engine |
 
 ## Build Variables
 
@@ -329,11 +417,16 @@ Available to `build.toml` expansion and hooks:
 | `$ARCH` | Target architecture (`amd64`, `arm64`, `386`) |
 | `$OS` | `linux` |
 | `$BITS` | `64` or `32` |
-| `$LIBSUFFIX` | Library suffix (`64` for amd64, empty otherwise) |
+| `$LIBSUFFIX`, `$LIB_SUFFIX` | Library suffix (`64` for amd64, empty otherwise) |
+| `$NPROC` | Guest CPUs |
+| `$CPPFLAGS` | `-pipe -Wall` to start with, as scripts have it |
 | `$SOURCE_DATE_EPOCH` | Time of the recipe's last commit |
 
-Imports add to `CPPFLAGS`, `LDFLAGS`, `CPATH`, `CMAKE_SYSTEM_INCLUDE_PATH` and
-`CMAKE_SYSTEM_LIBRARY_PATH`.
+Imports are done by the scripts' `importpkg`: they add to `CPPFLAGS`,
+`LDFLAGS`, `CPATH`, `C_INCLUDE_PATH`, `LIBRARY_PATH`, `RUSTFLAGS`,
+`PKG_CONFIG_PATH`, `CMAKE_PREFIX_PATH`, `CMAKE_SYSTEM_INCLUDE_PATH` and
+`CMAKE_SYSTEM_LIBRARY_PATH`. `CMAKE_POLICY_VERSION_MINIMUM=3.5` is set, as
+`common/init.sh` does, for CMake 4.
 
 ## Output Structure
 

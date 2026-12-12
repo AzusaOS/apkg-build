@@ -429,9 +429,9 @@ impl BuildEnv<'_> {
     /// Make the `.squashfs` packages; returns their host paths.
     pub fn archive(&self) -> Result<Vec<PathBuf>, String> {
         let info_file = self.pkg.dir.join("azusa.yaml");
-        if info_file.is_file() {
-            let tgt = self.d(&self.dir("core"));
-            fs::create_dir_all(&tgt).map_err(|e| e.to_string())?;
+        let tgt = self.d(&self.dir("core"));
+        // into the core package, when there is one (as `archive` does)
+        if info_file.is_file() && is_real_dir(&tgt) {
             fs::copy(&info_file, tgt.join("azusa.yaml"))
                 .map_err(|e| format!("failed to copy azusa.yaml: {e}"))?;
         }
@@ -446,12 +446,32 @@ impl BuildEnv<'_> {
             }
         });
 
+        if self.i.has_option("skip_symlinks") {
+            // keep the packages out of azusa.symlinks, as skipsymlinks
+            for e in fs::read_dir(self.d("/pkg/main"))
+                .into_iter()
+                .flatten()
+                .flatten()
+            {
+                info!(
+                    "Marking {} as excluded from global symlinks",
+                    e.file_name().to_string_lossy()
+                );
+                fs::write(e.path().join(".skipsymlinks"), b"").map_err(|e| e.to_string())?;
+            }
+        }
+
         let libs = self.dir("libs");
-        let conf: Vec<String> = ["lib64", "lib32", "lib"]
-            .iter()
-            .filter(|sub| is_real_dir(&self.d(&format!("{libs}/{sub}"))))
-            .map(|sub| format!("{libs}/{sub}\n"))
-            .collect();
+        let mut conf: Vec<String> = Vec::new();
+        for sub in ["lib64", "lib32", "lib"] {
+            let dir = format!("{libs}/{sub}");
+            if is_real_dir(&self.d(&dir)) {
+                conf.push(format!("{dir}\n"));
+                if is_real_dir(&self.d(&format!("{dir}/{}", self.chost))) {
+                    conf.push(format!("{dir}/{}\n", self.chost));
+                }
+            }
+        }
         if !conf.is_empty() {
             fs::write(self.d(&format!("{libs}/.ld.so.conf")), conf.concat())
                 .map_err(|e| format!("while creating .ld.so.conf: {e}"))?;
@@ -482,7 +502,10 @@ impl BuildEnv<'_> {
         subs.sort();
         let mut out = Vec::new();
         for sub in subs {
-            let squash = format!("{GUEST_OUT}/{sub}.squashfs");
+            let squash = format!(
+                "{GUEST_OUT}/{}.squashfs",
+                package_name(&sub, &self.os, &self.arch)
+            );
             // files are root's as the guest sees them (see OwnerMap)
             self.run(&[
                 "mksquashfs",
@@ -512,6 +535,19 @@ impl BuildEnv<'_> {
             copy_tree(&e.path(), &tgt).map_err(|err| format!("{}: {err}", e.path().display()))?;
         }
         Ok(())
+    }
+}
+
+/// The package file name of `$D/pkg/main/{sub}`: `sub`, with `.os.arch`
+/// added when it doesn't end with an OS and arch already (as `squash`
+/// does, for `….mod.1.0.perl5.40.0` directories).
+fn package_name(sub: &str, os: &str, arch: &str) -> String {
+    let mut parts = sub.rsplit('.');
+    let (a, o) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
+    if ["any", "linux"].contains(&o) && ["amd64", "386", "arm", "arm64", "any"].contains(&a) {
+        sub.to_string()
+    } else {
+        format!("{sub}.{os}.{arch}")
     }
 }
 
@@ -586,6 +622,22 @@ mod tests {
         .unwrap();
         assert_eq!(elf_interpreter(&txt).unwrap(), None);
         fs::remove_file(&txt).unwrap();
+    }
+
+    #[test]
+    fn package_names() {
+        assert_eq!(
+            package_name("a.b.core.1.0.linux.amd64", "linux", "amd64"),
+            "a.b.core.1.0.linux.amd64"
+        );
+        assert_eq!(
+            package_name("a.b.mod.1.0.perl5.40.0", "linux", "386"),
+            "a.b.mod.1.0.perl5.40.0.linux.386"
+        );
+        assert_eq!(
+            package_name("a.b.core.1.any.any", "linux", "amd64"),
+            "a.b.core.1.any.any"
+        );
     }
 
     #[test]

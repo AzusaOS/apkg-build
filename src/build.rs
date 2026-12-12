@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use crate::plan::{self, Layout, Step};
 use crate::recipe::{BuildConfig, FileInfo, Instructions, Metadata, Package};
 use crate::util::{self, expand, filter_conditionals, glob_match, lexists};
 use crate::vm::{HostMount, Output, Vm};
@@ -282,6 +283,7 @@ impl<'a> BuildEnv<'a> {
         let temp = format!("{base}/temp");
         let epoch = pkg.epoch_of(&pkg.dir.join(crate::recipe::BUILD_TOML));
         let rel_dir = pkg.full_name.clone();
+        let basedir = format!("{GUEST_RECIPES}/{rel_dir}");
 
         let vars: HashMap<String, String> = [
             ("P", format!("{name}-{version}")),
@@ -300,15 +302,24 @@ impl<'a> BuildEnv<'a> {
             ("ARCH", arch.clone()),
             ("OS", os.clone()),
             ("BITS", bits.to_string()),
-            ("FILESDIR", format!("{GUEST_RECIPES}/{rel_dir}/files")),
+            ("FILESDIR", format!("{basedir}/files")),
             ("LIBSUFFIX", libsuffix.to_string()),
             (
                 "PATH",
                 format!("{GUEST_BUILD}/bin:/pkg/main/azusa.symlinks.core.{os}.{arch}/bin:/usr/sbin:/usr/bin:/sbin:/bin"),
             ),
-            ("PKG_CONFIG_LIBDIR", "/pkg/main/azusa.symlinks.core/pkgconfig".into()),
+            ("PKG_CONFIG_LIBDIR", format!("/pkg/main/azusa.symlinks.core.{os}.{arch}/pkgconfig")),
             ("XDG_DATA_DIRS", "/usr/share".into()),
             ("SOURCE_DATE_EPOCH", epoch),
+            // as common/init.sh has them, for hooks and its helpers
+            ("LIB_SUFFIX", libsuffix.to_string()),
+            ("CHPATH", workdir.clone()),
+            ("BASEDIR", basedir.clone()),
+            ("ROOTDIR", GUEST_RECIPES.to_string()),
+            ("MULTILIB", if arch == "amd64" { "yes" } else { "no" }.to_string()),
+            ("CPPFLAGS", "-pipe -Wall".into()),
+            ("CMAKE_POLICY_VERSION_MINIMUM", "3.5".into()),
+            ("LC_ALL", "C.utf8".into()),
         ]
         .into_iter()
         .map(|(k, v)| (k.to_string(), v))
@@ -322,6 +333,8 @@ impl<'a> BuildEnv<'a> {
                 ..Instructions::default()
             });
         let vm = settings.vm(repo, &format!("{category}.{name}-{version}"))?;
+        let mut vars = vars;
+        vars.insert("NPROC".into(), vm.ncpus().to_string());
         info!(
             "Using {base} as build directory ({})",
             settings.build_root.display()
@@ -350,18 +363,6 @@ impl<'a> BuildEnv<'a> {
 
     pub fn var(&self, k: &str) -> &str {
         self.vars.get(k).map_or("", String::as_str)
-    }
-
-    fn append_var(&mut self, k: &str, val: &str, glue: &str) {
-        match self.vars.get_mut(k) {
-            Some(v) if !v.is_empty() => {
-                v.push_str(glue);
-                v.push_str(val);
-            }
-            _ => {
-                self.vars.insert(k.to_string(), val.to_string());
-            }
-        }
     }
 
     pub fn expand(&self, s: &str) -> String {
@@ -444,7 +445,11 @@ impl<'a> BuildEnv<'a> {
             &mut i.patches,
             &mut i.options,
             &mut i.arguments,
+            &mut i.compile_args,
+            &mut i.install_args,
             &mut i.import,
+            &mut i.prepare,
+            &mut i.script,
             &mut i.configure_pre,
             &mut i.configure_post,
             &mut i.compile_pre,
@@ -472,6 +477,9 @@ impl<'a> BuildEnv<'a> {
 
     /// The whole build.
     pub fn build(&mut self) -> Result<Vec<PathBuf>, String> {
+        if self.i.engine.is_empty() && !self.i.script.is_empty() {
+            self.i.engine = "none".into();
+        }
         info!(
             "building version {} of {} using {}",
             self.version,
@@ -484,41 +492,45 @@ impl<'a> BuildEnv<'a> {
         );
         self.init_dir()?;
         self.apply_conditionals();
+
+        // env, for the source URLs and $S; applied for good after the
+        // imports, so that it can use what they set (and appends once)
+        let before = self.vars.clone();
         self.apply_env();
         self.download()?;
-        self.apply_patches()?;
-        self.do_import()?;
-        // again: env may use ${S} (set by the download) or $CPPFLAGS (import)
-        self.apply_env();
+        self.vars = before;
+        self.vars.insert("S".into(), self.src.clone());
 
+        self.apply_patches()?;
         if self.i.engine.is_empty() || self.i.engine == "auto" {
             let s = self.host(&self.src);
-            let (engine, opts): (&str, &[&str]) = if s.join("CMakeLists.txt").exists() {
-                ("cmake", &[])
-            } else if s.join("meson_options.txt").exists() || s.join("meson.build").exists() {
-                ("meson", &[])
-            } else if s.join("configure").exists() {
-                ("autoconf", &[])
-            } else if s.join("configure.ac").exists() {
-                ("autoconf", &["autoreconf"])
-            } else {
-                return Err("could not detect build type".into());
-            };
+            let (engine, opts) =
+                plan::detect_engine(|f| s.join(f).exists()).ok_or("could not detect build type")?;
             info!("detected build engine: {engine}");
             self.i.engine = engine.to_string();
             self.i.options.extend(opts.iter().map(|o| (*o).to_string()));
         }
-
-        match self.i.engine.as_str() {
-            "autoconf" => self.build_autoconf()?,
-            "cmake" => self.build_cmake()?,
-            "meson" => self.build_meson()?,
-            "none" => self.build_none()?,
-            e => return Err(format!("unsupported engine: {e}")),
+        if self.i.engine == "python" && !self.i.import.iter().any(|m| m == PYTHON_IMPORT) {
+            // as python_do_standard_package
+            self.i.import.push(PYTHON_IMPORT.into());
         }
+        self.do_import()?;
+        self.apply_env();
+        if let Some(s) = self.vars.get("S").filter(|s| !s.is_empty()) {
+            self.src.clone_from(s);
+        }
+        let prepare = self.i.prepare.clone();
+        self.hooks(&self.src.clone(), &prepare)?;
 
-        self.fix_elf()?;
-        if !self.i.has_option("no_organize") {
+        let steps = self.layout().steps(&self.i.engine.clone())?;
+        self.run_steps(steps)?;
+
+        // python modules are only archived, as python_do_standard_package
+        let python = self.i.engine == "python";
+        if !python && !self.i.has_option("no_fixelf") {
+            self.fix_elf()?;
+        }
+        if !python && !self.i.has_option("no_organize") {
             self.organize()?;
         }
         let mut out = self.archive()?;
@@ -526,7 +538,7 @@ impl<'a> BuildEnv<'a> {
         if self.i.archive_load {
             self.load_archive()?;
             let post = self.i.post_load.clone();
-            self.run_many_in(&self.src.clone(), &post)?;
+            self.hooks(&self.src.clone(), &post)?;
             // again, with what post_load changed
             out = self.archive()?;
         }
@@ -536,6 +548,79 @@ impl<'a> BuildEnv<'a> {
         }
         self.vm.cleanup();
         Ok(out)
+    }
+
+    /// What the engine needs to plan its steps.
+    fn layout(&self) -> Layout<'_> {
+        Layout {
+            i: &self.i,
+            vars: &self.vars,
+            prefix: format!("/pkg/main/{}.{}", self.pkg.category(), self.pkg.name()),
+            pvrf: &self.pvrf,
+            src: &self.src,
+            temp: &self.temp,
+            dist: &self.dist,
+            base: &self.base,
+            chost: &self.chost,
+            libsuffix: &self.libsuffix,
+            ncpus: self.vm.ncpus(),
+        }
+    }
+
+    fn run_steps(&mut self, steps: Vec<Step>) -> Result<(), String> {
+        for step in steps {
+            match step {
+                Step::Run { dir, argv } => self.run_in(&dir, &argv)?,
+                Step::Hooks { dir, scripts } => self.hooks(&dir, &scripts)?,
+                Step::Set { key, value } => {
+                    self.vars.insert(key, value);
+                }
+                Step::Write { path, text } => {
+                    fs::write(self.host(&path), text).map_err(|e| format!("{path}: {e}"))?;
+                }
+                Step::Gnuconfig => self.update_gnuconfig()?,
+            }
+        }
+        Ok(())
+    }
+
+    /// Run each hook in `dir` (see [`plan::HOOK_PRELUDE`]); the variables
+    /// a hook exports stay set for what follows.
+    fn hooks(&mut self, dir: &str, scripts: &[String]) -> Result<(), String> {
+        for script in scripts {
+            self.hook(dir, script)?;
+        }
+        Ok(())
+    }
+
+    fn hook(&mut self, dir: &str, script: &str) -> Result<(), String> {
+        info!("build: running in {dir}: {}", script.trim());
+        let env_out = format!("{}/.hook-env", self.base);
+        let host_out = self.host(&env_out);
+        let _ = fs::remove_file(&host_out);
+        let argv = [
+            "/bin/bash".to_string(),
+            "-c".into(),
+            plan::hook_script(script, &env_out),
+            format!("{}-{}.sh", self.pkg.name(), self.version),
+        ];
+        self.vm
+            .run(dir, &argv, &self.full_env(), Output::Inherit)
+            .map_err(|e| {
+                let code = e.rsplit_once("exit code ").map_or("", |p| p.1);
+                if code.is_empty() {
+                    format!("hook failed: {e}")
+                } else {
+                    format!("hook `{}` failed with exit code {code}", first_line(script))
+                }
+            })?;
+        let env = fs::read(&host_out).map_err(|e| format!("hook environment: {e}"))?;
+        let _ = fs::remove_file(&host_out);
+        plan::apply_hook_env(&mut self.vars, &env);
+        if let Some(s) = self.vars.get("S").filter(|s| !s.is_empty()) {
+            self.src.clone_from(s);
+        }
+        Ok(())
     }
 
     // ---- download -------------------------------------------------------
@@ -559,13 +644,14 @@ impl<'a> BuildEnv<'a> {
 
         for u in sources {
             let u = self.expand(&u);
-            let (url, fname) = match u.split_once(" -> ") {
-                Some((url, f)) => (url.trim().to_string(), f.trim().to_string()),
-                None => {
-                    let base = u.rsplit('/').next().unwrap_or(&u);
-                    let base = base.split(['?', '#']).next().unwrap_or(base);
-                    (u.clone(), base.to_string())
-                }
+            if let Some(git) = u.strip_prefix("git+") {
+                self.fetch_git(git)?;
+                continue;
+            }
+            let (url, fname) = if u == "pypi" || u.starts_with("pypi:") {
+                self.pypi_source(u.strip_prefix("pypi:").unwrap_or(self.pkg.name()))?
+            } else {
+                split_source(&u)
             };
             if fname.is_empty() || fname.contains('/') {
                 return Err(format!("{u}: can't tell the file name (use `URL -> name`)"));
@@ -573,35 +659,7 @@ impl<'a> BuildEnv<'a> {
             let tgt = cache_dir.join(&fname);
             self.fetch_source(&url, &fname, &tgt)?;
             self.verify_source(&fname, &tgt)?;
-
-            // into the work directory, then extract
-            let work_tgt = self.host(&self.workdir).join(&fname);
-            util::clone_file(&tgt, &work_tgt)
-                .map_err(|e| format!("{}: {e}", work_tgt.display()))?;
-            let cmd: Option<Vec<&str>> = if glob_match("*.zip", &fname) {
-                Some(vec!["unzip", "-q", &fname])
-            } else if ["*.tar.*", "*.tgz", "*.tbz2", "*.tbz", "*.txz", "*.tar"]
-                .iter()
-                .any(|p| glob_match(p, &fname))
-            {
-                Some(vec!["tar", "xf", &fname])
-            } else if glob_match("*.gz", &fname) {
-                Some(vec!["gunzip", &fname])
-            } else if glob_match("*.xz", &fname) {
-                Some(vec!["xz", "-d", &fname])
-            } else {
-                None
-            };
-            if let Some(cmd) = cmd {
-                info!("extracting {fname}...");
-                let argv: Vec<String> = cmd.iter().map(|s| (*s).to_string()).collect();
-                if let Err(e) = self.run_in(&self.workdir.clone(), &argv) {
-                    info!("Failed: {e}");
-                }
-                if self.src.is_empty() {
-                    self.detect_src();
-                }
-            }
+            self.extract(&fname, &tgt)?;
         }
         if self.src.is_empty() {
             // nothing extracted to a directory: build in the work directory
@@ -609,6 +667,84 @@ impl<'a> BuildEnv<'a> {
             self.vars.insert("S".into(), self.src.clone());
         }
         Ok(())
+    }
+
+    /// Copy a downloaded file to the work directory and extract it there.
+    fn extract(&mut self, fname: &str, tgt: &Path) -> Result<(), String> {
+        let work_tgt = self.host(&self.workdir).join(fname);
+        util::clone_file(tgt, &work_tgt).map_err(|e| format!("{}: {e}", work_tgt.display()))?;
+        let Some(cmd) = extract_cmd(fname) else {
+            return Ok(());
+        };
+        info!("extracting {fname}...");
+        if let Err(e) = self.run_in(&self.workdir.clone(), &cmd) {
+            info!("Failed: {e}");
+        }
+        if self.src.is_empty() {
+            self.detect_src();
+        }
+        Ok(())
+    }
+
+    /// `git+URL#ref`: a checkout of `ref`, by the recipes' `fetchgit`
+    /// (from the Azusa source cache when it has it), which sets `$S`.
+    fn fetch_git(&mut self, spec: &str) -> Result<(), String> {
+        let (url, rev) = spec
+            .rsplit_once('#')
+            .ok_or_else(|| format!("git+{spec}: no #ref (tag, branch or commit)"))?;
+        let s_before = self.src.clone();
+        self.src.clear();
+        self.vars.remove("S");
+        let script = format!(
+            "fetchgit {} {}\nexport S",
+            util::shell_quote(url),
+            util::shell_quote(rev)
+        );
+        self.hook(&self.workdir.clone(), &script)?;
+        if self.src.is_empty() || !s_before.is_empty() {
+            // the first source's directory stays $S
+            self.src = s_before;
+            if self.src.is_empty() {
+                self.detect_src();
+            } else {
+                self.vars.insert("S".into(), self.src.clone());
+            }
+        }
+        Ok(())
+    }
+
+    /// The source release of PyPI project `name` at `$PV`: (URL, file).
+    fn pypi_source(&self, name: &str) -> Result<(String, String), String> {
+        let pv = self.var("PV").to_string();
+        let first = name.chars().next().unwrap_or('_');
+        let fallback = |f: &str| format!("https://pypi.org/packages/source/{first}/{name}/{f}");
+        // known from metadata.toml: no need to ask
+        let normalized = name.replace(['-', '.'], "_");
+        if let Some(f) = self.meta.files.keys().find(|f| {
+            [name, normalized.as_str()].iter().any(|n| {
+                f.strip_prefix(&format!("{n}-{pv}."))
+                    .is_some_and(|ext| ["tar.gz", "zip", "tar.bz2", "tar.xz"].contains(&ext))
+            })
+        }) {
+            return Ok((fallback(f), f.clone()));
+        }
+        if self.settings.offline {
+            let f = format!("{name}-{pv}.tar.gz");
+            return Ok((fallback(&f), f));
+        }
+        let api = format!("https://pypi.org/pypi/{name}/{pv}/json");
+        info!("Looking up {name} {pv} on PyPI");
+        let body = fetch::get(&api)?.ok_or_else(|| format!("{api}: not found"))?;
+        match pypi_sdist(&body) {
+            Some(url) => {
+                let f = split_source(&url).1;
+                Ok((url, f))
+            }
+            None => {
+                let f = format!("{name}-{pv}.tar.gz");
+                Ok((fallback(&f), f))
+            }
+        }
     }
 
     fn detect_src(&mut self) {
@@ -704,9 +840,42 @@ impl<'a> BuildEnv<'a> {
 
     // ---- patches & imports ---------------------------------------------
 
-    fn apply_patches(&self) -> Result<(), String> {
+    /// The patch files, `files/`-relative: `patches` with globs expanded.
+    fn patch_files(&self) -> Result<Vec<String>, String> {
+        let files = self.pkg.dir.join("files");
+        let mut out = Vec::new();
         for patch in &self.i.patches {
-            let host = self.pkg.dir.join("files").join(patch);
+            if !patch.contains(['*', '[']) {
+                out.push(patch.clone());
+                continue;
+            }
+            let (dir, pat) = patch.rsplit_once('/').unwrap_or(("", patch));
+            let mut found: Vec<String> = fs::read_dir(files.join(dir))
+                .into_iter()
+                .flatten()
+                .flatten()
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .filter(|n| glob_match(pat, n))
+                .map(|n| {
+                    if dir.is_empty() {
+                        n
+                    } else {
+                        format!("{dir}/{n}")
+                    }
+                })
+                .collect();
+            if found.is_empty() {
+                return Err(format!("no patch matches {patch} in {}", files.display()));
+            }
+            found.sort_by(|a, b| util::compare_versions(a, b).then(a.cmp(b)));
+            out.extend(found);
+        }
+        Ok(out)
+    }
+
+    fn apply_patches(&self) -> Result<(), String> {
+        for patch in self.patch_files()? {
+            let host = self.pkg.dir.join("files").join(&patch);
             if !host.is_file() {
                 return Err(format!("missing patch file: {}", host.display()));
             }
@@ -723,318 +892,125 @@ impl<'a> BuildEnv<'a> {
         Ok(())
     }
 
+    /// `importpkg` the imports: the recipes' own, so that `CPPFLAGS`,
+    /// `LDFLAGS`, `PKG_CONFIG_PATH`, `CMAKE_PREFIX_PATH`, … are set as
+    /// scripts get them.
     fn do_import(&mut self) -> Result<(), String> {
-        let mut pkgconfig = Vec::new();
-        let mut candidates = Vec::new(); // (include dir, lib dir)
-        for s in &self.i.import {
-            if !s.contains('/') {
-                pkgconfig.push(s.clone());
-                continue;
-            }
-            let (name, vers) = match s.split_once(':') {
-                Some((n, v)) => (n, format!(".{v}")),
-                None => (s.as_str(), String::new()),
-            };
-            let vers = format!("{vers}.{}.{}", self.os, self.arch);
-            let name = name.replace('/', ".");
-            candidates.push((
-                format!("/pkg/main/{name}.dev{vers}/include"),
-                format!("/pkg/main/{name}.libs{vers}/lib{}", self.libsuffix),
-            ));
+        if self.i.import.is_empty() {
+            return Ok(());
         }
-
-        if !candidates.is_empty() {
-            // which of these exist, asked in one go
-            let dirs: Vec<String> = candidates
-                .iter()
-                .flat_map(|(a, b)| [util::shell_quote(a), util::shell_quote(b)])
-                .collect();
-            let out = self.capture(
-                "/",
-                &format!(
-                    "for d in {}; do [ -d \"$d\" ] && echo \"$d\"; done; true",
-                    dirs.join(" ")
-                ),
-            )?;
-            let found: Vec<&str> = out.lines().collect();
-            for (inc, lib) in candidates {
-                if found.contains(&inc.as_str()) {
-                    self.append_var("CPPFLAGS", &format!("-I{inc}"), " ");
-                    self.append_var("CPATH", &inc, ":");
-                    self.append_var("CMAKE_SYSTEM_INCLUDE_PATH", &inc, ";");
-                }
-                if found.contains(&lib.as_str()) {
-                    self.append_var("LDFLAGS", &format!("-L{lib}"), " ");
-                    self.append_var("CMAKE_SYSTEM_LIBRARY_PATH", &lib, ";");
-                }
-            }
-        }
-
-        if !pkgconfig.is_empty() {
-            let names = pkgconfig
-                .iter()
-                .map(|s| util::shell_quote(s))
-                .collect::<Vec<_>>()
-                .join(" ");
-            let mut argv = vec![
-                "pkg-config".to_string(),
-                "--exists".into(),
-                "--print-errors".into(),
-            ];
-            argv.extend(pkgconfig.iter().cloned());
-            self.run_in("/", &argv)?;
-            let inc = self.capture("/", &format!("pkg-config --cflags-only-I {names}"))?;
-            let inc = inc.trim().to_string();
-            if !inc.is_empty() {
-                self.append_var("CPPFLAGS", &inc, " ");
-            }
-            for v in inc.split_whitespace() {
-                let p = v.trim_start_matches("-I").to_string();
-                self.append_var("CPATH", &p, ":");
-                self.append_var("CMAKE_SYSTEM_INCLUDE_PATH", &p, ";");
-            }
-            let lib = self.capture("/", &format!("pkg-config --libs-only-L {names}"))?;
-            let lib = lib.trim().to_string();
-            if !lib.is_empty() {
-                self.append_var("LDFLAGS", &lib, " ");
-            }
-            for v in lib.split_whitespace() {
-                let p = v.trim_start_matches("-L").to_string();
-                self.append_var("CMAKE_SYSTEM_LIBRARY_PATH", &p, ";");
-            }
-        }
-        Ok(())
+        let names: Vec<String> = self.i.import.iter().map(|s| util::shell_quote(s)).collect();
+        self.hook("/", &format!("importpkg {}", names.join(" ")))
     }
 
-    // ---- engines --------------------------------------------------------
-
-    fn expanded_arguments(&self) -> Vec<String> {
-        self.i.arguments.iter().map(|a| self.expand(a)).collect()
-    }
-
-    fn jobs(&self) -> String {
-        format!("-j{}", self.vm.ncpus())
-    }
-
-    fn build_autoconf(&mut self) -> Result<(), String> {
-        let i = self.i.clone();
-        // up to date config.sub & config.guess
+    /// Replace the `config.sub`/`config.guess` of the sources with current
+    /// ones.
+    fn update_gnuconfig(&self) -> Result<(), String> {
         let work = self.host(&self.workdir);
         let flist = util::find_files(&work, &["config.sub", "config.guess"]);
-        if !flist.is_empty() {
-            let mut script = String::from("set -e\n");
-            for f in &flist {
-                info!("upgrading {}", f.display());
-                let base = f.file_name().unwrap().to_string_lossy();
-                script.push_str(&format!(
-                    "cp -f /pkg/main/sys-devel.gnuconfig.core/share/gnuconfig/{base} {}\n",
-                    util::shell_quote(&format!("{}/{}", self.workdir, f.display()))
-                ));
-            }
-            self.sh_in("/", &script)?;
+        if flist.is_empty() {
+            return Ok(());
         }
-
-        self.run_many_in(&self.src, &i.configure_pre)?;
-
-        if i.has_option("autoreconf") {
-            info!("Running autoreconf tools...");
-            self.run_in(
-                &self.src,
-                &["libtoolize".into(), "--force".into(), "--install".into()],
-            )?;
-            let mut reconf: Vec<String> = [
-                "autoreconf",
-                "-fi",
-                "-I",
-                "/pkg/main/azusa.symlinks.core/share/aclocal/",
-            ]
-            .iter()
-            .map(|s| (*s).to_string())
-            .collect();
-            if self.host(&self.src).join("m4").is_dir() {
-                reconf.extend(["-I".to_string(), format!("{}/m4", self.src)]);
-            }
-            self.run_in(&self.src, &reconf)?;
+        let mut script = String::from("set -e\n");
+        for f in &flist {
+            info!("upgrading {}", f.display());
+            let base = f.file_name().unwrap().to_string_lossy();
+            script.push_str(&format!(
+                "cp -f /pkg/main/sys-devel.gnuconfig.core/share/gnuconfig/{base} {}\n",
+                util::shell_quote(&format!("{}/{}", self.workdir, f.display()))
+            ));
         }
+        self.sh_in("/", &script)
+    }
+}
 
-        let cnf = self.find_configure().ok_or("could not find configure")?;
-        let mut args = vec![cnf.clone(), format!("--prefix={}", self.dir("core"))];
-        if !i.has_option("light") {
-            args.extend([
-                "--sysconfdir=/etc".to_string(),
-                format!("--host={}", self.chost),
-                format!("--build={}", self.chost),
-                format!("--includedir={}/include", self.dir("dev")),
-                format!("--libdir={}/lib{}", self.dir("libs"), self.libsuffix),
-                format!("--datarootdir={}/share", self.dir("core")),
-                format!("--mandir={}/man", self.dir("doc")),
-            ]);
-            if !i.has_option("213") {
-                args.push(format!("--docdir={}/doc", self.dir("doc")));
-            }
+/// What python engines import, as `python_do_standard_package` does.
+const PYTHON_IMPORT: &str = "sys-libs/llvm-libunwind";
+
+/// A `source` entry as (URL, file name): `URL -> name`, or the URL's last
+/// path component.
+fn split_source(u: &str) -> (String, String) {
+    match u.split_once(" -> ") {
+        Some((url, f)) => (url.trim().to_string(), f.trim().to_string()),
+        None => {
+            let base = u.rsplit('/').next().unwrap_or(u);
+            let base = base.split(['?', '#']).next().unwrap_or(base);
+            (u.to_string(), base.to_string())
         }
-        args.extend(self.expanded_arguments());
-
-        let cnf_dir = cnf.rsplit_once('/').map_or("/", |p| p.0).to_string();
-        let build_dir = if i.has_option("build_in_tree") {
-            cnf_dir.clone()
-        } else {
-            self.temp.clone()
-        };
-
-        self.run_in(&build_dir, &args)?;
-        self.run_many_in(&cnf_dir, &i.configure_post)?;
-        self.run_many_in(&build_dir, &i.compile_pre)?;
-        self.run_in(&build_dir, &["make".into(), self.jobs()])?;
-        self.run_many_in(&build_dir, &i.compile_post)?;
-        self.run_many_in(&build_dir, &i.install_pre)?;
-        self.run_in(
-            &build_dir,
-            &[
-                "make".into(),
-                "install".into(),
-                format!("DESTDIR={}", self.dist),
-                "LDCONFIG=/bin/true".into(),
-            ],
-        )?;
-        self.run_many_in(&build_dir, &i.install_post)
     }
+}
 
-    fn find_configure(&self) -> Option<String> {
-        use std::os::unix::fs::PermissionsExt;
-        if self.src.is_empty() {
-            return None;
-        }
-        let t = format!("{}/configure", self.src);
-        let md = fs::metadata(self.host(&t)).ok()?;
-        (md.permissions().mode() & 0o111 != 0).then_some(t)
-    }
+/// The command extracting a downloaded file in the work directory.
+fn extract_cmd(fname: &str) -> Option<Vec<String>> {
+    let cmd: &[&str] = if glob_match("*.zip", fname) {
+        &["unzip", "-q"]
+    } else if ["*.tar.*", "*.tgz", "*.tbz2", "*.tbz", "*.txz", "*.tar"]
+        .iter()
+        .any(|p| glob_match(p, fname))
+    {
+        &["tar", "xf"]
+    } else if glob_match("*.gz", fname) {
+        &["gunzip"]
+    } else if glob_match("*.xz", fname) {
+        &["xz", "-d"]
+    } else {
+        return None;
+    };
+    let mut argv: Vec<String> = cmd.iter().map(|s| (*s).to_string()).collect();
+    argv.push(fname.to_string());
+    Some(argv)
+}
 
-    fn build_cmake(&mut self) -> Result<(), String> {
-        let i = self.i.clone();
-        let rules = format!("{}/azusa_rules.cmake", self.base);
-        let cpp = self.var("CPPFLAGS").to_string();
-        let fc = self.var("FCFLAGS").to_string();
-        let rules_text = format!(
-            "set(CMAKE_ASM_COMPILE_OBJECT \"<CMAKE_ASM_COMPILER> <DEFINES> <INCLUDES> {cpp} <FLAGS> -o <OBJECT> -c <SOURCE>\" CACHE STRING \"ASM compile command\" FORCE)\n\
-set(CMAKE_ASM-ATT_COMPILE_OBJECT \"<CMAKE_ASM-ATT_COMPILER> <DEFINES> <INCLUDES> {cpp} <FLAGS> -o <OBJECT> -c -x assembler <SOURCE>\" CACHE STRING \"ASM-ATT compile command\" FORCE)\n\
-set(CMAKE_ASM-ATT_LINK_FLAGS \"-nostdlib\" CACHE STRING \"ASM-ATT link flags\" FORCE)\n\
-set(CMAKE_C_COMPILE_OBJECT \"<CMAKE_C_COMPILER> <DEFINES> <INCLUDES> {cpp} <FLAGS> -o <OBJECT> -c <SOURCE>\" CACHE STRING \"C compile command\" FORCE)\n\
-set(CMAKE_CXX_COMPILE_OBJECT \"<CMAKE_CXX_COMPILER> <DEFINES> <INCLUDES> {cpp} <FLAGS> -o <OBJECT> -c <SOURCE>\" CACHE STRING \"C++ compile command\" FORCE)\n\
-set(CMAKE_Fortran_COMPILE_OBJECT \"<CMAKE_Fortran_COMPILER> <DEFINES> <INCLUDES> {fc} <FLAGS> -o <OBJECT> -c <SOURCE>\" CACHE STRING \"Fortran compile command\" FORCE)\n"
-        );
-        fs::write(self.host(&rules), rules_text).map_err(|e| e.to_string())?;
+/// The source distribution's URL in a PyPI JSON API answer.
+fn pypi_sdist(json: &[u8]) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_slice(json).ok()?;
+    v.get("urls")?
+        .as_array()?
+        .iter()
+        .find(|u| u.get("packagetype").and_then(|t| t.as_str()) == Some("sdist"))?
+        .get("url")?
+        .as_str()
+        .map(String::from)
+}
 
-        let common = format!("{}/azusa_common_config.cmake", self.base);
-        let (core, libs, doc, sfx) = (
-            self.dir("core"),
-            self.dir("libs"),
-            self.dir("doc"),
-            &self.libsuffix,
-        );
-        let common_text = format!(
-            "set(LIB_SUFFIX \"{sfx}\" CACHE STRING \"library path suffix\" FORCE)\n\
-set(CMAKE_INSTALL_BINDIR \"{core}/bin\" CACHE PATH \"\")\n\
-set(CMAKE_INSTALL_DATADIR \"{core}/share\" CACHE PATH \"\")\n\
-set(CMAKE_INSTALL_LIBDIR \"{libs}/lib{sfx}\" CACHE PATH \"Output directory for libraries\")\n\
-set(CMAKE_INSTALL_DOCDIR \"{doc}\" CACHE PATH \"\")\n\
-set(CMAKE_INSTALL_INFODIR \"{doc}/info\" CACHE PATH \"\")\n\
-set(CMAKE_INSTALL_MANDIR \"{doc}/man\" CACHE PATH \"\")\n\
-set(CMAKE_USER_MAKE_RULES_OVERRIDE \"{rules}\" CACHE FILEPATH \"Azusa override rules\")\n\
-set(BUILD_SHARED_LIBS ON CACHE BOOL \"\")\n"
-        );
-        fs::write(self.host(&common), common_text).map_err(|e| e.to_string())?;
-
-        // for kde's extra-cmake-modules
-        self.vars.insert(
-            "ECM_DIR".into(),
-            "/pkg/main/kde-frameworks.extra-cmake-modules.core/share/ECM/cmake".into(),
-        );
-        let root = match self.var("CMAKE_ROOT") {
-            "" => self.src.clone(),
-            v => v.to_string(),
-        };
-        let mut args = vec![
-            "cmake".to_string(),
-            root,
-            "-C".into(),
-            common,
-            "-G".into(),
-            "Ninja".into(),
-            "-Wno-dev".into(),
-            format!("-DCMAKE_INSTALL_PREFIX={core}"),
-            "-DCMAKE_BUILD_TYPE=Release".into(),
-            "-DBUILD_SHARED_LIBS=ON".into(),
-            format!(
-                "-DCMAKE_SYSTEM_INCLUDE_PATH={}",
-                self.var("CMAKE_SYSTEM_INCLUDE_PATH")
-            ),
-            format!(
-                "-DCMAKE_SYSTEM_LIBRARY_PATH={}",
-                self.var("CMAKE_SYSTEM_LIBRARY_PATH")
-            ),
-            format!("-DCMAKE_C_FLAGS={cpp}"),
-            format!("-DCMAKE_CXX_FLAGS={cpp}"),
-        ];
-        args.extend(self.expanded_arguments());
-        self.ninja_build(&i, &args)
-    }
-
-    fn build_meson(&mut self) -> Result<(), String> {
-        let i = self.i.clone();
-        let root = match self.var("MESON_ROOT") {
-            "" => self.src.clone(),
-            v => v.to_string(),
-        };
-        let mut args = vec![
-            "meson".to_string(),
-            "setup".into(),
-            root,
-            format!("--prefix={}", self.dir("core")),
-            format!("--libdir={}/lib{}", self.dir("libs"), self.libsuffix),
-            format!("--includedir={}/include", self.dir("dev")),
-            format!("--mandir={}/man", self.dir("doc")),
-            "-Dbuildtype=release".into(),
-        ];
-        args.extend(self.expanded_arguments());
-        self.ninja_build(&i, &args)
-    }
-
-    /// Configure with `configure`, then ninja and ninja install, with hooks.
-    fn ninja_build(&mut self, i: &Instructions, configure: &[String]) -> Result<(), String> {
-        let build_dir = self.temp.clone();
-        self.run_many_in(&build_dir, &i.configure_pre)?;
-        self.run_in(&build_dir, configure)?;
-        self.run_many_in(&build_dir, &i.configure_post)?;
-        self.run_many_in(&build_dir, &i.compile_pre)?;
-        self.run_in(&build_dir, &["ninja".into(), self.jobs()])?;
-        self.run_many_in(&build_dir, &i.compile_post)?;
-        // DESTDIR for ninja install
-        self.vars.insert("DESTDIR".into(), self.dist.clone());
-        self.run_many_in(&build_dir, &i.install_pre)?;
-        self.run_in(&build_dir, &["ninja".into(), "install".into()])?;
-        self.run_many_in(&build_dir, &i.install_post)
-    }
-
-    fn build_none(&mut self) -> Result<(), String> {
-        let i = self.i.clone();
-        let d = self.src.clone();
-        for hooks in [
-            &i.configure_pre,
-            &i.configure_post,
-            &i.compile_pre,
-            &i.compile_post,
-            &i.install_pre,
-            &i.install_post,
-        ] {
-            self.run_many_in(&d, hooks)?;
-        }
-        Ok(())
-    }
+fn first_line(s: &str) -> &str {
+    let s = s.trim();
+    s.lines().next().unwrap_or(s)
 }
 
 /// `prog` is in the host's PATH.
 pub fn which(prog: &str) -> bool {
     std::env::var_os("PATH")
         .is_some_and(|p| std::env::split_paths(&p).any(|d| d.join(prog).is_file()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sources() {
+        assert_eq!(
+            split_source("https://x/a/b-1.tar.gz?raw=1"),
+            ("https://x/a/b-1.tar.gz?raw=1".into(), "b-1.tar.gz".into())
+        );
+        assert_eq!(
+            split_source("https://x/v1.zip -> b-1.zip"),
+            ("https://x/v1.zip".into(), "b-1.zip".into())
+        );
+        assert_eq!(extract_cmd("a.tar.xz").unwrap(), ["tar", "xf", "a.tar.xz"]);
+        assert_eq!(extract_cmd("a.zip").unwrap(), ["unzip", "-q", "a.zip"]);
+        assert_eq!(extract_cmd("a.gz").unwrap(), ["gunzip", "a.gz"]);
+        assert!(extract_cmd("a.patch").is_none());
+    }
+
+    #[test]
+    fn pypi_answer() {
+        let json = br#"{"urls": [
+            {"packagetype": "bdist_wheel", "url": "https://files/x-1-py3-none-any.whl"},
+            {"packagetype": "sdist", "url": "https://files/x_y-1.tar.gz"}
+        ]}"#;
+        assert_eq!(pypi_sdist(json).unwrap(), "https://files/x_y-1.tar.gz");
+        assert!(pypi_sdist(b"{}").is_none());
+    }
 }

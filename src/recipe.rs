@@ -53,6 +53,10 @@ impl Versions {
 }
 
 /// One `[[build]]` entry: how to build the versions matching `version`.
+///
+/// Hooks (`prepare`, `script`, `*_pre`, `*_post`, `post_load`) are shell
+/// snippets, each run by bash with the recipes' `common/init.sh` helpers
+/// loaded; in the TOML they may be a list of snippets or a single string.
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Instructions {
@@ -61,46 +65,115 @@ pub struct Instructions {
     /// `KEY=value` assignments, in order (values are `$VAR`-expanded).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub env: Vec<String>,
-    /// Dependencies: `category/name[:version]`, or a pkg-config name.
+    /// Dependencies: `category/name[:version]`, a pkg-config name, an
+    /// absolute path, or `X` (as `importpkg` takes them).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub import: Vec<String>,
-    /// Source URLs; `URL -> name` saves under another name.
+    /// Source URLs; `URL -> name` saves under another name, `pypi[:name]`
+    /// is the package's PyPI source release, `git+URL#ref` a git checkout.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub source: Vec<String>,
     /// Shell snippets printing more source URLs, one per line.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub source_script: Vec<String>,
-    /// Patches from the package's `files/`.
+    /// Patches from the package's `files/` (globs allowed).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub patches: Vec<String>,
-    /// `autoconf`, `cmake`, `meson`, `none`, or `auto`/empty to detect.
+    /// `autoconf`, `cmake`, `meson`, `make`, `python`, `perl`, `waf`,
+    /// `none`, or `auto`/empty to detect.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub engine: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub options: Vec<String>,
-    /// Extra arguments for the engine's configure step.
+    /// Extra arguments for the engine's configure step (`make`: for both
+    /// `make` and `make install`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub arguments: Vec<String>,
+    /// Extra arguments for the compile command (`make`, `ninja`): targets,
+    /// variables.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub compile_args: Vec<String>,
+    /// Extra arguments for the install command.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub install_args: Vec<String>,
 
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    /// Run in `$S` once the sources are patched and imports done, before
+    /// any engine step.
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "one_or_many"
+    )]
+    pub prepare: Vec<String>,
+    /// The build itself for engine `none` (in `$S`), between `compile_pre`
+    /// and `compile_post`. Setting it with no engine means `none`.
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "one_or_many"
+    )]
+    pub script: Vec<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "one_or_many"
+    )]
     pub configure_pre: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "one_or_many"
+    )]
     pub configure_post: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "one_or_many"
+    )]
     pub compile_pre: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "one_or_many"
+    )]
     pub compile_post: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "one_or_many"
+    )]
     pub install_pre: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "one_or_many"
+    )]
     pub install_post: Vec<String>,
 
     /// After archiving, load the packages into the sandbox's `/pkg/main`,
     /// run `post_load`, and archive again.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub archive_load: bool,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "one_or_many"
+    )]
     pub post_load: Vec<String>,
+}
+
+/// A list of strings, or a single string as a list of one.
+fn one_or_many<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum OneOrMany {
+        One(String),
+        Many(Vec<String>),
+    }
+    Ok(match OneOrMany::deserialize(d)? {
+        OneOrMany::One(s) => vec![s],
+        OneOrMany::Many(v) => v,
+    })
 }
 
 impl Instructions {
@@ -429,6 +502,36 @@ options = ["light"]
         assert!(i.has_option("light"));
         assert!(c.instructions_for("2.0").is_none());
         assert!(toml::from_str::<BuildConfig>("bogus = 1").is_err());
+    }
+
+    #[test]
+    fn hooks_are_a_string_or_a_list() {
+        let c: BuildConfig = toml::from_str(
+            r#"
+[[build]]
+version = "*"
+engine = "make"
+compile_args = ["lib"]
+install_args = ["PREFIX=/x"]
+prepare = "sed -i -e s/a/b/ Makefile"
+install_post = ["a", "b"]
+script = '''
+make lib
+install -D x "$D/x"
+'''
+"#,
+        )
+        .unwrap();
+        let i = &c.build[0];
+        assert_eq!(i.prepare, ["sed -i -e s/a/b/ Makefile"]);
+        assert_eq!(i.install_post, ["a", "b"]);
+        assert_eq!(i.script, ["make lib\ninstall -D x \"$D/x\"\n"]);
+        assert_eq!(i.compile_args, ["lib"]);
+        // written back as lists, and read again the same
+        let back: BuildConfig = toml::from_str(&toml::to_string(&c).unwrap()).unwrap();
+        assert_eq!(back.build[0].prepare, i.prepare);
+        assert_eq!(back.build[0].script, i.script);
+        assert!(toml::from_str::<BuildConfig>("[[build]]\nversion = \"*\"\nprepare = 1").is_err());
     }
 
     #[test]
