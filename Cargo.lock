@@ -38,7 +38,7 @@ version = "1.1.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "76a5cf9d05ffa9c878c447b33b069605e890ebcd36d2761f86367873c2ecaa7f"
 dependencies = [
- "windows-sys",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -49,7 +49,7 @@ checksum = "2c2d00c1b2d84cef823d89d4da02ad8ff1e76c969e029da990b40f16dc834221"
 dependencies = [
  "anstyle",
  "once_cell_polyfill",
- "windows-sys",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -58,7 +58,7 @@ version = "0.0.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3301461c2e9c90f13102e1be136b5c9845fb5cf47ad9209dcd39337f0f853a9a"
 dependencies = [
- "fstool",
+ "fstool 0.5.9",
  "purecrypto",
  "rsurl",
 ]
@@ -69,7 +69,7 @@ version = "0.2.2"
 dependencies = [
  "blake2",
  "clap",
- "fstool",
+ "fstool 0.6.1",
  "hex",
  "nixvm",
  "rsurl",
@@ -214,12 +214,23 @@ checksum = "00d174d5400e5e8fd687ad1049e2f578285fa914201b1af7e8b112a4546bd826"
 
 [[package]]
 name = "fstool"
-version = "0.5.8"
+version = "0.5.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "918145fae45e574d1a02726a88388ff568831a2e88de432ded1ac738e187a7ab"
+checksum = "7ab05feafa00afdf3c8d57c79b6f2b444488016e98c4f44416921fc9350c9fbc"
 dependencies = [
  "compcol 0.8.3",
  "uuid",
+]
+
+[[package]]
+name = "fstool"
+version = "0.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0f73ecb0ef29a69ee6c9a88a88f51ab96b73ecc2a51493e6e346d8b570ba4ea4"
+dependencies = [
+ "compcol 0.8.3",
+ "uuid",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -349,14 +360,21 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
 
 [[package]]
-name = "nixvm"
-version = "0.0.16"
+name = "minicbor"
+version = "2.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0d73eb8f9e716ec7084d8222c5115bf455d350971fceb13d6fdee7e17d132aec"
+checksum = "e7244eafd1e09e7c4e33043881997aa6ab6dffff3ed2cee3395a278980481d6e"
+
+[[package]]
+name = "nixvm"
+version = "0.0.17"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2d635ae161e1aa3cf317dc59a3e5e390a64037c8825e9452b0e14a7ed33ba8ef"
 dependencies = [
  "apkg",
  "compcol 0.7.9",
- "fstool",
+ "fstool 0.6.1",
+ "minicbor",
  "oscall",
  "purecrypto",
  "rsemu",
@@ -739,9 +757,24 @@ dependencies = [
 
 [[package]]
 name = "windows-link"
+version = "0.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f0805222e57f7521d6a62e36fa9163bc891acd422f971defe97d64e70d0a4fe5"
+
+[[package]]
+name = "windows-link"
 version = "0.101.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f4e57b2aae53a240c62b65069a63eaf8d5fa747f5d0d8e670c5210a98847bce4"
+
+[[package]]
+name = "windows-sys"
+version = "0.61.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ae137229bcbd6cdf0f7b80a31df61766145077ddf49416a728b02cb3921ff3fc"
+dependencies = [
+ "windows-link 0.2.1",
+]
 
 [[package]]
 name = "windows-sys"
@@ -749,7 +782,7 @@ version = "0.101.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "eed2df9f5f458664c87437f6758f0d93085b06433bf66b2b84c23c19f3d2012c"
 dependencies = [
- "windows-link",
+ "windows-link 0.101.0",
 ]
 
 [[package]]

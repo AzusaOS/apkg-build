@@ -166,7 +166,7 @@ pub fn prepare(
     // the tools layer, named by what's in it
     let mut packages: Vec<String> = extra.to_vec();
     packages.sort();
-    let key = format!("v1 {} {}", pulled.manifest_digest, packages.join(" "));
+    let key = format!("v2 {} {}", pulled.manifest_digest, packages.join(" "));
     let digest = {
         use sha2::Digest;
         hex::encode(sha2::Sha256::digest(key.as_bytes()))
@@ -206,22 +206,10 @@ fn install_script(extra: &[String]) -> String {
         "set -e\n\
 if command -v apt-get >/dev/null; then\n\
   export DEBIAN_FRONTEND=noninteractive\n\
-  # nixvm#35: [ -x \"\" ] is true, so maintainer scripts run the optional\n\
-  # tools they test for with [ -x \"`command -v tool`\" ]\n\
-  mkdir -p /usr/local/bin /usr/local/sbin\n\
-  printf '#!/bin/sh\\nexit 0\\n' >/usr/local/bin/update-menus\n\
-  chmod 755 /usr/local/bin/update-menus\n\
-  # nixvm#36: a #! script run through a symlink gets the target as $0\n\
-  for n in update-updmap update-fmtutil; do\n\
-    printf '#!/bin/sh\\nexec sh -c \". /usr/sbin/update-tl-stacked-conffile\" %s \"$@\"\\n' $n >/usr/local/sbin/$n\n\
-    chmod 755 /usr/local/sbin/$n\n\
-  done\n\
   A='apt-get -o APT::Sandbox::User=root -o Dpkg::Use-Pty=0 -q -y'\n\
-  A=\"$A -o DPkg::Path=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\"\n\
   $A update\n\
   $A install --no-install-recommends {deb} {extra}\n\
   $A clean\n\
-  rm -f /usr/local/bin/update-menus /usr/local/sbin/update-updmap /usr/local/sbin/update-fmtutil\n\
 elif command -v apk >/dev/null; then\n\
   apk add --no-cache {apk} {extra}\n\
 else\n\
