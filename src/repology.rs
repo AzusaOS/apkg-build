@@ -107,7 +107,47 @@ fn query(project: &str) -> Result<String, String> {
         .unwrap_or_default())
 }
 
+/// Look up a project by its primary name, keeping even a successful bare
+/// fallback under the original name. Never cache a request failure.
+fn lookup(
+    cache: &mut Cache,
+    pkg: &str,
+    mut fetch: impl FnMut(&str) -> Result<String, String>,
+) -> Result<String, String> {
+    let name = repology_name(pkg);
+    if let Some(cached) = cache
+        .entries
+        .get(&name)
+        .filter(|e| now().saturating_sub(e.timestamp) < CACHE_MAX_AGE)
+    {
+        return Ok(cached.newest.clone());
+    }
+    let mut newest = fetch(&name)?;
+    if newest.is_empty()
+        && let Some((cat, bare)) = pkg.split_once('/')
+        && CATEGORY_PREFIXES.iter().any(|(c, _)| *c == cat)
+    {
+        newest = fetch(bare)?;
+    }
+    cache.entries.insert(
+        name,
+        CacheEntry {
+            newest: newest.clone(),
+            timestamp: now(),
+        },
+    );
+    Ok(newest)
+}
+
+/// Print an upstream version report. Use [`run_checked`] to detect errors.
 pub fn run(repo: &Path, filters: &[String]) {
+    if let Err(e) = run_checked(repo, filters) {
+        info!("{e}");
+    }
+}
+
+/// Print an upstream version report and return an error if any query failed.
+pub fn run_checked(repo: &Path, filters: &[String]) -> Result<(), String> {
     let packages: BTreeMap<String, String> = all_packages(repo)
         .into_iter()
         .filter(|p| filters.is_empty() || matches_filter(&p.full_name, filters))
@@ -115,7 +155,7 @@ pub fn run(repo: &Path, filters: &[String]) {
         .collect();
     if packages.is_empty() {
         info!("No packages found.");
-        return;
+        return Ok(());
     }
     info!(
         "Found {} packages. Checking upstream versions via Repology...",
@@ -129,59 +169,32 @@ pub fn run(repo: &Path, filters: &[String]) {
         .unwrap_or_default();
     let save = |cache: &Cache| {
         if let Ok(s) = serde_json::to_string_pretty(cache) {
-            let _ = fs::write(&cache_path, s);
+            let _ = crate::recipe::write_atomic(&cache_path, s.as_bytes());
         }
     };
 
     let mut results: Vec<(String, String, String, Status)> = Vec::new();
     let mut fetched = 0usize;
+    let mut saved = 0;
     for (pkg, local) in &packages {
-        let mut name = repology_name(pkg);
-        let cached = cache
-            .entries
-            .get(&name)
-            .filter(|e| now().saturating_sub(e.timestamp) < CACHE_MAX_AGE)
-            .map(|e| e.newest.clone());
-        let upstream = match cached {
-            Some(v) => v,
-            None => {
-                if fetched > 0 {
-                    std::thread::sleep(RATE_LIMIT);
-                }
-                fetched += 1;
-                let mut v = match query(&name) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        info!("  [?] {pkg}: error querying repology: {e}");
-                        results.push((pkg.clone(), local.clone(), String::new(), Status::Error));
-                        continue;
-                    }
-                };
-                // not found under the prefixed name: try the bare one
-                let (cat, bare) = pkg.split_once('/').unwrap_or(("", pkg));
-                if v.is_empty() && CATEGORY_PREFIXES.iter().any(|(c, _)| *c == cat) {
-                    std::thread::sleep(RATE_LIMIT);
-                    fetched += 1;
-                    if let Ok(b) = query(bare)
-                        && !b.is_empty()
-                    {
-                        name = bare.to_string();
-                        v = b;
-                    }
-                }
-                cache.entries.insert(
-                    name,
-                    CacheEntry {
-                        newest: v.clone(),
-                        timestamp: now(),
-                    },
-                );
-                if fetched.is_multiple_of(50) {
-                    save(&cache);
-                }
-                v
+        let upstream = match lookup(&mut cache, pkg, |name| {
+            if fetched > 0 {
+                std::thread::sleep(RATE_LIMIT);
+            }
+            fetched += 1;
+            query(name)
+        }) {
+            Ok(v) => v,
+            Err(e) => {
+                info!("  [?] {pkg}: error querying repology: {e}");
+                results.push((pkg.clone(), local.clone(), String::new(), Status::Error));
+                continue;
             }
         };
+        if fetched - saved >= 50 {
+            save(&cache);
+            saved = fetched;
+        }
         let status = if upstream.is_empty() {
             Status::NotFound
         } else {
@@ -193,7 +206,9 @@ pub fn run(repo: &Path, filters: &[String]) {
         };
         results.push((pkg.clone(), local.clone(), upstream, status));
     }
-    save(&cache);
+    if fetched != saved {
+        save(&cache);
+    }
 
     let count = |s: Status| results.iter().filter(|r| r.3 == s).count();
     let bar = "=".repeat(70);
@@ -208,22 +223,55 @@ pub fn run(repo: &Path, filters: &[String]) {
     );
     println!("{bar}\n");
     let outdated: Vec<_> = results.iter().filter(|r| r.3 == Status::Outdated).collect();
+    let errors = count(Status::Error);
     if outdated.is_empty() {
-        println!("All packages are up to date!");
-        return;
+        if errors + count(Status::NotFound) == 0 {
+            println!("All packages are up to date!");
+        } else {
+            println!("No newer versions found. Some upstream versions are unknown.");
+        }
+    } else {
+        println!("Outdated packages ({}):\n", outdated.len());
+        let wp = outdated.iter().map(|r| r.0.len()).max().unwrap_or(0);
+        let wl = outdated.iter().map(|r| r.1.len()).max().unwrap_or(0);
+        for (pkg, local, up, _) in outdated {
+            println!("  {pkg:<wp$}  {local:>wl$}  ->  {up}");
+        }
+        println!();
     }
-    println!("Outdated packages ({}):\n", outdated.len());
-    let wp = outdated.iter().map(|r| r.0.len()).max().unwrap_or(0);
-    let wl = outdated.iter().map(|r| r.1.len()).max().unwrap_or(0);
-    for (pkg, local, up, _) in outdated {
-        println!("  {pkg:<wp$}  {local:>wl$}  ->  {up}");
+    if errors > 0 {
+        return Err(format!("Repology check incomplete ({errors} errors)"));
     }
-    println!();
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fallback_results_are_cached_but_errors_are_retried() {
+        let mut cache = Cache::default();
+        let pkg = "dev-python/requests";
+        let err = lookup(&mut cache, pkg, |name| match name {
+            "python:requests" => Ok(String::new()),
+            "requests" => Err("failed to connect".into()),
+            _ => unreachable!(),
+        });
+        assert!(err.is_err());
+        assert!(cache.entries.is_empty());
+        let value = lookup(&mut cache, pkg, |name| match name {
+            "python:requests" => Ok(String::new()),
+            "requests" => Ok("42".to_string()),
+            _ => unreachable!(),
+        })
+        .unwrap();
+        assert_eq!(value, "42");
+        assert_eq!(
+            lookup(&mut cache, pkg, |_| panic!("expected cache hit")).unwrap(),
+            "42"
+        );
+    }
 
     #[test]
     fn names_and_filters() {
