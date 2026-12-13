@@ -364,16 +364,18 @@ impl Vm {
             });
         }
         for m in &self.mounts {
-            let host = m.host.clone();
-            let scratch = m.scratch;
-            b = b.mount(m.guest.clone(), move || -> Box<dyn MountFs> {
-                let lower = OwnerMap::new(Passthrough::read_only(&host), uid, gid);
-                if scratch {
-                    Box::new(Overlay::new(Box::new(lower), Box::new(TmpFs::new())))
-                } else {
-                    Box::new(lower)
+            let lower = OwnerMap::new(Passthrough::read_only(&m.host), uid, gid);
+            let fs: Box<dyn MountFs> = if m.scratch {
+                let mut upper = TmpFs::new();
+                if self.platform == "linux.arm" && m.guest == crate::build::GUEST_RECIPES {
+                    arm_recipe_overlay(&m.host, &mut upper)
+                        .map_err(|e| format!("preparing common/arch.sh for arm: {e}"))?;
                 }
-            });
+                Box::new(Overlay::new(Box::new(lower), Box::new(upper)))
+            } else {
+                Box::new(lower)
+            };
+            b = b.mount(m.guest.clone(), mount_once(fs));
         }
         if let Some(m) = self.mem_bytes {
             b = b.mem_bytes(m);
@@ -466,6 +468,49 @@ impl Vm {
     }
 }
 
+// Legacy common/init.sh sources common/arch.sh before any recipe hooks.
+// Add the linux32 uname case just before the legacy rejection, so existing
+// patterns keep their precedence. Only the guest's scratch copy is changed.
+fn arm_recipe_overlay(repo: &Path, upper: &mut TmpFs) -> std::io::Result<()> {
+    const HELPER: &str = "common/arch.sh";
+    let path = repo.join(HELPER);
+    if !path.is_file() {
+        return Ok(());
+    }
+    if let Some(script) = arm_arch_script(&std::fs::read_to_string(path)?) {
+        upper.mkdir("common", 0o755)?;
+        upper.create(HELPER, 0o755)?;
+        if upper.write_at(HELPER, 0, script.as_bytes())? != script.len() {
+            return Err(std::io::ErrorKind::WriteZero.into());
+        }
+    }
+    Ok(())
+}
+
+fn arm_arch_script(source: &str) -> Option<String> {
+    const ARCH_DEFAULT: &str = "\t*)\n\t\techo \"Unsupported arch: $ARCH\"";
+    const CHOST_DEFAULT: &str = "\t\t*)\n\t\t\techo \"Unsupported arch: $1\"";
+    const TRIPLE: &str = "armv7a-unknown-linux-gnueabihf";
+    if !source.contains(ARCH_DEFAULT)
+        || source.contains("armv8l")
+        || source.lines().any(|line| line.trim() == "ARCH=arm")
+    {
+        return None;
+    }
+    let source = source.replacen(
+        ARCH_DEFAULT,
+        &format!(
+            "\tarm|armv7l|armv8l) ARCH=arm; BITS=32; LIB_SUFFIX=; CHOST={TRIPLE} ;;\n{ARCH_DEFAULT}"
+        ),
+        1,
+    );
+    Some(source.replacen(
+        CHOST_DEFAULT,
+        &format!("\t\tarm|armv7l|armv8l) echo {TRIPLE}; return ;;\n{CHOST_DEFAULT}"),
+        1,
+    ))
+}
+
 // nixvm accepts an infallible Fn for each mount. Prepare fallible mounts
 // before handing them to the builder. Each builder here is run exactly once.
 fn mount_once(fs: Box<dyn MountFs>) -> impl Fn() -> Box<dyn MountFs> {
@@ -507,6 +552,42 @@ pub(crate) fn with_mount_points(mut fs: Box<dyn MountFs>) -> Box<dyn MountFs> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_recipe_helper_understands_linux32_arm() {
+        let legacy = r#"ARCH=$1
+case $ARCH in
+	aarch64) ARCH=arm64 ;;
+	*)
+		echo "Unsupported arch: $ARCH"
+		exit 1
+esac
+chost_for_arch() {
+	case "$1" in
+		*)
+			echo "Unsupported arch: $1"
+			exit 1
+	esac
+}
+"#;
+        let patched = arm_arch_script(legacy).unwrap();
+        assert!(arm_arch_script(&patched).is_none());
+        assert!(arm_arch_script("custom helper").is_none());
+        let output = std::process::Command::new("bash")
+            .args([
+                "-c",
+                &format!("{patched}\necho \"$ARCH $BITS $CHOST $(chost_for_arch arm)\""),
+                "test",
+                "armv8l",
+            ])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        assert_eq!(
+            output.stdout,
+            b"arm 32 armv7a-unknown-linux-gnueabihf armv7a-unknown-linux-gnueabihf\n"
+        );
+    }
 
     #[test]
     fn malformed_squashfs_is_an_error() {
