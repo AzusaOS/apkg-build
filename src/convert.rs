@@ -136,7 +136,7 @@ pub fn convert_all(repo: &Path, limit: usize) {
 struct YamlConfig {
     versions: Option<Versions>,
     #[serde(default)]
-    build: Vec<Instructions>,
+    build: Vec<YamlInstruction>,
     #[serde(default)]
     files: BTreeMap<String, YamlFile>,
 }
@@ -168,73 +168,82 @@ impl From<YamlFile> for FileInfo {
     }
 }
 
-/// `[[build]]` fields that are lists.
-const LIST_FIELDS: &[&str] = &[
-    "env",
-    "import",
-    "source",
-    "source_script",
-    "patches",
-    "options",
-    "arguments",
-    "configure_pre",
-    "configure_post",
-    "compile_pre",
-    "compile_post",
-    "install_pre",
-    "install_post",
-    "post_load",
-];
+/// Keep the original spelling of each version by asking serde_yaml for
+/// a String directly. A generic Value would round `1.10` to `1.1` before
+/// deserialization into Instructions. Versions and Metadata use typed
+/// fields for the same reason.
+#[derive(Debug)]
+struct YamlInstruction(Instructions);
 
-/// YAML read with every number taken as the string it was written as,
-/// except file sizes. A number whose text can't be recovered exactly (an
-/// unquoted `1.10`) is an error rather than a silent `1.1`.
-fn yaml_value(text: &str) -> Result<serde_yaml::Value, String> {
-    fn fix(v: &mut serde_yaml::Value, key: Option<&str>, text: &str) -> Result<(), String> {
+impl<'de> Deserialize<'de> for YamlInstruction {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        use serde::de::{Error, MapAccess, Visitor};
         use serde_yaml::Value;
-        match v {
-            Value::Number(n) if key != Some("size") => {
-                let s = n.to_string();
-                if !contains_token(text, &s) {
-                    return Err(format!(
-                        "unquoted number {s} can't be converted exactly: quote it in the YAML"
-                    ));
-                }
-                *v = Value::String(s);
+
+        struct Entry;
+        impl<'de> Visitor<'de> for Entry {
+            type Value = YamlInstruction;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a build instruction")
             }
-            Value::Sequence(seq) => {
-                for x in seq {
-                    fix(x, None, text)?;
-                }
-            }
-            Value::Mapping(m) => {
-                for (k, x) in m.iter_mut() {
-                    // a single value where a list is expected: a list of one
-                    if k.as_str().is_some_and(|k| LIST_FIELDS.contains(&k))
-                        && matches!(x, Value::String(_) | Value::Number(_))
-                    {
-                        *x = Value::Sequence(vec![x.clone()]);
+
+            fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
+                let mut fields = serde_yaml::Mapping::new();
+                while let Some(name) = map.next_key::<String>()? {
+                    let key = match name.as_str() {
+                        "importpkg" => "import",
+                        "pre_compile" => "compile_pre",
+                        "makevars" => "arguments",
+                        name => name,
+                    };
+                    let value = match key {
+                        "version" | "engine" => Value::String(map.next_value()?),
+                        "archive_load" => Value::Bool(map.next_value()?),
+                        _ => yaml_words(&name, map.next_value()?).map_err(M::Error::custom)?,
+                    };
+                    if fields.insert(Value::String(key.into()), value).is_some() {
+                        return Err(M::Error::custom(format!("duplicate field {key}")));
                     }
-                    fix(x, k.as_str(), text)?;
                 }
+                let mut i: Instructions =
+                    serde_yaml::from_value(Value::Mapping(fields)).map_err(M::Error::custom)?;
+                if i.engine == "make" {
+                    // The make engine already runs in the source directory.
+                    i.options.retain(|o| o != "inplace");
+                }
+                Ok(YamlInstruction(i))
             }
-            _ => {}
         }
-        Ok(())
+        d.deserialize_map(Entry)
     }
-    let mut v: serde_yaml::Value = serde_yaml::from_str(text).map_err(|e| e.to_string())?;
-    fix(&mut v, None, text)?;
-    Ok(v)
 }
 
-/// `tok` appears in `text` as a whole YAML scalar (not part of a longer one).
-fn contains_token(text: &str, tok: &str) -> bool {
-    text.match_indices(tok).any(|(i, _)| {
-        let before = text[..i].chars().next_back();
-        let after = text[i + tok.len()..].chars().next();
-        !before.is_some_and(|c| c.is_ascii_alphanumeric() || c == '.')
-            && !after.is_some_and(|c| c.is_ascii_alphanumeric() || c == '.')
-    })
+/// Old recipes may give a single word where the current schema expects a list.
+fn yaml_words(name: &str, value: serde_yaml::Value) -> Result<serde_yaml::Value, String> {
+    use serde_yaml::Value;
+    let mut words = match value {
+        Value::Sequence(words) => words,
+        scalar => vec![scalar],
+    };
+    for word in &mut words {
+        if let Value::Number(n) = word {
+            if n.is_f64() {
+                return Err(format!(
+                    "quote the number in {name} to preserve its spelling"
+                ));
+            }
+            *word = Value::String(n.to_string());
+        }
+        // Legacy makevars used shell quoting, e.g. DESTDIR="${D}".
+        if name == "makevars"
+            && let Value::String(arg) = word
+            && let Some((k, v)) = arg.split_once('=')
+            && let Some(v) = v.strip_prefix('"').and_then(|s| s.strip_suffix('"'))
+        {
+            *arg = format!("{k}={v}");
+        }
+    }
+    Ok(Value::Sequence(words))
 }
 
 /// A package's `build.yaml` recipe and its downloaded files (its `files`,
@@ -244,23 +253,20 @@ pub fn read_yaml(pkg: &Package) -> Result<(BuildConfig, Metadata), String> {
     let my = pkg.dir.join(METADATA_YAML);
     let text = fs::read_to_string(&by).map_err(|e| format!("{}: {e}", by.display()))?;
     let y: YamlConfig =
-        serde_yaml::from_value(yaml_value(&text).map_err(|e| format!("{}: {e}", by.display()))?)
-            .map_err(|e| format!("{}: {e}", by.display()))?;
+        serde_yaml::from_str(&text).map_err(|e| format!("{}: {e}", by.display()))?;
     let mut meta = Metadata {
         files: y.files.into_iter().map(|(k, v)| (k, v.into())).collect(),
     };
     if my.exists() {
         let t = fs::read_to_string(&my).map_err(|e| format!("{}: {e}", my.display()))?;
-        let m: YamlMeta =
-            serde_yaml::from_value(yaml_value(&t).map_err(|e| format!("{}: {e}", my.display()))?)
-                .map_err(|e| format!("{}: {e}", my.display()))?;
+        let m: YamlMeta = serde_yaml::from_str(&t).map_err(|e| format!("{}: {e}", my.display()))?;
         // metadata.yaml wins: it's what the build kept up to date
         meta.files
             .extend(m.files.into_iter().map(|(k, v)| (k, v.into())));
     }
     let cfg = BuildConfig {
         versions: y.versions,
-        build: y.build,
+        build: y.build.into_iter().map(|i| i.0).collect(),
     };
     Ok((cfg, meta))
 }
@@ -286,7 +292,7 @@ pub fn migrate_package(pkg: &Package) -> Result<(), String> {
     let toml_text = toml::to_string_pretty(&cfg).map_err(|e| e.to_string())?;
     // check it reads back the same before replacing anything
     let back: BuildConfig = toml::from_str(&toml_text).map_err(|e| format!("round trip: {e}"))?;
-    if format!("{back:?}") != format!("{cfg:?}") {
+    if back != cfg {
         return Err("round trip through TOML changed the recipe".into());
     }
     write_atomic(&pkg.dir.join(BUILD_TOML), toml_text.as_bytes()).map_err(|e| e.to_string())?;
@@ -362,14 +368,48 @@ mod tests {
 
     #[test]
     fn yaml_numbers_stay_exact() {
-        let v =
-            yaml_value("versions:\n  list:\n    - 3.3\n    - \"1.10\"\n  stable: 3.3\n").unwrap();
-        let y: YamlConfig = serde_yaml::from_value(v).unwrap();
-        assert_eq!(y.versions.unwrap().list, ["3.3", "1.10"]);
-        assert!(yaml_value("versions:\n  list:\n    - 1.10\n").is_err());
-        let v = yaml_value("build:\n  - version: '*'\n    source: https://x/y.tgz\n").unwrap();
-        let y: YamlConfig = serde_yaml::from_value(v).unwrap();
-        assert_eq!(y.build[0].source, ["https://x/y.tgz"]);
+        let y: YamlConfig = serde_yaml::from_str(
+            r#"
+versions:
+  list: [3.3, 1.1, 1.10, "1.20", 1.00, 1e2]
+  stable: 1.10
+build:
+  - version: 1.10
+    source: https://x/y.tgz
+"#,
+        )
+        .unwrap();
+        let versions = y.versions.unwrap();
+        assert_eq!(versions.list, ["3.3", "1.1", "1.10", "1.20", "1.00", "1e2"]);
+        assert_eq!(versions.stable, "1.10");
+        assert_eq!(y.build[0].0.version, "1.10");
+        assert_eq!(y.build[0].0.source, ["https://x/y.tgz"]);
+    }
+
+    #[test]
+    fn legacy_make_recipe_and_conflicting_aliases() {
+        let input = r#"
+versions:
+  stable: 1.1.1l
+build:
+  - version: "*"
+    source: https://www.openssl.org/source/${P}.tar.gz
+    engine: make
+    options: [inplace]
+    importpkg: [zlib]
+    pre_compile: ./config shared
+    makevars:
+      - MANSUFFIX=ssl
+      - DESTDIR="${D}"
+"#;
+        let y: YamlConfig = serde_yaml::from_str(input).unwrap();
+        assert_eq!(y.versions.unwrap().latest(), Some("1.1.1l"));
+        let i = &y.build[0].0;
+        assert_eq!(i.arguments, ["MANSUFFIX=ssl", "DESTDIR=${D}"]);
+        assert_eq!(i.compile_pre, ["./config shared"]);
+        assert_eq!(i.import, ["zlib"]);
+        assert!(i.options.is_empty());
+        assert!(serde_yaml::from_str::<YamlConfig>(&format!("{input}    import: [foo]")).is_err());
     }
 
     #[test]

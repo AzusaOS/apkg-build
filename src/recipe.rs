@@ -27,7 +27,7 @@ pub const METADATA_YAML: &str = "metadata.yaml";
 pub const SKIP_DIRS: &[&str] = &["common", "azusa", "cross-arm64", "cross-mingw32"];
 
 /// `build.toml`.
-#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BuildConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -37,7 +37,7 @@ pub struct BuildConfig {
 }
 
 /// `[versions]`: the versions that can be built.
-#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Versions {
     #[serde(default)]
@@ -63,7 +63,7 @@ impl Versions {
 /// Hooks (`prepare`, `script`, `*_pre`, `*_post`, `post_load`) are shell
 /// snippets, each run by bash with the recipes' `common/init.sh` helpers
 /// loaded; in the TOML they may be a list of snippets or a single string.
-#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Instructions {
     /// Glob the version must match (`*`, `1.*`).
@@ -196,7 +196,7 @@ impl BuildConfig {
 }
 
 /// `metadata.toml`.
-#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Metadata {
     #[serde(default)]
