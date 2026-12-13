@@ -220,17 +220,17 @@ impl Vm {
             .map_err(err)?;
         let md = std::fs::metadata(state).map_err(|e| e.to_string())?;
         if let Root::Distro { unsigned, .. } = &root {
-            // mount points, and apkg's version-less names
+            // Make the mount points before linking any version prefixes.
             for (name, _) in unsigned {
                 image
                     .mkdir_all(&format!("{IMAGE_PKG_MAIN}/{name}"), 0o755)
                     .map_err(err)?;
-                for alias in crate::bootstrap::aliases(name).into_iter().flatten() {
-                    let link = format!("{IMAGE_PKG_MAIN}/{alias}");
-                    let _ = image.remove(&link);
-                    image.symlink(name, &link).map_err(err)?;
-                }
             }
+            crate::bootstrap::link_packages(
+                &image,
+                IMAGE_PKG_MAIN,
+                unsigned.iter().map(|(name, _)| name.as_str()),
+            )?;
         }
         Ok(Self {
             root,
@@ -280,6 +280,18 @@ impl Vm {
     /// The image's directory of the guest's `/pkg/main` overlay upper.
     pub fn pkg_main_upper(&self) -> &'static str {
         IMAGE_PKG_MAIN
+    }
+
+    /// Make freshly loaded packages visible in preference to older mounts.
+    pub(crate) fn register_archives(&mut self, names: &[String]) -> Result<(), String> {
+        if let Root::Distro { unsigned, .. } = &mut self.root {
+            unsigned.retain(|(name, _)| !names.contains(name));
+        }
+        crate::bootstrap::link_packages(
+            &self.image,
+            IMAGE_PKG_MAIN,
+            names.iter().map(String::as_str),
+        )
     }
 
     /// Remove the sandbox's state, and its image unless `keep`.

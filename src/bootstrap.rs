@@ -14,6 +14,7 @@
 //! the build steps use are pointed at the distribution's files (see
 //! [`SHIM`]).
 
+use std::collections::BTreeMap;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -330,23 +331,23 @@ for t in gcc g++ cc c++ cpp ar as ld ld.bfd nm objcopy objdump ranlib readelf si
   p=$(command -v "$t" 2>/dev/null) || continue
   [ -e "/usr/bin/$C-$t" ] || ln -s "$p" "/usr/bin/$C-$t"
 done
-S=/pkg/main/azusa.symlinks.core.linux.$A
-if [ ! -e "$S" ]; then
-mkdir -p "$S/pkgconfig" "$S/share" "$S/bin"
-[ -e "$S/share/aclocal" ] || ln -s /usr/share/aclocal "$S/share/aclocal"
-for d in /usr/lib/pkgconfig /usr/share/pkgconfig /usr/lib/*/pkgconfig /usr/local/lib/pkgconfig \
-         /pkg/main/*.dev.linux.$A/pkgconfig /pkg/main/*.libs.linux.$A/lib*/pkgconfig; do
-  [ -d "$d" ] || continue
-  for f in "$d"/*.pc; do [ -e "$f" ] && ln -sf "$f" "$S/pkgconfig/"; done
-done
-fi
-[ -e /pkg/main/azusa.symlinks.core ] || ln -s "azusa.symlinks.core.linux.$A" /pkg/main/azusa.symlinks.core
-# a package of what the distribution has, under both of apkg's names
+# Keep both aliases replaceable when archive_load installs a real package.
 pkg() {
   [ -e "/pkg/main/$1.linux.$A" ] || [ -e "/pkg/main/$1" ] && return 1
-  mkdir -p "/pkg/main/$1.linux.$A"
+  mkdir -p "/pkg/main/.bootstrap-$1"
+  ln -s ".bootstrap-$1" "/pkg/main/$1.linux.$A"
   ln -s "$1.linux.$A" "/pkg/main/$1"
 }
+if pkg azusa.symlinks.core; then
+  S=/pkg/main/azusa.symlinks.core.linux.$A
+  mkdir -p "$S/pkgconfig" "$S/share" "$S/bin"
+  ln -s /usr/share/aclocal "$S/share/aclocal"
+  for d in /usr/lib/pkgconfig /usr/share/pkgconfig /usr/lib/*/pkgconfig /usr/local/lib/pkgconfig \
+           /pkg/main/*.dev.linux.$A/pkgconfig /pkg/main/*.libs.linux.$A/lib*/pkgconfig; do
+    [ -d "$d" ] || continue
+    for f in "$d"/*.pc; do [ -e "$f" ] && ln -sf "$f" "$S/pkgconfig/"; done
+  done
+fi
 if pkg sys-devel.gnuconfig.core; then
   G=/pkg/main/sys-devel.gnuconfig.core/share/gnuconfig
   mkdir -p "$G"
@@ -378,9 +379,63 @@ pub fn aliases(name: &str) -> Option<[String; 2]> {
     }
     let arch = parts.pop()?;
     let os = parts.pop()?;
-    let sub_at = (2..parts.len()).find(|&i| SUBS.contains(&parts[i]))?;
+    let sub_at = (2..parts.len() - 1)
+        .find(|&i| SUBS.contains(&parts[i]))
+        .unwrap_or(2);
     let base = parts[..=sub_at].join(".");
     Some([base.clone(), format!("{base}.{os}.{arch}")])
+}
+
+/// Resolve every version prefix against the whole set, regardless of
+/// directory order. Sort by the version without its OS and architecture.
+fn alias_targets<'a>(names: impl IntoIterator<Item = &'a str>) -> BTreeMap<String, &'a str> {
+    let mut packages = Vec::new();
+    for name in names {
+        let Some([base, qualified]) = aliases(name) else {
+            continue;
+        };
+        let suffix = &qualified[base.len()..];
+        let Some(bare) = name.strip_suffix(suffix) else {
+            continue;
+        };
+        packages.push((name, bare, base.len()));
+    }
+    packages.sort_by(|(a, av, _), (b, bv, _)| {
+        crate::util::compare_versions(av, bv).then_with(|| a.cmp(b))
+    });
+
+    let mut links = BTreeMap::new();
+    for (name, bare, base_len) in packages {
+        let suffix = &name[bare.len()..];
+        for (i, _) in bare[base_len..].match_indices('.') {
+            let prefix = &bare[..base_len + i];
+            links.insert(prefix.to_string(), name);
+            links.insert(format!("{prefix}{suffix}"), name);
+        }
+        links.insert(bare.to_string(), name);
+    }
+    links
+}
+
+/// Set aliases for each batch of packages installed in the guest. A new
+/// archive supersedes the previous links, but never a real mount point.
+pub(crate) fn link_packages<'a>(
+    image: &Image,
+    upper: &str,
+    names: impl IntoIterator<Item = &'a str>,
+) -> Result<(), String> {
+    for (alias, target) in alias_targets(names) {
+        let link = format!("{upper}/{alias}");
+        let err = |e| format!("linking {link} to {target}: {e}");
+        if let Some(meta) = image.lstat(&link) {
+            if !meta.is_symlink() {
+                continue;
+            }
+            image.remove(&link).map_err(err)?;
+        }
+        image.symlink(target, &link).map_err(err)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -397,6 +452,43 @@ mod tests {
             ]
         );
         assert!(aliases("foo.squashfs").is_none());
+    }
+
+    #[test]
+    fn newest_version_wins_each_prefix_in_either_order() {
+        let latest = "sys-libs.zlib.libs.2.0.linux.arm";
+        let newest_1 = "sys-libs.zlib.libs.1.10.linux.arm";
+        let older = "sys-libs.zlib.libs.1.9.linux.arm";
+        for names in [[latest, newest_1, older], [older, newest_1, latest]] {
+            let links = alias_targets(names);
+            assert_eq!(links["sys-libs.zlib.libs"], latest);
+            assert_eq!(links["sys-libs.zlib.libs.linux.arm"], latest);
+            assert_eq!(links["sys-libs.zlib.libs.1"], newest_1);
+            assert_eq!(links["sys-libs.zlib.libs.1.linux.arm"], newest_1);
+            assert_eq!(links["sys-libs.zlib.libs.1.9"], older);
+        }
+    }
+
+    #[test]
+    fn loading_an_archive_updates_aliases_but_preserves_real_mounts() {
+        let path = std::env::temp_dir().join(format!("apkg-archive-{}.ext4", std::process::id()));
+        let img = Image::create(&path, 64 << 20).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let old = "demo.pkg.core.2.linux.amd64";
+        let new = "demo.pkg.core.1.1.linux.amd64";
+        let exact = "/demo.pkg.core.1.linux.amd64";
+        img.mkdir_all(exact, 0o755).unwrap();
+        link_packages(&img, "", [old]).unwrap();
+        assert_eq!(img.readlink("/demo.pkg.core").unwrap(), old);
+        link_packages(&img, "", [new]).unwrap();
+        for link in [
+            "/demo.pkg.core",
+            "/demo.pkg.core.linux.amd64",
+            "/demo.pkg.core.1",
+        ] {
+            assert_eq!(img.readlink(link).unwrap(), new);
+        }
+        assert!(img.is_dir(exact));
     }
 
     #[test]

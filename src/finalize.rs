@@ -602,18 +602,21 @@ impl BuildEnv<'_> {
 
     /// Install what was just archived into the sandbox's `/pkg/main`, as the
     /// apkg daemon loading `/var/lib/apkg/unsigned` would.
-    pub fn load_archive(&self) -> Result<(), String> {
+    pub fn load_archive(&mut self) -> Result<(), String> {
         let img = self.img();
         let main = self.d("/pkg/main");
         let upper = self.vm.pkg_main_upper();
-        for name in self.staged_packages()? {
+        let mut loaded = Vec::new();
+        for sub in self.staged_packages()? {
+            let name = package_name(&sub, &self.os, &self.arch);
             info!("Loading {name} into /pkg/main");
             let tgt = format!("{upper}/{name}");
-            let _ = img.remove_all(&tgt);
-            img.copy_tree(&format!("{main}/{name}"), &tgt)
-                .map_err(|err| format!("$D/pkg/main/{name}: {err}"))?;
+            img.remove_all(&tgt).map_err(|e| format!("{tgt}: {e}"))?;
+            img.copy_tree(&format!("{main}/{sub}"), &tgt)
+                .map_err(|err| format!("$D/pkg/main/{sub}: {err}"))?;
+            loaded.push(name);
         }
-        Ok(())
+        self.vm.register_archives(&loaded)
     }
 }
 
