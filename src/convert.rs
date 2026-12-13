@@ -10,15 +10,15 @@
 //!   losslessly.
 
 use std::collections::BTreeMap;
-use std::fs;
 use std::path::Path;
+use std::{fs, io};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::info;
 use crate::recipe::{
     BUILD_TOML, BUILD_YAML, BuildConfig, FileInfo, Instructions, METADATA_TOML, METADATA_YAML,
-    Metadata, Package, Versions, all_packages, strip_revision, write_atomic,
+    Metadata, Package, PendingWrite, Versions, all_packages, strip_revision, write_atomic,
 };
 use crate::shconv::{self, Kind};
 
@@ -37,12 +37,10 @@ fn config_from_scripts(scripts: &[(String, String)]) -> (BuildConfig, bool) {
         by_version.push((v, i, kind));
     }
     let all_declarative = by_version.iter().all(|(_, _, k)| *k == Kind::Declarative);
-    let same =
-        |a: &Instructions, b: &Instructions| toml::to_string(a).ok() == toml::to_string(b).ok();
     let mut build: Vec<Instructions> = Vec::new();
     if let Some((_, latest, _)) = by_version.last() {
         for (v, i, _) in &by_version[..by_version.len() - 1] {
-            if !same(i, latest) {
+            if i != latest {
                 build.push(Instructions {
                     version: v.clone(),
                     ..i.clone()
@@ -64,37 +62,100 @@ fn config_from_scripts(scripts: &[(String, String)]) -> (BuildConfig, bool) {
     )
 }
 
-/// Write `build.toml` for a package from its shell scripts.
-pub fn convert_package(pkg: &Package) -> Result<(), String> {
-    convert_scripts(pkg).map(|_| ())
+/// Controls how [`convert_package_with`] and [`migrate_package_with`] write files.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Options {
+    /// Print the proposed TOML to stdout without changing the recipes.
+    pub dry_run: bool,
+    /// Replace existing TOML files. Bulk script conversion still skips
+    /// packages that already have a build recipe.
+    pub force: bool,
 }
 
-/// [`convert_package`], telling whether it was all declarative.
-fn convert_scripts(pkg: &Package) -> Result<bool, String> {
+fn checked_toml<T: Serialize + DeserializeOwned + PartialEq>(value: &T) -> Result<String, String> {
+    let text = toml::to_string_pretty(value).map_err(|e| e.to_string())?;
+    let back: T = toml::from_str(&text).map_err(|e| format!("round trip: {e}"))?;
+    if &back != value {
+        return Err("round trip through TOML changed the data".into());
+    }
+    Ok(text)
+}
+
+/// Check both destinations before staging any writes. A dry run previews
+/// conflicts too, so it can be used to review an intended replacement.
+fn check_output(path: &Path, text: &str, options: Options) -> Result<(), String> {
+    let exists = match fs::symlink_metadata(path) {
+        Ok(m) if !m.is_file() => return Err(format!("{} is not a regular file", path.display())),
+        Ok(_) => true,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    };
+    if options.dry_run {
+        println!("# {}\n{text}", path.display());
+        if exists {
+            info!(
+                "{} already exists (use --force to replace it)",
+                path.display()
+            );
+        }
+    } else if exists && !options.force {
+        return Err(format!(
+            "{} already exists (use --force to replace it)",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+/// Write `build.toml` for a package from its shell scripts.
+pub fn convert_package(pkg: &Package) -> Result<(), String> {
+    convert_package_with(pkg, Options::default())
+}
+
+/// Convert a package, or preview the generated TOML when `options.dry_run`.
+pub fn convert_package_with(pkg: &Package, options: Options) -> Result<(), String> {
+    convert_scripts(pkg, options).map(|_| ())
+}
+
+/// [`convert_package_with`], telling whether it was all declarative.
+fn convert_scripts(pkg: &Package, options: Options) -> Result<bool, String> {
+    let _lock = pkg.lock().map_err(|e| e.to_string())?;
+    if pkg.has_yaml() && !options.dry_run {
+        return Err(format!(
+            "{} uses {BUILD_YAML}, migrate it first to preserve its metadata",
+            pkg.full_name
+        ));
+    }
     let scripts = pkg.scripts();
     if scripts.is_empty() {
         return Err("no shell scripts found".into());
     }
-    let texts: Vec<(String, String)> = scripts
-        .iter()
-        .filter_map(|s| match fs::read_to_string(&s.path) {
-            Ok(t) => Some((s.version.clone(), t)),
-            Err(e) => {
-                info!("Warning: failed to read {}: {e}", s.path.display());
-                None
-            }
-        })
-        .collect();
-    if texts.is_empty() {
-        return Err("no readable shell scripts".into());
+    let mut texts = Vec::with_capacity(scripts.len());
+    for script in scripts {
+        let text = fs::read_to_string(&script.path)
+            .map_err(|e| format!("{}: {e}", script.path.display()))?;
+        texts.push((script.version, text));
     }
     let (cfg, declarative) = config_from_scripts(&texts);
-    let text = toml::to_string_pretty(&cfg).map_err(|e| e.to_string())?;
-    let p = pkg.dir.join(BUILD_TOML);
-    write_atomic(&p, text.as_bytes()).map_err(|e| format!("{}: {e}", p.display()))?;
+    let text = checked_toml(&cfg)?;
+    let path = pkg.dir.join(BUILD_TOML);
+    check_output(&path, &text, options)?;
+    if !options.dry_run {
+        write_atomic(&path, text.as_bytes()).map_err(|e| format!("{}: {e}", path.display()))?;
+    } else if pkg.has_yaml() {
+        info!(
+            "{} uses {BUILD_YAML}, migrate it first to preserve metadata",
+            pkg.full_name
+        );
+    }
     info!(
-        "Created {}{}",
-        p.display(),
+        "{} {}{}",
+        if options.dry_run {
+            "Previewed"
+        } else {
+            "Created"
+        },
+        path.display(),
         if declarative {
             ""
         } else {
@@ -104,29 +165,55 @@ fn convert_scripts(pkg: &Package) -> Result<bool, String> {
     Ok(declarative)
 }
 
-/// Convert every package with scripts and no `build.toml`; `limit` 0 is all.
+/// Convert every package with scripts and no YAML or TOML recipe. A
+/// `limit` of 0 means all.
 pub fn convert_all(repo: &Path, limit: usize) {
-    let (mut converted, mut declarative) = (0, 0);
+    convert_batch(repo, limit, Options::default());
+}
+
+/// Convert all script-only packages and return (done, failed).
+pub fn convert_all_with(repo: &Path, options: Options) -> (usize, usize) {
+    convert_batch(repo, 0, options)
+}
+
+fn convert_batch(repo: &Path, limit: usize, mut options: Options) -> (usize, usize) {
+    // A bulk operation never overwrites an existing build recipe.
+    options.force = false;
+    let (mut converted, mut declarative, mut failed) = (0, 0, 0);
     for pkg in all_packages(repo) {
-        if pkg.has_toml() || pkg.scripts().is_empty() {
+        if pkg.has_config() {
+            if options.dry_run {
+                info!("Skipped {} (existing recipe)", pkg.full_name);
+            }
             continue;
         }
-        info!("Converting {}...", pkg.full_name);
-        match convert_scripts(&pkg) {
+        if pkg.scripts().is_empty() {
+            continue;
+        }
+        match convert_scripts(&pkg, options) {
             Ok(d) => {
                 converted += 1;
                 declarative += usize::from(d);
             }
-            Err(e) => info!("  Error: {e}"),
+            Err(e) => {
+                info!("{}: {e}", pkg.full_name);
+                failed += 1;
+            }
         }
         if limit > 0 && converted >= limit {
             break;
         }
     }
     info!(
-        "Converted {converted} packages: {declarative} declaratively, {} with scripts kept as hooks",
+        "{} {converted} packages, {declarative} declaratively, {} with scripts kept as hooks, {failed} failed",
+        if options.dry_run {
+            "Previewed"
+        } else {
+            "Converted"
+        },
         converted - declarative
     );
+    (converted, failed)
 }
 
 // ---- build.yaml → build.toml ---------------------------------------------
@@ -286,43 +373,89 @@ pub fn yaml_metadata(meta: &Metadata) -> Result<String, String> {
 /// Replace a package's `build.yaml` (and `metadata.yaml`) with `build.toml`
 /// and `metadata.toml`.
 pub fn migrate_package(pkg: &Package) -> Result<(), String> {
+    migrate_package_with(pkg, Options::default())
+}
+
+/// Migrate one recipe and its metadata, or preview both proposed files.
+pub fn migrate_package_with(pkg: &Package, options: Options) -> Result<(), String> {
+    let _lock = pkg.lock().map_err(|e| e.to_string())?;
     let by = pkg.dir.join(BUILD_YAML);
     let my = pkg.dir.join(METADATA_YAML);
+    let bt = pkg.dir.join(BUILD_TOML);
+    let mt = pkg.dir.join(METADATA_TOML);
     let (cfg, meta) = read_yaml(pkg)?;
-    let toml_text = toml::to_string_pretty(&cfg).map_err(|e| e.to_string())?;
-    // check it reads back the same before replacing anything
-    let back: BuildConfig = toml::from_str(&toml_text).map_err(|e| format!("round trip: {e}"))?;
-    if back != cfg {
-        return Err("round trip through TOML changed the recipe".into());
+    let recipe = checked_toml(&cfg)?;
+    let metadata = (!meta.files.is_empty() || my.exists())
+        .then(|| checked_toml(&meta))
+        .transpose()?;
+    check_output(&bt, &recipe, options)?;
+    if let Some(text) = &metadata {
+        check_output(&mt, text, options)?;
     }
-    write_atomic(&pkg.dir.join(BUILD_TOML), toml_text.as_bytes()).map_err(|e| e.to_string())?;
-    if !meta.files.is_empty() {
-        pkg.save_metadata(&meta).map_err(|e| e.to_string())?;
-    }
-    fs::remove_file(&by).map_err(|e| e.to_string())?;
-    if my.exists() {
-        fs::remove_file(&my).map_err(|e| e.to_string())?;
+    if !options.dry_run {
+        publish(&bt, &recipe, &mt, metadata.as_deref())
+            .map_err(|e| format!("writing {}: {e}", pkg.full_name))?;
+        if my.exists() {
+            fs::remove_file(&my).map_err(|e| format!("{}: {e}", my.display()))?;
+        }
+        fs::remove_file(&by).map_err(|e| format!("{}: {e}", by.display()))?;
     }
     info!(
-        "Migrated {}: {BUILD_TOML}{}",
-        pkg.full_name,
-        if meta.files.is_empty() {
-            String::new()
+        "{} {}: {BUILD_TOML}{}",
+        if options.dry_run {
+            "Previewed"
         } else {
-            format!(", {METADATA_TOML}")
+            "Migrated"
+        },
+        pkg.full_name,
+        if metadata.is_some() {
+            ", metadata.toml"
+        } else {
+            ""
         }
     );
     Ok(())
 }
 
+/// Stage both files, publishing the recipe last so the YAML remains active
+/// until the metadata is ready. Restore the previous metadata if that fails.
+fn publish(build: &Path, recipe: &str, meta: &Path, metadata: Option<&str>) -> io::Result<()> {
+    let recipe = PendingWrite::new(build, recipe.as_bytes())?;
+    let Some(text) = metadata else {
+        return recipe.commit();
+    };
+    let previous = match fs::read(meta) {
+        Ok(data) => Some(PendingWrite::new(meta, &data)?),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e),
+    };
+    PendingWrite::new(meta, text.as_bytes())?.commit()?;
+    if let Err(e) = recipe.commit() {
+        match previous {
+            Some(old) => old.commit(),
+            None => fs::remove_file(meta),
+        }
+        .map_err(|restore| {
+            io::Error::other(format!("{e}, restoring {}: {restore}", meta.display()))
+        })?;
+        return Err(e);
+    }
+    Ok(())
+}
+
 /// Migrate every package that has a `build.yaml`; returns (done, failed).
 pub fn migrate_all(repo: &Path) -> (usize, usize) {
+    migrate_all_with(repo, Options::default())
+}
+
+/// Migrate (or preview) all YAML recipes and return (done, failed).
+pub fn migrate_all_with(repo: &Path, options: Options) -> (usize, usize) {
     let (mut ok, mut failed) = (0, 0);
     for pkg in all_packages(repo) {
         if !pkg.dir.join(BUILD_YAML).exists() {
             continue;
         }
-        match migrate_package(&pkg) {
+        match migrate_package_with(&pkg, options) {
             Ok(()) => ok += 1,
             Err(e) => {
                 info!("{}: {e}", pkg.full_name);
@@ -410,6 +543,102 @@ build:
         assert_eq!(i.import, ["zlib"]);
         assert!(i.options.is_empty());
         assert!(serde_yaml::from_str::<YamlConfig>(&format!("{input}    import: [foo]")).is_err());
+    }
+
+    fn fixture(id: &str) -> (std::path::PathBuf, Package) {
+        let root = std::env::temp_dir().join(format!("apkg-convert-{id}-{}", std::process::id()));
+        fs::create_dir_all(root.join("cat/x")).unwrap();
+        let pkg = Package::find(&root, "cat/x").unwrap();
+        (root, pkg)
+    }
+
+    const PREVIEW: Options = Options {
+        dry_run: true,
+        force: false,
+    };
+    const FORCE: Options = Options {
+        dry_run: false,
+        force: true,
+    };
+
+    #[test]
+    fn conflicts_preview_and_metadata_round_trip() {
+        let (root, pkg) = fixture("migration");
+        let by = pkg.dir.join(BUILD_YAML);
+        let my = pkg.dir.join(METADATA_YAML);
+        let bt = pkg.dir.join(BUILD_TOML);
+        let mt = pkg.dir.join(METADATA_TOML);
+        fs::write(
+            &by,
+            "versions: {list: [1.1, 1.10], stable: 1.10}\nbuild: [{version: 1.10}]\n",
+        )
+        .unwrap();
+        fs::write(
+            &my,
+            "files: {source: {size: 3, hashes: {sha256: '0123'}}}\n",
+        )
+        .unwrap();
+        let expected = read_yaml(&pkg).unwrap();
+        assert_eq!(migrate_all_with(&root, PREVIEW), (1, 0));
+        assert!(!bt.exists() && !mt.exists());
+        fs::write(&mt, "# current metadata").unwrap();
+        assert!(migrate_package(&pkg).is_err());
+        assert!(!bt.exists());
+        assert_eq!(fs::read_to_string(&mt).unwrap(), "# current metadata");
+        fs::write(&bt, "# current recipe").unwrap();
+        assert_eq!(migrate_all(&root), (0, 1));
+        assert_eq!(fs::read_to_string(&bt).unwrap(), "# current recipe");
+        assert!(my.exists() && by.exists());
+        migrate_package_with(&pkg, FORCE).unwrap();
+        assert!(!my.exists() && !by.exists());
+        let actual = pkg.read_config().unwrap();
+        assert_eq!(actual.versions.as_ref().unwrap().list, ["1.1", "1.10"]);
+        assert_eq!(actual, expected.0);
+        assert_eq!(pkg.read_metadata().unwrap(), expected.1);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn rollback_on_publish_error() {
+        let (root, pkg) = fixture("rollback");
+        let mt = pkg.dir.join(METADATA_TOML);
+        // Renaming over a directory fails after publishing metadata.
+        assert!(publish(&pkg.dir, "new", &mt, Some("new")).is_err());
+        assert!(!mt.exists());
+        fs::write(&mt, "original").unwrap();
+        assert!(publish(&pkg.dir, "new", &mt, Some("new")).is_err());
+        assert_eq!(fs::read_to_string(&mt).unwrap(), "original");
+        assert_eq!(fs::read_dir(&pkg.dir).unwrap().count(), 1);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn conversion_preserves_recipes_and_fails_on_partial_input() {
+        let (root, pkg) = fixture("scripts");
+        let bt = pkg.dir.join(BUILD_TOML);
+        fs::write(
+            pkg.dir.join("x-1.sh"),
+            "cd $S\nmake\nmake install\nfinalize\n",
+        )
+        .unwrap();
+        assert_eq!(convert_all_with(&root, PREVIEW), (1, 0));
+        assert!(!bt.exists());
+        fs::write(pkg.dir.join("x-2.sh"), [255]).unwrap();
+        assert_eq!(convert_all_with(&root, Options::default()), (0, 1));
+        assert!(!bt.exists());
+        fs::remove_file(pkg.dir.join("x-2.sh")).unwrap();
+        let yaml = pkg.dir.join(BUILD_YAML);
+        fs::write(&yaml, "versions: {list: ['2']}").unwrap();
+        assert_eq!(convert_all_with(&root, FORCE), (0, 0));
+        assert!(convert_package_with(&pkg, FORCE).is_err());
+        assert!(!bt.exists());
+        migrate_package(&pkg).unwrap();
+        assert!(convert_package(&pkg).is_err());
+        assert_eq!(convert_all_with(&root, FORCE), (0, 0));
+        assert_eq!(pkg.current_version().as_deref(), Some("2"));
+        convert_package_with(&pkg, FORCE).unwrap();
+        assert_eq!(pkg.current_version().as_deref(), Some("1"));
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
