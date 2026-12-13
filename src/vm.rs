@@ -89,6 +89,7 @@ pub struct Vm {
     mounts: Vec<HostMount>,
     ncpus: usize,
     mem_bytes: Option<u64>,
+    offline: bool,
     uid: u32,
     gid: u32,
 }
@@ -101,12 +102,23 @@ pub struct Target {
     pub platform: &'static str,
 }
 
+/// Normalize a target or Rust host architecture name to the Azusa spelling.
+pub fn canonical_arch(name: &str) -> Result<&'static str, String> {
+    match name {
+        "amd64" | "x86_64" => Ok("amd64"),
+        "arm64" | "aarch64" => Ok("arm64"),
+        "386" | "x86" | "i386" | "i686" => Ok("386"),
+        "arm" => Ok("arm"),
+        _ => Err(format!("unsupported arch: {name}")),
+    }
+}
+
 /// The target of an Azusa arch name. i386 runs as i386 programs in an
 /// x86-64 guest (nixvm's ia32 compat layer); 32-bit ARM has no nixvm guest.
 pub fn arch_of(name: &str) -> Result<Target, String> {
-    let (cpu, platform) = match name {
-        "amd64" | "x86_64" => (Arch::X86_64, "linux.amd64"),
-        "arm64" | "aarch64" => (Arch::Aarch64, "linux.arm64"),
+    let (cpu, platform) = match canonical_arch(name)? {
+        "amd64" => (Arch::X86_64, "linux.amd64"),
+        "arm64" => (Arch::Aarch64, "linux.arm64"),
         "386" => (Arch::X86_64, "linux.386"),
         // 32-bit ARM programs on an aarch64 guest; no Azusa packages yet,
         // so only in bootstrap mode
@@ -118,11 +130,7 @@ pub fn arch_of(name: &str) -> Result<Target, String> {
 
 /// The host's architecture, as Azusa names it.
 pub fn host_arch() -> &'static str {
-    match std::env::consts::ARCH {
-        "aarch64" => "arm64",
-        "x86" => "386",
-        _ => "amd64",
-    }
+    canonical_arch(std::env::consts::ARCH).unwrap_or("amd64")
 }
 
 /// Open the AzusaOS package database for `target`.
@@ -214,6 +222,7 @@ impl Vm {
             mounts,
             ncpus: std::thread::available_parallelism().map_or(1, usize::from),
             mem_bytes: None,
+            offline: false,
             uid: md.uid(),
             gid: md.gid(),
         })
@@ -229,6 +238,11 @@ impl Vm {
 
     pub fn set_mem_bytes(&mut self, bytes: u64) {
         self.mem_bytes = Some(bytes);
+    }
+
+    /// Restrict all guest commands, including interactive shells, to loopback.
+    pub fn set_offline(&mut self, offline: bool) {
+        self.offline = offline;
     }
 
     /// The build's disk.
@@ -267,7 +281,11 @@ impl Vm {
         let mut b = Sandbox::builder()
             .no_work_dir()
             .ncpus(self.ncpus)
-            .network(Network::Host);
+            .network(if self.offline {
+                Network::None
+            } else {
+                Network::Host
+            });
         match &self.root {
             Root::Azusa(az) => {
                 let az = az.clone();
@@ -450,4 +468,23 @@ pub(crate) fn with_mount_points(mut fs: Box<dyn MountFs>) -> Box<dyn MountFs> {
     }
     let _ = fs.set_mode("tmp", 0o1777);
     fs
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn canonical_target_names() {
+        for (input, name) in [
+            ("x86_64", "amd64"),
+            ("aarch64", "arm64"),
+            ("x86", "386"),
+            ("arm", "arm"),
+        ] {
+            assert_eq!(canonical_arch(input).unwrap(), name);
+            assert_eq!(arch_of(input).unwrap().platform, format!("linux.{name}"));
+        }
+        assert!(canonical_arch("unknown").is_err());
+    }
 }

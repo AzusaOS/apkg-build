@@ -16,11 +16,14 @@
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use nixvm::Arch;
-use nixvm::image::{PullOptions, pull_image_platform};
-use nixvm::oci::Platform;
+use nixvm::image::{Connector, NetStream, PullOptions, pull_image_platform};
+use nixvm::oci::{Platform, Reference};
 use nixvm::sandbox::{Network, Sandbox};
+use sha2::{Digest, Sha256};
 
 use crate::image::Image;
 use crate::info;
@@ -150,12 +153,65 @@ pub fn prepare(
     extra: &[String],
     cache_dir: &Path,
 ) -> Result<DistroRoot, String> {
+    prepare_with_offline(image, arch, extra, cache_dir, false)
+}
+
+/// Let nixvm use its digest-checked OCI cache, failing any requested network I/O.
+#[derive(Debug)]
+struct CacheOnly;
+
+impl Connector for CacheOnly {
+    fn connect(
+        &self,
+        _: &str,
+        _: u16,
+        _: Option<std::time::Duration>,
+    ) -> rsurl::Result<Box<dyn NetStream>> {
+        Err(std::io::Error::other("bootstrap image is not cached and --offline was given").into())
+    }
+}
+
+/// Like [`prepare`], optionally requiring a cached root and tools layer.
+/// For a floating tag, an offline build uses the last locally resolved manifest.
+///
+/// # Errors
+/// The root or tools could not be prepared or are missing from the cache.
+pub fn prepare_with_offline(
+    image: &str,
+    arch: &str,
+    extra: &[String],
+    cache_dir: &Path,
+    offline: bool,
+) -> Result<DistroRoot, String> {
+    let arch = crate::vm::canonical_arch(arch)?;
     let platform = platform(arch)?;
     info!("Bootstrap root: {image} ({arch})");
-    // (nixvm doesn't export PullProgress, to report how far the pull is)
-    let opts = PullOptions::default();
-    let pulled = pull_image_platform(image, platform, &cache_dir.join("images"), opts)
-        .map_err(|e| format!("pulling {image}: {e}"))?;
+    let mut opts = PullOptions::default();
+    let mut reference = Reference::parse(image).map_err(|e| e.to_string())?;
+    // nixvm caches manifests by digest. Keep the tag-to-manifest mapping
+    // separately so an offline lookup never has to ask the registry.
+    let tag = (!reference.is_digest()).then(|| {
+        let key = hex::encode(Sha256::digest(format!("{reference} {arch}")));
+        cache_dir.join("images").join(format!("{key}.digest"))
+    });
+    if offline {
+        opts.connector = Some(Arc::new(CacheOnly));
+        if let Some(path) = &tag {
+            reference.reference = std::fs::read_to_string(path)
+                .map_err(|e| format!("{image} ({arch}) is not cached for --offline: {e}"))?;
+        }
+    }
+    let pulled = pull_image_platform(
+        &reference.to_string(),
+        platform,
+        &cache_dir.join("images"),
+        opts,
+    )
+    .map_err(|e| format!("pulling {image}: {e}"))?;
+    if !offline && let Some(path) = tag {
+        crate::image::copy_atomic(&mut pulled.manifest_digest.as_bytes(), &path)
+            .map_err(|e| format!("caching the digest of {image}: {e}"))?;
+    }
     let root = DistroRoot {
         lower: pulled.path.clone(),
         tools: PathBuf::new(),
@@ -167,22 +223,27 @@ pub fn prepare(
     let mut packages: Vec<String> = extra.to_vec();
     packages.sort();
     let key = format!("v2 {} {}", pulled.manifest_digest, packages.join(" "));
-    let digest = {
-        use sha2::Digest;
-        hex::encode(sha2::Sha256::digest(key.as_bytes()))
-    };
+    let digest = hex::encode(Sha256::digest(key.as_bytes()));
     let dir = cache_dir.join("bootstrap");
-    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let tools = dir.join(format!("{}.{arch}.ext4", &digest[..16]));
     let root = DistroRoot { tools, ..root };
-    if root.tools.exists() {
+    if root.tools.is_file() {
         return Ok(root);
     }
+    if offline {
+        return Err(format!(
+            "bootstrap tools for {image} ({arch}) are not cached at {} and --offline was given",
+            root.tools.display()
+        ));
+    }
+    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
 
     info!("Installing the build tools in the bootstrap root (once)...");
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
     let tmp = root
         .tools
-        .with_extension(format!("tmp{}", std::process::id()));
+        .with_extension(format!("tmp{}-{n}", std::process::id()));
     let layer = Image::create(&tmp, 32 << 30).map_err(|e| format!("{}: {e}", tmp.display()))?;
     let script = install_script(&packages);
     let res = run_setup(&root, &layer, &script);
@@ -201,7 +262,11 @@ pub fn prepare(
 fn install_script(extra: &[String]) -> String {
     let deb = DEBIAN_PACKAGES.join(" ");
     let apk = ALPINE_PACKAGES.join(" ");
-    let extra = extra.join(" ");
+    let extra = extra
+        .iter()
+        .map(|p| crate::util::shell_quote(p))
+        .collect::<Vec<_>>()
+        .join(" ");
     format!(
         "set -e\n\
 if command -v apt-get >/dev/null; then\n\
@@ -263,19 +328,21 @@ fn run_setup(root: &DistroRoot, layer: &Image, script: &str) -> Result<(), Strin
 /// Azusa arch and `$C` its `CHOST`.
 pub const SHIM: &str = r#"set -e
 # Azusa's sh is bash, and scripts with #!/bin/sh use bash's builtins
-[ -x /bin/bash ] && ln -sf bash "$(readlink -f /bin/sh)"
+[ -x /bin/bash ] && ln -sf bash /bin/sh
 for t in gcc g++ cc c++ cpp ar as ld ld.bfd nm objcopy objdump ranlib readelf size strings strip gcc-ar gcc-nm gcc-ranlib; do
   p=$(command -v "$t" 2>/dev/null) || continue
   [ -e "/usr/bin/$C-$t" ] || ln -s "$p" "/usr/bin/$C-$t"
 done
 S=/pkg/main/azusa.symlinks.core.linux.$A
+if [ ! -e "$S" ]; then
 mkdir -p "$S/pkgconfig" "$S/share" "$S/bin"
 [ -e "$S/share/aclocal" ] || ln -s /usr/share/aclocal "$S/share/aclocal"
 for d in /usr/lib/pkgconfig /usr/share/pkgconfig /usr/lib/*/pkgconfig /usr/local/lib/pkgconfig \
-         /pkg/main/*.dev.*/pkgconfig /pkg/main/*.libs.*/lib*/pkgconfig; do
+         /pkg/main/*.dev.linux.$A/pkgconfig /pkg/main/*.libs.linux.$A/lib*/pkgconfig; do
   [ -d "$d" ] || continue
   for f in "$d"/*.pc; do [ -e "$f" ] && ln -sf "$f" "$S/pkgconfig/"; done
 done
+fi
 [ -e /pkg/main/azusa.symlinks.core ] || ln -s "azusa.symlinks.core.linux.$A" /pkg/main/azusa.symlinks.core
 # a package of what the distribution has, under both of apkg's names
 pkg() {
@@ -333,6 +400,16 @@ mod tests {
             ]
         );
         assert!(aliases("foo.squashfs").is_none());
+    }
+
+    #[test]
+    fn offline_bootstrap_refuses_cache_misses() {
+        let cache = std::env::temp_dir().join(format!("apkg-cold-{}", std::process::id()));
+        for image in [DEBIAN, "debian:trixie"] {
+            let e = prepare_with_offline(image, "amd64", &[], &cache, true).unwrap_err();
+            assert!(e.contains("--offline"), "{e}");
+        }
+        assert!(!cache.join("bootstrap").exists());
     }
 
     #[test]
