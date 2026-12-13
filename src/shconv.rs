@@ -788,13 +788,60 @@ fn as_script(lines: &[Line]) -> Instructions {
     i
 }
 
+/// init.sh tests these variables for nonempty values. Reflect literal
+/// assignments in the recipe. If the shell computes them (e.g. inside an
+/// if), leave the script together so the hook can report its final state.
+fn finalization_options(lines: &[Line]) -> Option<Vec<String>> {
+    let (mut skip, mut keep) = (false, false);
+    for l in lines {
+        if !["skipsymlinks", "SKIPSYMLINKS", "KEEP_LA_FILES"]
+            .iter()
+            .any(|name| l.raw.contains(name))
+        {
+            continue;
+        }
+        if l.block {
+            return None;
+        }
+        let (cmd, words) = split_args(&l.text)?;
+        if cmd == "skipsymlinks" {
+            skip = true;
+            continue;
+        }
+        for (name, value) in assignments(&words)? {
+            let flag = match name {
+                "SKIPSYMLINKS" => &mut skip,
+                "KEEP_LA_FILES" => &mut keep,
+                _ => continue,
+            };
+            if value.contains('$') {
+                return None;
+            }
+            *flag = !value.is_empty();
+        }
+    }
+    let mut options = Vec::new();
+    if skip {
+        options.push("skip_symlinks".into());
+    }
+    if keep {
+        options.push("keep_la_files".into());
+    }
+    Some(options)
+}
+
 /// Convert a script.
 pub fn convert(text: &str) -> (Instructions, Kind) {
     let lines = logical_lines(text);
-    match declarative(&lines) {
+    let Some(options) = finalization_options(&lines) else {
+        return (as_script(&lines), Kind::Script);
+    };
+    let (mut i, kind) = match declarative(&lines) {
         Some(i) => (i, Kind::Declarative),
         None => (as_script(&lines), Kind::Script),
-    }
+    };
+    i.options.extend(options);
+    (i, kind)
 }
 
 #[cfg(test)]
@@ -977,6 +1024,31 @@ finalize # package
         assert_eq!(k, Kind::Script);
         assert!(i.source.is_empty());
         assert!(i.script[0].contains("get https://x/a >foo"));
+    }
+
+    #[test]
+    fn finalization_flags_survive_both_conversion_paths() {
+        for (build, kind) in [
+            ("cd $S\nmake\nmake install", Kind::Declarative),
+            ("custom_build", Kind::Script),
+        ] {
+            let (i, k) = conv(&format!(
+                "{build}\nskipsymlinks # keep marker\nKEEP_LA_FILES=1\nfinalize\n"
+            ));
+            assert_eq!(k, kind);
+            assert_eq!(i.options, ["skip_symlinks", "keep_la_files"]);
+        }
+        let (i, _) = conv("skipsymlinks\nSKIPSYMLINKS=''\nexport KEEP_LA_FILES=0\nfinalize\n");
+        assert_eq!(i.options, ["keep_la_files"]);
+
+        // The shell, not the converter, must evaluate conditionals.
+        let (i, k) = conv(
+            "cd $T\ndocmake\nif test -f foo; then\nskipsymlinks\nfi\nKEEP_LA_FILES=$KEEP\nfinalize\n",
+        );
+        assert_eq!(k, Kind::Script);
+        assert!(i.options.is_empty());
+        assert!(i.script[0].contains("skipsymlinks"));
+        assert!(i.script[0].contains("KEEP_LA_FILES=$KEEP"));
     }
 
     #[test]
