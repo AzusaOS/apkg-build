@@ -69,16 +69,19 @@ pub fn build(
             return Err(format!("{file} failed with exit code {code}"));
         }
         // what the script wrote: the packages of this name
-        let prefix = format!("{}.{}.", pkg.category(), pkg.name());
         let img = vm.image();
-        let made: Vec<String> = img
+        let entries = img
             .read_dir(IMAGE_OUT)
-            .map_err(|e| format!("{GUEST_OUT}: {e}"))?
-            .into_iter()
-            .map(|(n, _)| n)
-            .filter(|n| n.starts_with(&prefix) && n.ends_with(".squashfs"))
-            .map(|n| format!("{IMAGE_OUT}/{n}"))
-            .collect();
+            .map_err(|e| format!("{GUEST_OUT}: {e}"))?;
+        let made: Vec<String> = crate::finalize::select_packages(
+            pkg,
+            entries,
+            crate::image::Kind::File,
+            settings.strict,
+        )?
+        .into_iter()
+        .map(|n| format!("{IMAGE_OUT}/{n}"))
+        .collect();
         crate::build::export(img, &made, &settings.out_dir)
     });
     vm.cleanup(settings.keep);

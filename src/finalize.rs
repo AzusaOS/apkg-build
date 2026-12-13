@@ -15,6 +15,7 @@ use std::path::Path;
 use crate::build::{BuildEnv, GUEST_OUT};
 use crate::image::{Image, Kind};
 use crate::info;
+use crate::recipe::Package;
 use crate::util::{shell_quote, trim_os_arch};
 
 const PATCHELF: &str = "/pkg/main/dev-util.patchelf.core/bin/patchelf";
@@ -239,9 +240,12 @@ impl BuildEnv<'_> {
         // no .la files: https://wiki.gentoo.org/wiki/Project:Quality_Assurance/Handling_Libtool_Archives
         let img = self.img();
         let dist = self.img_path(&self.dist);
-        for p in img.find_files(&dist, &["*.la"]) {
-            info!("remove: $D/{p}");
-            let _ = img.remove(&format!("{dist}/{p}"));
+        if !self.i.has_option("keep_la_files") {
+            for p in img.find_files(&dist, &["*.la"]) {
+                info!("remove: $D/{p}");
+                img.remove(&format!("{dist}/{p}"))
+                    .map_err(|e| format!("$D/{p}: {e}"))?;
+            }
         }
         for sub in ["lib", "lib32", "lib64"] {
             let src = format!("{}/{sub}", self.dir("core"));
@@ -373,7 +377,7 @@ impl BuildEnv<'_> {
 
     fn org_fix_doc(&self) -> Result<(), String> {
         let (core, doc) = (self.dir("core"), self.dir("doc"));
-        for sub in ["man", "info"] {
+        for sub in ["man", "info", "doc"] {
             for src in [format!("{core}/{sub}"), format!("{core}/share/{sub}")] {
                 if self.d_real_dir(&src) {
                     self.move_and_link_dir(&src, &format!("{doc}/{sub}"))?;
@@ -406,6 +410,10 @@ impl BuildEnv<'_> {
         // fonts are often installed in /pkg/main/media-fonts.font-util.core*
         if self.pkg.full_name == "media-fonts/font-util" {
             return Ok(());
+        }
+        let own = format!("{}/share/fonts", self.dir("core"));
+        if self.d_real_dir(&own) {
+            self.move_and_link_dir(&own, &self.dir("fonts"))?;
         }
         let img = self.img();
         let main = self.d("/pkg/main");
@@ -494,9 +502,18 @@ impl BuildEnv<'_> {
 
     // ---- archive --------------------------------------------------------
 
+    fn staged_packages(&self) -> Result<Vec<String>, String> {
+        let entries = self
+            .img()
+            .read_dir(&self.d("/pkg/main"))
+            .map_err(|e| format!("$D/pkg/main: {e} (did the install put anything there?)"))?;
+        select_packages(self.pkg, entries, Kind::Dir, self.settings.strict)
+    }
+
     /// Make the `.squashfs` packages; returns their paths in the image.
     pub fn archive(&self) -> Result<Vec<String>, String> {
         let img = self.img();
+        let subs = self.staged_packages()?;
         let info_file = self.pkg.dir.join("azusa.yaml");
         let tgt = self.d(&self.dir("core"));
         // into the core package, when there is one (as `archive` does)
@@ -520,7 +537,7 @@ impl BuildEnv<'_> {
         if self.i.has_option("skip_symlinks") {
             // keep the packages out of azusa.symlinks, as skipsymlinks
             let main = self.d("/pkg/main");
-            for (name, _) in img.read_dir(&main).into_iter().flatten() {
+            for name in &subs {
                 info!("Marking {name} as excluded from global symlinks");
                 img.write(&format!("{main}/{name}/.skipsymlinks"), b"", 0o644)
                     .map_err(|e| e.to_string())?;
@@ -558,19 +575,16 @@ impl BuildEnv<'_> {
             .map_err(|e| format!("while running ldconfig: {e}"))?;
         }
 
-        let main = self.d("/pkg/main");
-        let subs: Vec<String> = img
-            .read_dir(&main)
-            .map_err(|e| format!("$D/pkg/main: {e} (did the install put anything there?)"))?
-            .into_iter()
-            .map(|(n, _)| n)
-            .collect();
         let mut out = Vec::new();
         for sub in subs {
             let squash = format!(
                 "{GUEST_OUT}/{}.squashfs",
                 package_name(&sub, &self.os, &self.arch)
             );
+            let path = self.img_path(&squash);
+            if out.contains(&path) {
+                return Err(format!("multiple staged directories produce {squash}"));
+            }
             // files are root's as the guest sees them (see OwnerMap)
             self.run(&[
                 "mksquashfs",
@@ -581,7 +595,7 @@ impl BuildEnv<'_> {
                 "-noappend",
             ])
             .map_err(|e| format!("while running mksquashfs: {e}"))?;
-            out.push(self.img_path(&squash));
+            out.push(path);
         }
         Ok(out)
     }
@@ -592,7 +606,7 @@ impl BuildEnv<'_> {
         let img = self.img();
         let main = self.d("/pkg/main");
         let upper = self.vm.pkg_main_upper();
-        for (name, _) in img.read_dir(&main).map_err(|e| e.to_string())? {
+        for name in self.staged_packages()? {
             info!("Loading {name} into /pkg/main");
             let tgt = format!("{upper}/{name}");
             let _ = img.remove_all(&tgt);
@@ -601,6 +615,40 @@ impl BuildEnv<'_> {
         }
         Ok(())
     }
+}
+
+/// Select this recipe's staged directories or already archived script outputs.
+/// Only regular files ending in `.squashfs` can be exported by a script.
+pub(crate) fn select_packages(
+    pkg: &Package,
+    entries: Vec<(String, Kind)>,
+    kind: Kind,
+    strict: bool,
+) -> Result<Vec<String>, String> {
+    let prefix = format!("{}.{}.", pkg.category(), pkg.name());
+    let mut packages = Vec::new();
+    for (name, actual) in entries {
+        if kind == Kind::File && !name.ends_with(".squashfs") {
+            continue;
+        }
+        if !name.starts_with(&prefix) || actual != kind {
+            if strict {
+                return Err(format!(
+                    "{}: unexpected package output {name}",
+                    pkg.full_name
+                ));
+            }
+            continue;
+        }
+        packages.push(name);
+    }
+    if packages.is_empty() {
+        return Err(format!(
+            "{}: no matching packages were produced (expected {prefix}*)",
+            pkg.full_name
+        ));
+    }
+    Ok(packages)
 }
 
 /// The package file name of `$D/pkg/main/{sub}`: `sub`, with `.os.arch`
@@ -701,6 +749,40 @@ mod tests {
         publish_to(&src, &dest).unwrap();
         assert_eq!(fs::read(dest).unwrap(), b"package");
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn only_export_the_requested_package() {
+        let pkg = Package {
+            full_name: "cat/foo".into(),
+            dir: "cat/foo".into(),
+        };
+        for (kind, suffix) in [(Kind::Dir, ""), (Kind::File, ".squashfs")] {
+            let mine = format!("cat.foo.core.1.linux.amd64{suffix}");
+            let other = format!("cat.foobar.core.1.linux.amd64{suffix}");
+            let entries = vec![(mine.clone(), kind), (other.clone(), kind)];
+            assert_eq!(
+                select_packages(&pkg, entries.clone(), kind, false).unwrap(),
+                std::slice::from_ref(&mine)
+            );
+            assert!(
+                select_packages(&pkg, entries, kind, true)
+                    .unwrap_err()
+                    .contains(&other)
+            );
+            assert!(select_packages(&pkg, vec![(other, kind)], kind, false).is_err());
+            assert!(select_packages(&pkg, vec![(mine, Kind::Symlink)], kind, false).is_err());
+            assert!(select_packages(&pkg, vec![], kind, false).is_err());
+        }
+        assert!(
+            select_packages(
+                &pkg,
+                vec![("cat.foo.log".into(), Kind::File)],
+                Kind::File,
+                false
+            )
+            .is_err()
+        );
     }
 
     #[test]
