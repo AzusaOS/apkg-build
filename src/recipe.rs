@@ -46,9 +46,14 @@ pub struct Versions {
 }
 
 impl Versions {
-    /// The version built when none is asked for: the last of the list.
+    /// The greatest listed version, or the stable version for recipes
+    /// without a list.
     pub fn latest(&self) -> Option<&str> {
-        self.list.last().map(String::as_str)
+        self.list
+            .iter()
+            .map(String::as_str)
+            .max_by(|a, b| compare_versions(a, b))
+            .or_else(|| (!self.stable.is_empty()).then_some(self.stable.as_str()))
     }
 }
 
@@ -338,15 +343,13 @@ impl Package {
         if let Some(s) = self.script(version) {
             return Ok(Recipe::Script(s));
         }
-        if self.has_config() {
-            return self.read_config().map(Recipe::Toml);
-        }
         match version {
-            Some(v) if !self.scripts().is_empty() => Err(format!(
+            Some(v) => Err(format!(
                 "{}: no build script for version {v}",
                 self.full_name
             )),
-            _ => Err(format!(
+            None if prefer_script => Err(format!("{}: no build scripts", self.full_name)),
+            None => Err(format!(
                 "{}: no {BUILD_TOML} and no build scripts",
                 self.full_name
             )),
@@ -388,7 +391,7 @@ impl Package {
         write_atomic(&self.dir.join(METADATA_TOML), s.as_bytes())
     }
 
-    /// The newest version the package has: `build.toml`'s stable (or last)
+    /// The version to compare with upstream: the stable (or latest)
     /// version, else the newest script's (without revision).
     pub fn current_version(&self) -> Option<String> {
         if let Ok(c) = self.read_config()
@@ -411,7 +414,7 @@ impl Package {
     pub fn epoch_of(&self, file: &Path) -> String {
         let out = Command::new("git")
             .args(["log", "-1", "--pretty=%ct", "--"])
-            .arg(file)
+            .arg(file.strip_prefix(&self.dir).unwrap_or(file))
             .current_dir(&self.dir)
             .output();
         if let Ok(o) = out
@@ -532,6 +535,35 @@ install -D x "$D/x"
         assert_eq!(back.build[0].prepare, i.prepare);
         assert_eq!(back.build[0].script, i.script);
         assert!(toml::from_str::<BuildConfig>("[[build]]\nversion = \"*\"\nprepare = 1").is_err());
+    }
+
+    #[test]
+    fn latest_is_independent_of_list_order() {
+        let mut v = Versions {
+            list: vec!["2.0-rc1".into(), "2.0".into(), "1.9".into()],
+            stable: "1.9".into(),
+        };
+        assert_eq!(v.latest(), Some("2.0"));
+        v.list.clear();
+        assert_eq!(v.latest(), Some("1.9"));
+        assert_eq!(Versions::default().latest(), None);
+    }
+
+    #[test]
+    fn script_selection_never_falls_back_to_toml() {
+        let dir = std::env::temp_dir().join(format!("apkg-recipe-script-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let pkg = Package {
+            full_name: "cat/x".into(),
+            dir,
+        };
+        fs::write(pkg.dir.join(BUILD_TOML), "[versions]\nlist = [\"1\"]").unwrap();
+        assert!(pkg.recipe(None, true).is_err());
+        fs::write(pkg.dir.join("x-1.sh"), "").unwrap();
+        assert!(pkg.recipe(Some("2"), true).is_err());
+        assert!(matches!(pkg.recipe(None, true), Ok(Recipe::Script(_))));
+        assert!(matches!(pkg.recipe(None, false), Ok(Recipe::Toml(_))));
+        fs::remove_dir_all(pkg.dir).unwrap();
     }
 
     #[test]

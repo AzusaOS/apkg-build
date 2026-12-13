@@ -351,17 +351,33 @@ pub fn split_version(v: &str) -> Vec<String> {
     parts
 }
 
-/// Compare two versions component by component: numerically where both
-/// components are numbers, as strings otherwise.
+/// Compare versions by component. Prerelease suffixes sort before the
+/// corresponding release, revisions and other extra components after it.
 pub fn compare_versions(a: &str, b: &str) -> Ordering {
+    fn rank(part: &str) -> u8 {
+        match part.trim_start_matches('~').to_ascii_lowercase().as_str() {
+            "dev" | "snapshot" => 0,
+            "alpha" => 1,
+            "beta" => 2,
+            "pre" | "preview" => 3,
+            "rc" => 4,
+            "" => 5,
+            "r" => 6,
+            _ if part.starts_with(|c: char| c.is_ascii_digit()) => 7,
+            _ => 8,
+        }
+    }
     let pa = split_version(a);
     let pb = split_version(b);
     for i in 0..pa.len().max(pb.len()) {
         let va = pa.get(i).map_or("", String::as_str);
         let vb = pb.get(i).map_or("", String::as_str);
-        let ord = match (va.parse::<u64>(), vb.parse::<u64>()) {
-            (Ok(na), Ok(nb)) => na.cmp(&nb),
-            _ => va.cmp(vb),
+        let ord = match (rank(va), rank(vb)) {
+            (7, 7) => {
+                let (a, b) = (va.trim_start_matches('0'), vb.trim_start_matches('0'));
+                a.len().cmp(&b.len()).then(a.cmp(b))
+            }
+            (a, b) => a.cmp(&b).then(va.cmp(vb)),
         };
         if ord != Ordering::Equal {
             return ord;
@@ -549,6 +565,21 @@ mod tests {
         assert_eq!(compare_versions("1.2.13", "1.2.13"), Ordering::Equal);
         assert_eq!(compare_versions("3p9", "3p10"), Ordering::Less);
         assert_eq!(compare_versions("1.0", "1.0.1"), Ordering::Less);
+        for [a, b] in [
+            "1.2-dev",
+            "1.2_alpha1",
+            "1.2-beta2",
+            "1.2-pre",
+            "1.2-rc1",
+            "1.2-rc10",
+            "1.2",
+            "1.2-r1",
+        ]
+        .array_windows()
+        {
+            assert_eq!(compare_versions(a, b), Ordering::Less, "{a} < {b}");
+            assert_eq!(compare_versions(b, a), Ordering::Greater, "{b} > {a}");
+        }
         assert_eq!(split_version("1.2-rc3"), ["1", "2", "rc", "3"]);
     }
 
