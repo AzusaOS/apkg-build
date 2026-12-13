@@ -12,6 +12,23 @@ pub const ENGINES: &[&str] = &[
     "autoconf", "cmake", "meson", "make", "python", "perl", "waf", "none",
 ];
 
+/// Command arguments are expanded after the preceding hooks have run.
+/// Each phase includes the hooks leading up to the next command.
+#[derive(Debug, Clone, Copy)]
+pub enum Phase {
+    Setup,
+    Configure,
+    Compile,
+    Install,
+}
+
+pub const PHASES: [Phase; 4] = [
+    Phase::Setup,
+    Phase::Configure,
+    Phase::Compile,
+    Phase::Install,
+];
+
 /// One thing a build does.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Step {
@@ -140,24 +157,120 @@ impl Layout<'_> {
         argv
     }
 
-    /// The engine's steps, `prepare` hooks excluded.
-    pub fn steps(&self, engine: &str) -> Result<Vec<Step>, String> {
-        Ok(match engine {
-            "autoconf" => self.autoconf(),
-            "cmake" => self.cmake(),
-            "meson" => self.meson(),
-            "make" => self.make(),
-            "python" => self.helper("inherit python\npythonsetup"),
-            "perl" => self.helper("inherit perl\nperlsetup"),
-            "waf" => self.helper("inherit waf\ndowaf"),
-            "none" => self.none(),
+    /// Resolve only the current phase against the latest exported environment.
+    pub fn phase(&self, engine: &str, phase: Phase) -> Result<Vec<Step>, String> {
+        let helper = match engine {
+            "python" => Some("inherit python\npythonsetup"),
+            "perl" => Some("inherit perl\nperlsetup"),
+            "waf" => Some("inherit waf\ndowaf"),
+            "autoconf" | "cmake" | "meson" | "make" | "none" => None,
             e => {
                 return Err(format!(
                     "unsupported engine: {e} (known: {})",
                     ENGINES.join(", ")
                 ));
             }
-        })
+        };
+        if let Some(call) = helper {
+            return Ok(self.helper(phase, call));
+        }
+        let i = self.i;
+        let ninja = matches!(engine, "cmake" | "meson");
+        let conf_dir = if engine == "autoconf" && !self.var("CONFPATH").is_empty() {
+            self.var("CONFPATH").rsplit_once('/').map_or("/", |p| p.0)
+        } else {
+            self.src
+        };
+        let dir = match engine {
+            "autoconf" if self.has("build_in_tree") => conf_dir,
+            "make" | "none" => self.src,
+            _ => self.temp,
+        };
+        let mut steps = Vec::new();
+        match phase {
+            Phase::Setup => {
+                if engine == "autoconf" {
+                    steps.push(Step::Gnuconfig);
+                }
+                if engine == "cmake" {
+                    steps.push(Step::Set {
+                        key: "ECM_DIR".into(),
+                        value: "/pkg/main/kde-frameworks.extra-cmake-modules.core/share/ECM/cmake"
+                            .into(),
+                    });
+                }
+                steps.extend(hooks(if ninja { dir } else { self.src }, &i.configure_pre));
+                if engine == "autoconf" && self.has("autoreconf") {
+                    steps.extend(hooks(self.src, &["aautoreconf".to_string()]));
+                }
+            }
+            Phase::Configure => {
+                match engine {
+                    "autoconf" => steps.push(run(dir, self.configure_args())),
+                    "cmake" => {
+                        steps.extend(
+                            self.cmake_files()
+                                .into_iter()
+                                .map(|(path, text)| Step::Write { path, text }),
+                        );
+                        steps.push(run(dir, self.cmake_args()));
+                    }
+                    "meson" => steps.push(run(dir, self.meson_args())),
+                    _ => {}
+                }
+                steps.extend(hooks(if ninja { dir } else { conf_dir }, &i.configure_post));
+                steps.extend(hooks(dir, &i.compile_pre));
+            }
+            Phase::Compile => {
+                if engine == "none" {
+                    steps.extend(hooks(dir, &i.script));
+                } else {
+                    let args = if engine == "make" {
+                        self.expanded(&i.arguments)
+                    } else {
+                        vec![]
+                    };
+                    steps.push(run(
+                        dir,
+                        self.compile_cmd(if ninja { "ninja" } else { "make" }, &args),
+                    ));
+                }
+                steps.extend(hooks(dir, &i.compile_post));
+                if ninja {
+                    steps.push(Step::Set {
+                        key: "DESTDIR".into(),
+                        value: self.dist.to_string(),
+                    });
+                }
+                steps.extend(hooks(dir, &i.install_pre));
+            }
+            Phase::Install => {
+                if engine != "none" && !self.has("no_install") {
+                    if ninja {
+                        steps.push(run(dir, self.install_cmd("ninja", &[])));
+                    } else {
+                        let mut fixed = vec![format!("DESTDIR={}", self.dist)];
+                        if engine == "autoconf" {
+                            fixed.push("LDCONFIG=/bin/true".into());
+                        } else {
+                            fixed.extend(self.expanded(&i.arguments));
+                        }
+                        steps.push(run(dir, self.install_cmd("make", &fixed)));
+                    }
+                }
+                steps.extend(hooks(dir, &i.install_post));
+            }
+        }
+        Ok(steps)
+    }
+
+    #[cfg(test)]
+    fn steps(&self, engine: &str) -> Result<Vec<Step>, String> {
+        let mut steps = vec![];
+        for phase in PHASES {
+            steps.extend(self.phase(engine, phase)?);
+        }
+        Ok(steps)
     }
 
     /// The configure command line of the autoconf engine.
@@ -186,40 +299,6 @@ impl Layout<'_> {
         }
         args.extend(self.expanded(&self.i.arguments));
         args
-    }
-
-    fn autoconf(&self) -> Vec<Step> {
-        let i = self.i;
-        let configure = self.configure_args();
-        let cnf_dir = configure[0]
-            .rsplit_once('/')
-            .map_or("/", |p| p.0)
-            .to_string();
-        let build_dir = if self.has("build_in_tree") {
-            cnf_dir.clone()
-        } else {
-            self.temp.to_string()
-        };
-        let mut steps = vec![Step::Gnuconfig];
-        steps.extend(hooks(self.src, &i.configure_pre));
-        if self.has("autoreconf") {
-            steps.extend(hooks(self.src, &["aautoreconf".to_string()]));
-        }
-        steps.push(run(&build_dir, configure));
-        steps.extend(hooks(&cnf_dir, &i.configure_post));
-        steps.extend(hooks(&build_dir, &i.compile_pre));
-        steps.push(run(&build_dir, self.compile_cmd("make", &[])));
-        steps.extend(hooks(&build_dir, &i.compile_post));
-        steps.extend(hooks(&build_dir, &i.install_pre));
-        if !self.has("no_install") {
-            let fixed = [
-                format!("DESTDIR={}", self.dist),
-                "LDCONFIG=/bin/true".into(),
-            ];
-            steps.push(run(&build_dir, self.install_cmd("make", &fixed)));
-        }
-        steps.extend(hooks(&build_dir, &i.install_post));
-        steps
     }
 
     /// The files the cmake engine writes: (rules, common config).
@@ -289,21 +368,6 @@ set(BUILD_SHARED_LIBS ON CACHE BOOL \"\")\n"
         args
     }
 
-    fn cmake(&self) -> Vec<Step> {
-        let mut steps: Vec<Step> = self
-            .cmake_files()
-            .into_iter()
-            .map(|(path, text)| Step::Write { path, text })
-            .collect();
-        // for kde's extra-cmake-modules
-        steps.push(Step::Set {
-            key: "ECM_DIR".into(),
-            value: "/pkg/main/kde-frameworks.extra-cmake-modules.core/share/ECM/cmake".into(),
-        });
-        steps.extend(self.ninja_build(self.cmake_args()));
-        steps
-    }
-
     /// The meson command line.
     pub fn meson_args(&self) -> Vec<String> {
         let root = match self.var("MESON_ROOT") {
@@ -324,88 +388,30 @@ set(BUILD_SHARED_LIBS ON CACHE BOOL \"\")\n"
         args
     }
 
-    fn meson(&self) -> Vec<Step> {
-        self.ninja_build(self.meson_args())
-    }
-
-    /// Configure with `configure` in `$T`, then ninja and ninja install.
-    fn ninja_build(&self, configure: Vec<String>) -> Vec<Step> {
-        let (i, dir) = (self.i, self.temp);
-        let mut steps = Vec::new();
-        steps.extend(hooks(dir, &i.configure_pre));
-        steps.push(run(dir, configure));
-        steps.extend(hooks(dir, &i.configure_post));
-        steps.extend(hooks(dir, &i.compile_pre));
-        steps.push(run(dir, self.compile_cmd("ninja", &[])));
-        steps.extend(hooks(dir, &i.compile_post));
-        steps.push(Step::Set {
-            key: "DESTDIR".into(),
-            value: self.dist.to_string(),
-        });
-        steps.extend(hooks(dir, &i.install_pre));
-        if !self.has("no_install") {
-            steps.push(run(dir, self.install_cmd("ninja", &[])));
-        }
-        steps.extend(hooks(dir, &i.install_post));
-        steps
-    }
-
-    /// Plain make in `$S`: `arguments` go to both make and make install.
-    fn make(&self) -> Vec<Step> {
+    /// Helper engines have one command, after all three pre-hooks.
+    fn helper(&self, phase: Phase, call: &str) -> Vec<Step> {
         let (i, dir) = (self.i, self.src);
-        let args = self.expanded(&i.arguments);
         let mut steps = Vec::new();
-        steps.extend(hooks(dir, &i.configure_pre));
-        steps.extend(hooks(dir, &i.configure_post));
-        steps.extend(hooks(dir, &i.compile_pre));
-        steps.push(run(dir, self.compile_cmd("make", &args)));
-        steps.extend(hooks(dir, &i.compile_post));
-        steps.extend(hooks(dir, &i.install_pre));
-        if !self.has("no_install") {
-            let mut fixed = vec![format!("DESTDIR={}", self.dist)];
-            fixed.extend(args);
-            steps.push(run(dir, self.install_cmd("make", &fixed)));
-        }
-        steps.extend(hooks(dir, &i.install_post));
-        steps
-    }
-
-    /// One `common/` helper doing configure, compile and install, called in
-    /// `$S` with `arguments`; the `_pre` hooks run before it, the `_post`
-    /// ones after.
-    fn helper(&self, call: &str) -> Vec<Step> {
-        let (i, dir) = (self.i, self.src);
-        let mut script = call.to_string();
-        for a in self.expanded(&i.arguments) {
-            script.push(' ');
-            script.push_str(&shell_quote(&a));
-        }
-        let mut steps = Vec::new();
-        for h in [&i.configure_pre, &i.compile_pre, &i.install_pre] {
-            steps.extend(hooks(dir, h));
-        }
-        steps.extend(hooks(dir, &[script]));
-        for h in [&i.configure_post, &i.compile_post, &i.install_post] {
-            steps.extend(hooks(dir, h));
+        match phase {
+            Phase::Setup => {
+                for h in [&i.configure_pre, &i.compile_pre, &i.install_pre] {
+                    steps.extend(hooks(dir, h));
+                }
+            }
+            Phase::Configure => {
+                let mut script = call.to_string();
+                for a in self.expanded(&i.arguments) {
+                    script.push(' ');
+                    script.push_str(&shell_quote(&a));
+                }
+                steps.extend(hooks(dir, &[script]));
+                for h in [&i.configure_post, &i.compile_post, &i.install_post] {
+                    steps.extend(hooks(dir, h));
+                }
+            }
+            _ => {}
         }
         steps
-    }
-
-    /// No build commands: the hooks and `script`, in `$S`.
-    fn none(&self) -> Vec<Step> {
-        let i = self.i;
-        [
-            &i.configure_pre,
-            &i.configure_post,
-            &i.compile_pre,
-            &i.script,
-            &i.compile_post,
-            &i.install_pre,
-            &i.install_post,
-        ]
-        .into_iter()
-        .filter_map(|h| hooks(self.src, h))
-        .collect()
     }
 }
 
@@ -623,10 +629,10 @@ mod tests {
         assert_eq!(
             argvs(&steps),
             [
-                "write /build/foo-1.0/azusa_rules.cmake".to_string(),
-                "write /build/foo-1.0/azusa_common_config.cmake".into(),
                 "set ECM_DIR=/pkg/main/kde-frameworks.extra-cmake-modules.core/share/ECM/cmake"
-                    .into(),
+                    .to_string(),
+                "write /build/foo-1.0/azusa_rules.cmake".into(),
+                "write /build/foo-1.0/azusa_common_config.cmake".into(),
                 format!(
                     "{t}: cmake /build/foo-1.0/work/foo-1.0 -C /build/foo-1.0/azusa_common_config.cmake \
 -G Ninja -Wno-dev -DCMAKE_INSTALL_PREFIX=/pkg/main/cat.foo.core.1.0.linux.amd64 \
@@ -696,6 +702,45 @@ mod tests {
             assert_eq!(cmd.contains(&"install".to_string()), !target, "{cmd:?}");
             assert!(cmd.ends_with(&i.install_args));
         }
+    }
+
+    #[test]
+    fn arguments_follow_pre_hook_exports() {
+        let i = Instructions {
+            configure_pre: vec!["export CPPFLAGS=-I/new".into()],
+            compile_pre: vec!["export MY_FLAG=42".into()],
+            install_pre: vec!["export TARGET=install-strip".into()],
+            arguments: vec!["FLAGS=$CPPFLAGS".into()],
+            compile_args: vec!["FLAG=$MY_FLAG".into()],
+            install_args: vec!["$TARGET".into()],
+            ..Instructions::default()
+        };
+        let mut v = vars();
+        for phase in PHASES {
+            for step in layout(&i, &v).phase("cmake", phase).unwrap() {
+                match step {
+                    Step::Hooks { scripts, .. } => {
+                        for s in scripts {
+                            let (k, val) =
+                                s.strip_prefix("export ").unwrap().split_once('=').unwrap();
+                            v.insert(k.into(), val.into());
+                        }
+                    }
+                    Step::Write { text, path } if path.ends_with("rules.cmake") => {
+                        assert!(text.contains("-I/new"));
+                    }
+                    Step::Run { argv, .. } => match phase {
+                        Phase::Configure => assert!(argv.contains(&"FLAGS=-I/new".to_string())),
+                        Phase::Compile => assert_eq!(argv, ["ninja", "-j4", "FLAG=42"]),
+                        Phase::Install => assert_eq!(argv, ["ninja", "install-strip"]),
+                        _ => unreachable!(),
+                    },
+                    _ => {}
+                }
+            }
+        }
+        let make = layout(&i, &v).phase("make", Phase::Compile).unwrap();
+        assert!(argvs(&make)[0].ends_with("make -j4 FLAGS=-I/new FLAG=42"));
     }
 
     #[test]

@@ -625,8 +625,10 @@ impl<'a> BuildEnv<'a> {
         let prepare = self.i.prepare.clone();
         self.hooks(&self.src.clone(), &prepare)?;
 
-        let steps = self.layout().steps(&self.i.engine.clone())?;
-        self.run_steps(steps)?;
+        for phase in plan::PHASES {
+            let steps = self.layout().phase(&self.i.engine, phase)?;
+            self.run_steps(steps)?;
+        }
 
         // python modules are only archived, as python_do_standard_package
         let python = self.i.engine == "python";
