@@ -9,10 +9,10 @@ use std::path::{Path, PathBuf};
 
 use crate::image::Image;
 use crate::plan::{self, Layout, Step};
-use crate::recipe::{BuildConfig, FileInfo, Instructions, Metadata, Package};
+use crate::recipe::{BuildConfig, Instructions, Metadata, Package};
 use crate::util::{self, expand, filter_conditionals, glob_match};
 use crate::vm::{HostMount, ImageMount, Output, Root, Vm};
-use crate::{fetch, info};
+use crate::{fetch, info, sources};
 
 /// Where the recipes repository is in the guest (as `common/build.sh` puts it).
 pub const GUEST_RECIPES: &str = "/root/azusa-opensource-recipes";
@@ -51,6 +51,11 @@ pub struct Settings {
     pub keep: bool,
     /// Use only cached packages and sources.
     pub offline: bool,
+    /// Require pre-recorded SHA-256 or SHA3-256 hashes for declarative
+    /// downloads and reject unexpected output package names.
+    pub strict: bool,
+    /// Explicitly mirror verified upstream and fallback downloads to S3.
+    pub upload_sources: bool,
     /// Guest CPUs (default: all of the host's).
     pub jobs: Option<usize>,
     /// Guest memory ceiling in GiB.
@@ -95,6 +100,8 @@ impl Settings {
             cache_dir,
             keep: false,
             offline: false,
+            strict: false,
+            upload_sources: false,
             jobs: None,
             mem_gb: None,
             debug: false,
@@ -887,10 +894,7 @@ impl<'a> BuildEnv<'a> {
 
     // ---- download -------------------------------------------------------
 
-    fn download(&mut self) -> Result<(), String> {
-        let cache_dir = self.settings.cache_dir.join("distfiles");
-        fs::create_dir_all(&cache_dir).map_err(|e| format!("{}: {e}", cache_dir.display()))?;
-
+    fn source_list(&self) -> Result<Vec<String>, String> {
         let mut sources = self.i.source.clone();
         for script in self.i.source_script.clone() {
             let out = self
@@ -904,24 +908,30 @@ impl<'a> BuildEnv<'a> {
             );
         }
 
-        for u in sources {
-            let u = self.expand(&u);
+        Ok(sources)
+    }
+
+    fn download(&mut self) -> Result<(), String> {
+        let cache = sources::Cache {
+            pkg: self.pkg,
+            settings: self.settings,
+            refresh: false,
+        };
+        let mut updates = Metadata::default();
+        for entry in self.source_list()? {
+            let u = self.expand(&entry);
             if let Some(git) = u.strip_prefix("git+") {
+                if self.settings.strict || self.settings.offline {
+                    return Err("git+ sources require network access and cannot be hash verified in strict mode".into());
+                }
                 self.fetch_git(git)?;
                 continue;
             }
-            let (url, fname) = if u == "pypi" || u.starts_with("pypi:") {
-                self.pypi_source(u.strip_prefix("pypi:").unwrap_or(self.pkg.name()))?
-            } else {
-                split_source(&u)
-            };
-            if fname.is_empty() || fname.contains('/') {
-                return Err(format!("{u}: can't tell the file name (use `URL -> name`)"));
-            }
-            let tgt = cache_dir.join(&fname);
-            self.fetch_source(&url, &fname, &tgt)?;
-            self.verify_source(&fname, &tgt)?;
-            self.extract(&fname, &tgt)?;
+            let (name, source) = cache.get(&u, self.var("PV"), &self.meta, &mut updates)?;
+            self.extract(&name, &source)?;
+        }
+        if !self.settings.strict {
+            self.meta = sources::commit(self.pkg, &self.meta, updates)?;
         }
         if self.src.is_empty() {
             // nothing extracted to a directory: build in the work directory
@@ -979,40 +989,6 @@ impl<'a> BuildEnv<'a> {
         Ok(())
     }
 
-    /// The source release of PyPI project `name` at `$PV`: (URL, file).
-    fn pypi_source(&self, name: &str) -> Result<(String, String), String> {
-        let pv = self.var("PV").to_string();
-        let first = name.chars().next().unwrap_or('_');
-        let fallback = |f: &str| format!("https://pypi.org/packages/source/{first}/{name}/{f}");
-        // known from metadata.toml: no need to ask
-        let normalized = name.replace(['-', '.'], "_");
-        if let Some(f) = self.meta.files.keys().find(|f| {
-            [name, normalized.as_str()].iter().any(|n| {
-                f.strip_prefix(&format!("{n}-{pv}."))
-                    .is_some_and(|ext| ["tar.gz", "zip", "tar.bz2", "tar.xz"].contains(&ext))
-            })
-        }) {
-            return Ok((fallback(f), f.clone()));
-        }
-        if self.settings.offline {
-            let f = format!("{name}-{pv}.tar.gz");
-            return Ok((fallback(&f), f));
-        }
-        let api = format!("https://pypi.org/pypi/{name}/{pv}/json");
-        info!("Looking up {name} {pv} on PyPI");
-        let body = fetch::get(&api)?.ok_or_else(|| format!("{api}: not found"))?;
-        match pypi_sdist(&body) {
-            Some(url) => {
-                let f = split_source(&url).1;
-                Ok((url, f))
-            }
-            None => {
-                let f = format!("{name}-{pv}.tar.gz");
-                Ok((fallback(&f), f))
-            }
-        }
-    }
-
     fn detect_src(&mut self) {
         let work = self.img_path(&self.workdir);
         let dirs: Vec<String> = self
@@ -1028,91 +1004,6 @@ impl<'a> BuildEnv<'a> {
             self.vars.insert("S".into(), self.src.clone());
         }
     }
-
-    fn fetch_source(&self, url: &str, fname: &str, tgt: &Path) -> Result<(), String> {
-        if tgt.exists() {
-            return Ok(());
-        }
-        if self.settings.offline {
-            return Err(format!("{fname} is not downloaded and --offline was given"));
-        }
-        let (cat, name) = (self.pkg.category(), self.pkg.name());
-        let cache_url = format!(
-            "https://pkg.azusa.jp/src/main/{cat}/{name}/{}",
-            fname.replace('+', "%2B")
-        );
-        if fetch::download(&cache_url, tgt).is_ok() {
-            return Ok(());
-        }
-        if let Err(e) = fetch::download(url, tgt) {
-            // as the scripts' download: Gentoo's mirrors may have it
-            let mirrored = fetch::gentoo_mirrors(fname)
-                .iter()
-                .any(|m| fetch::download(m, tgt).is_ok());
-            if !mirrored {
-                return Err(e);
-            }
-        }
-        // mirror the file to the source cache, when we can
-        if which("aws") {
-            let st = std::process::Command::new("aws")
-                .args(["s3", "cp"])
-                .arg(tgt)
-                .arg(format!("s3://azusa-pkg/src/main/{cat}/{name}/{fname}"))
-                .status();
-            if !st.is_ok_and(|s| s.success()) {
-                info!("Warning: failed to upload {fname} to the S3 cache");
-            }
-        }
-        Ok(())
-    }
-
-    /// Check `tgt` against `metadata.toml`, recording what's new.
-    fn verify_source(&mut self, fname: &str, tgt: &Path) -> Result<(), String> {
-        info!("Checking {fname}");
-        let size = fs::metadata(tgt).map_err(|e| e.to_string())?.len();
-        let hashes = fetch::hash_file(tgt).map_err(|e| format!("failed to compute hash: {e}"))?;
-        let mut updated = false;
-        let info = self.meta.files.entry(fname.to_string()).or_insert_with(|| {
-            updated = true;
-            FileInfo {
-                size,
-                added: Some(util::rfc3339_now()),
-                hashes: Default::default(),
-            }
-        });
-        if info.size != size {
-            return Err(format!(
-                "invalid file size for {fname}: {size}, expected {} (delete {} to download it again)",
-                info.size,
-                tgt.display()
-            ));
-        }
-        if info.added.is_none() {
-            info.added = Some(util::rfc3339_now());
-            updated = true;
-        }
-        for (name, value) in hashes {
-            match info.hashes.get(name) {
-                Some(good) if *good != value => {
-                    return Err(format!("failed checking {fname}: {name} hash value fail"));
-                }
-                Some(_) => {}
-                None => {
-                    info.hashes.insert(name.to_string(), value);
-                    updated = true;
-                }
-            }
-        }
-        if updated {
-            self.pkg
-                .save_metadata(&self.meta)
-                .map_err(|e| format!("saving metadata: {e}"))?;
-        }
-        Ok(())
-    }
-
-    // ---- patches & imports ---------------------------------------------
 
     fn apply_patches(&self) -> Result<(), String> {
         for patch in &self.i.patches {
@@ -1160,6 +1051,134 @@ impl<'a> BuildEnv<'a> {
             ));
         }
         self.sh_in("/", &script)
+    }
+}
+
+/// Explicitly replace the selected recipe's source hashes from upstream.
+/// Only a dynamic source list requires a VM. No sources are extracted and
+/// no configure, build or install commands are executed.
+pub fn refresh_hashes(repo: &Path, name: &str, settings: &Settings) -> Result<(), String> {
+    if settings.offline || settings.strict || settings.upload_sources || settings.prefer_script {
+        return Err(
+            "refresh-hashes requires an online declarative recipe without strict or upload mode"
+                .into(),
+        );
+    }
+    let pkg = Package::find(repo, name)?;
+    if !pkg.has_config() {
+        return Err("refresh-hashes requires a build.toml or build.yaml recipe".into());
+    }
+    let config = pkg.read_config()?;
+    let (vars, meta, entries) = if config
+        .instructions_for(
+            settings
+                .version
+                .as_deref()
+                .or_else(|| config.versions.as_ref()?.latest())
+                .unwrap_or(""),
+        )
+        .is_some_and(|i| !i.source_script.is_empty())
+    {
+        let mut env = BuildEnv::new(&pkg, settings, repo, config)?;
+        let result = env.init_dir().and_then(|()| {
+            env.apply_env();
+            env.source_list()
+        });
+        env.vm.cleanup(settings.keep);
+        (env.vars, env.meta, result?)
+    } else {
+        let mut def = Definition::new(&pkg, settings, config)?;
+        apply_env(&mut def.vars, &def.i.env);
+        (def.vars, def.meta, def.i.source)
+    };
+    let cache = sources::Cache {
+        pkg: &pkg,
+        settings,
+        refresh: true,
+    };
+    let mut updates = Metadata::default();
+    for entry in entries {
+        let u = expand(&entry, &vars);
+        if u.starts_with("git+") {
+            return Err("Git checkouts have no downloadable file hash".into());
+        }
+        cache.get(&u, &vars["PV"], &meta, &mut updates)?;
+    }
+    if updates.files.is_empty() {
+        return Err(format!("{name}: no downloadable sources"));
+    }
+    sources::commit(&pkg, &meta, updates)?;
+    Ok(())
+}
+
+impl sources::Cache<'_> {
+    fn get(
+        &self,
+        source: &str,
+        pv: &str,
+        meta: &Metadata,
+        updates: &mut Metadata,
+    ) -> Result<(String, PathBuf), String> {
+        let (url, name) = if source == "pypi" || source.starts_with("pypi:") {
+            self.pypi_source(
+                source.strip_prefix("pypi:").unwrap_or(self.pkg.name()),
+                pv,
+                meta,
+            )?
+        } else {
+            split_source(source)
+        };
+        if matches!(name.as_str(), "" | "." | "..") || name.contains('/') {
+            return Err(format!("{source}: invalid file name (use `URL -> name`)"));
+        }
+        if updates.files.contains_key(&name) {
+            return Err(format!(
+                "{name}: duplicate download name, use `URL -> name`"
+            ));
+        }
+        let downloaded = self.obtain(&url, &name, meta.files.get(&name))?;
+        updates.files.insert(name.clone(), downloaded.info);
+        Ok((name, downloaded.path))
+    }
+
+    /// The source release of PyPI project `name` at `$PV`: (URL, file).
+    fn pypi_source(
+        &self,
+        name: &str,
+        pv: &str,
+        meta: &Metadata,
+    ) -> Result<(String, String), String> {
+        let first = name.chars().next().unwrap_or('_');
+        let fallback = |f: &str| format!("https://pypi.org/packages/source/{first}/{name}/{f}");
+        // known from metadata.toml: no need to ask
+        let normalized = name.replace(['-', '.'], "_");
+        if !self.refresh
+            && let Some(f) = meta.files.keys().find(|f| {
+                [name, normalized.as_str()].iter().any(|n| {
+                    f.strip_prefix(&format!("{n}-{pv}."))
+                        .is_some_and(|ext| ["tar.gz", "zip", "tar.bz2", "tar.xz"].contains(&ext))
+                })
+            })
+        {
+            return Ok((fallback(f), f.clone()));
+        }
+        if self.settings.offline || self.settings.strict {
+            let f = format!("{name}-{pv}.tar.gz");
+            return Ok((fallback(&f), f));
+        }
+        let api = format!("https://pypi.org/pypi/{name}/{pv}/json");
+        info!("Looking up {name} {pv} on PyPI");
+        let body = fetch::get(&api)?.ok_or_else(|| format!("{api}: not found"))?;
+        match pypi_sdist(&body) {
+            Some(url) => {
+                let f = split_source(&url).1;
+                Ok((url, f))
+            }
+            None => {
+                let f = format!("{name}-{pv}.tar.gz");
+                Ok((fallback(&f), f))
+            }
+        }
     }
 }
 

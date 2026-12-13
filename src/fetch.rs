@@ -1,15 +1,20 @@
 //! Host-side downloads (source files, Repology) and file hashes.
 
 use std::fs::File;
-use std::io::{self, Read, Write};
-use std::path::Path;
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use sha1::Digest;
 
 use crate::info;
 
-pub const USER_AGENT: &str = "apkg-build/0.1 (https://github.com/AzusaOS/apkg-build)";
+pub const USER_AGENT: &str = concat!(
+    "apkg-build/",
+    env!("CARGO_PKG_VERSION"),
+    " (https://github.com/AzusaOS/apkg-build)"
+);
 
 fn request(url: &str) -> Result<rsurl::Request, String> {
     Ok(rsurl::Request::new("GET", url)
@@ -38,9 +43,32 @@ pub fn get(url: &str) -> Result<Option<Vec<u8>>, String> {
     Ok(Some(body))
 }
 
-/// Download `url` to `tgt`, through `tgt~` so a partial file is never left
-/// under the final name.
-pub fn download(url: &str, tgt: &Path) -> Result<(), String> {
+/// A private file beside the destination. Unverified downloads never appear
+/// at a shared cache path, even when two builds fetch the same source.
+pub(crate) struct Pending(pub PathBuf);
+
+impl Pending {
+    pub fn new(dir: &Path) -> io::Result<(Self, File)> {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        loop {
+            let n = NEXT.fetch_add(1, Ordering::Relaxed);
+            let path = dir.join(format!(".download-{}-{n}", std::process::id()));
+            match File::create_new(&path) {
+                Ok(f) => return Ok((Self(path), f)),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
+        }
+    }
+}
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+pub(crate) fn download_to(url: &str, out: &mut File) -> Result<(), String> {
     info!("Attempting to download: {url}");
     let mut r = request(url)?
         .send_reader()
@@ -48,23 +76,16 @@ pub fn download(url: &str, tgt: &Path) -> Result<(), String> {
     if r.status() != 200 {
         return Err(format!("{url}: HTTP error {}", r.status()));
     }
-    let tmp = tgt.with_file_name(format!(
-        "{}~",
-        tgt.file_name()
-            .map(|n| n.to_string_lossy())
-            .unwrap_or_default()
-    ));
-    let res = (|| -> io::Result<()> {
-        let mut out = File::create(&tmp)?;
-        io::copy(&mut r, &mut out)?;
-        out.flush()?;
-        out.sync_all()
-    })();
-    if let Err(e) = res {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(format!("{url}: {e}"));
-    }
-    std::fs::rename(&tmp, tgt).map_err(|e| format!("{}: {e}", tgt.display()))
+    io::copy(&mut r, out).map_err(|e| format!("{url}: {e}"))?;
+    out.sync_all().map_err(|e| format!("{url}: {e}"))
+}
+
+/// Download `url` and replace `tgt` only after the whole download succeeds.
+pub fn download(url: &str, tgt: &Path) -> Result<(), String> {
+    let (tmp, mut out) = Pending::new(tgt.parent().unwrap_or(Path::new(".")))
+        .map_err(|e| format!("{}: {e}", tgt.display()))?;
+    download_to(url, &mut out)?;
+    std::fs::rename(&tmp.0, tgt).map_err(|e| format!("{}: {e}", tgt.display()))
 }
 
 /// Where Gentoo's distfiles mirrors keep `fname` (in a directory named by

@@ -47,12 +47,13 @@ pub mod repo;
 pub mod repology;
 mod script;
 mod shconv;
+mod sources;
 pub mod vm;
 
 use std::path::{Path, PathBuf};
 
-pub use build::Settings;
 use build::{BuildEnv, GUEST_RECIPES};
+pub use build::{Settings, refresh_hashes};
 use recipe::{Package, Recipe};
 
 /// Build package `name` (`category/name`, or a name found in one category)
@@ -62,10 +63,16 @@ use recipe::{Package, Recipe};
 /// # Errors
 /// An unknown package or version, or a failed build, described.
 pub fn build_package(repo: &Path, name: &str, settings: &Settings) -> Result<Vec<PathBuf>, String> {
+    if settings.offline && settings.upload_sources {
+        return Err("cannot upload sources offline".into());
+    }
     let pkg = Package::find(repo, name)?;
     vm::arch_of(&settings.arch)?;
     match pkg.recipe(settings.version.as_deref(), settings.prefer_script)? {
         Recipe::Toml(cfg) => BuildEnv::new(&pkg, settings, repo, cfg)?.build(),
+        Recipe::Script(_) if settings.strict || settings.upload_sources => {
+            Err("strict verification and source uploads require a declarative recipe".into())
+        }
         Recipe::Script(s) => script::build(&pkg, &s, settings, repo),
     }
 }
