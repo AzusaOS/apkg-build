@@ -194,8 +194,8 @@ apkg-build shell --bootstrap
 
 32-bit ARM (`--arch arm`) is only available in bootstrap mode, since there are
 no Azusa arm packages yet. It runs the image's `linux/arm/v7` build as 32-bit
-programs on an aarch64 guest, under `setarch linux32`. Debian's armhf `apt`
-can't verify repository signatures under nixvm yet (KarpelesLab/nixvm#37).
+programs on an aarch64 guest, under `setarch linux32`. For now, installing the
+tools layer under that emulation is very slow (KarpelesLab/nixvm#39).
 
 ## build.toml Format
 
