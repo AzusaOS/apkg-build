@@ -104,7 +104,6 @@ jobs:
   upload:
     name: upload assets and SHA256SUMS
     needs: build
-    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v8
@@ -116,7 +115,10 @@ jobs:
       - name: Checksums
         run: |
           cd dist
-          ls apkg-build-*.tar.gz >/dev/null || { echo "::error::nothing was built"; exit 1; }
+          for arch in x86_64 aarch64 i686 armv7; do
+            file="apkg-build-$TAG-linux-$arch.tar.gz"
+            test -s "$file" || { echo "::error::missing or empty $file"; exit 1; }
+          done
           sha256sum apkg-build-*.tar.gz > SHA256SUMS
           cat SHA256SUMS
 
