@@ -517,6 +517,50 @@ impl Definition {
         }
         add_python_import(&mut i);
         validate_instructions(&i, &vars)?;
+        i.validate_outputs(settings.strict)?;
+        let mut source_vars = vars.clone();
+        apply_env(&mut source_vars, &i.env);
+        let mut names = std::collections::HashSet::new();
+        for entry in &i.source {
+            let source = expand(entry, &source_vars);
+            let name = match source.strip_prefix("git+") {
+                Some(spec) => {
+                    if !spec
+                        .rsplit_once('#')
+                        .is_some_and(|(url, rev)| !url.is_empty() && !rev.is_empty())
+                    {
+                        return Err(format!("invalid source {source:?}, expected git+URL#ref"));
+                    }
+                    if settings.strict || settings.offline {
+                        return Err("git+ sources are unavailable in strict or offline mode".into());
+                    }
+                    continue;
+                }
+                None if source == "pypi" || source.starts_with("pypi:") => {
+                    let name = source.strip_prefix("pypi:").unwrap_or(pkg.name());
+                    if name.is_empty() {
+                        return Err("empty PyPI project name".into());
+                    }
+                    pypi_filename(name, &source_vars["PV"], &meta)
+                        .unwrap_or_else(|| format!("{}-{}.tar.gz", name, source_vars["PV"]))
+                }
+                None => {
+                    let (url, name) = split_source(&source);
+                    rsurl::Request::new("GET", &url)
+                        .map_err(|e| format!("invalid source URL {url}: {e}"))?;
+                    name
+                }
+            };
+            validate_source_name(&source, &name)?;
+            if settings.strict || settings.upload_sources {
+                sources::require_hash(&name, meta.files.get(&name))?;
+            }
+            if !names.insert(name.clone()) {
+                return Err(format!(
+                    "{name}: duplicate download name, use `URL -> name`"
+                ));
+            }
+        }
         i.patches = patch_files(pkg, &i.patches)?;
         Ok(Self {
             file,
@@ -609,6 +653,7 @@ fn apply_conditionals(i: &mut Instructions, v: &HashMap<String, String>) {
         &mut i.source_script,
         &mut i.patches,
         &mut i.options,
+        &mut i.outputs,
         &mut i.arguments,
         &mut i.compile_args,
         &mut i.install_args,
@@ -686,6 +731,15 @@ impl<'a> BuildEnv<'a> {
         repo: &Path,
         config: BuildConfig,
     ) -> Result<Self, String> {
+        Self::from_definition(pkg, settings, repo, Definition::new(pkg, settings, config)?)
+    }
+
+    fn from_definition(
+        pkg: &'a Package,
+        settings: &'a Settings,
+        repo: &Path,
+        definition: Definition,
+    ) -> Result<Self, String> {
         let Definition {
             i,
             base,
@@ -693,7 +747,7 @@ impl<'a> BuildEnv<'a> {
             meta,
             file,
             ncpus,
-        } = Definition::new(pkg, settings, config)?;
+        } = definition;
         let version = vars["PV"].clone();
         let vm = settings.vm(repo, &format!("{}-{version}", vars["PKG"]))?;
         info!(
@@ -1140,28 +1194,19 @@ pub fn refresh_hashes(repo: &Path, name: &str, settings: &Settings) -> Result<()
     if !pkg.has_config() {
         return Err("refresh-hashes requires a build.toml or build.yaml recipe".into());
     }
-    let config = pkg.read_config()?;
-    let (vars, meta, entries) = if config
-        .instructions_for(
-            settings
-                .version
-                .as_deref()
-                .or_else(|| config.versions.as_ref()?.latest())
-                .unwrap_or(""),
-        )
-        .is_some_and(|i| !i.source_script.is_empty())
-    {
-        let mut env = BuildEnv::new(&pkg, settings, repo, config)?;
+    settings.target()?;
+    let mut def = Definition::new(&pkg, settings, pkg.read_config()?)?;
+    let (vars, meta, entries) = if def.i.source_script.is_empty() {
+        apply_env(&mut def.vars, &def.i.env);
+        (def.vars, def.meta, def.i.source)
+    } else {
+        let mut env = BuildEnv::from_definition(&pkg, settings, repo, def)?;
         let result = env.init_dir().and_then(|()| {
             env.apply_env();
             env.source_list()
         });
         env.vm.cleanup(settings.keep);
         (env.vars, env.meta, result?)
-    } else {
-        let mut def = Definition::new(&pkg, settings, config)?;
-        apply_env(&mut def.vars, &def.i.env);
-        (def.vars, def.meta, def.i.source)
     };
     let cache = sources::Cache {
         pkg: &pkg,
@@ -1200,9 +1245,7 @@ impl sources::Cache<'_> {
         } else {
             split_source(source)
         };
-        if matches!(name.as_str(), "" | "." | "..") || name.contains('/') {
-            return Err(format!("{source}: invalid file name (use `URL -> name`)"));
-        }
+        validate_source_name(source, &name)?;
         if updates.files.contains_key(&name) {
             return Err(format!(
                 "{name}: duplicate download name, use `URL -> name`"
@@ -1223,16 +1266,10 @@ impl sources::Cache<'_> {
         let first = name.chars().next().unwrap_or('_');
         let fallback = |f: &str| format!("https://pypi.org/packages/source/{first}/{name}/{f}");
         // known from metadata.toml: no need to ask
-        let normalized = name.replace(['-', '.'], "_");
         if !self.refresh
-            && let Some(f) = meta.files.keys().find(|f| {
-                [name, normalized.as_str()].iter().any(|n| {
-                    f.strip_prefix(&format!("{n}-{pv}."))
-                        .is_some_and(|ext| ["tar.gz", "zip", "tar.bz2", "tar.xz"].contains(&ext))
-                })
-            })
+            && let Some(f) = pypi_filename(name, pv, meta)
         {
-            return Ok((fallback(f), f.clone()));
+            return Ok((fallback(&f), f));
         }
         if self.settings.offline || self.settings.strict {
             let f = format!("{name}-{pv}.tar.gz");
@@ -1252,6 +1289,28 @@ impl sources::Cache<'_> {
             }
         }
     }
+}
+
+fn validate_source_name(source: &str, name: &str) -> Result<(), String> {
+    if matches!(name, "" | "." | "..") || name.contains('/') {
+        return Err(format!(
+            "invalid source file name in {source:?}, use URL -> name"
+        ));
+    }
+    Ok(())
+}
+
+fn pypi_filename(name: &str, pv: &str, meta: &Metadata) -> Option<String> {
+    let normalized = name.replace(['-', '.'], "_");
+    meta.files
+        .keys()
+        .find(|f| {
+            [name, normalized.as_str()].iter().any(|n| {
+                f.strip_prefix(&format!("{n}-{pv}."))
+                    .is_some_and(|ext| ["tar.gz", "zip", "tar.bz2", "tar.xz"].contains(&ext))
+            })
+        })
+        .cloned()
 }
 
 /// What python engines import, as `python_do_standard_package` does.

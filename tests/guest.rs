@@ -156,6 +156,7 @@ fn checked_bad_archive_fails_unless_extraction_is_disabled() {
 list = ["1"]
 [[build]]
 version = "*"
+outputs = ["core"]
 source = ["https://example.invalid/bad.tar.gz"]
 script = '''
 mkdir -p "$D/pkg/main/$PKG.core.$PVRF"
@@ -191,6 +192,7 @@ fn empty_builds_and_unrelated_outputs() {
 list = ["1"]
 [[build]]
 version = "*"
+outputs = ["core"]
 script = "mkdir -p $D/pkg/main"
 "#;
     f.write("fixture/demo/build.toml", recipe);

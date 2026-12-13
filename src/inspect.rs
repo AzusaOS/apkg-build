@@ -40,6 +40,11 @@ pub fn plan(repo: &Path, name: &str, settings: &Settings) -> Result<String, Stri
         ),
     ];
     match pkg.recipe(settings.version.as_deref(), settings.prefer_script)? {
+        Recipe::Script(_) if settings.strict || settings.upload_sources => {
+            return Err(
+                "strict verification and source uploads require a declarative recipe".into(),
+            );
+        }
         Recipe::Script(script) => {
             std::fs::File::open(&script.path)
                 .map_err(|e| format!("{}: {e}", script.path.display()))?;
@@ -64,6 +69,9 @@ pub fn plan(repo: &Path, name: &str, settings: &Settings) -> Result<String, Stri
 fn describe(def: &Definition, lines: &mut Vec<String>) -> Result<(), String> {
     let i = &def.i;
     lines.push(format!("Engine   {}", i.engine));
+    if !i.outputs.is_empty() {
+        lines.push(format!("Outputs  {}", i.outputs.join(" ")));
+    }
     if !i.options.is_empty() {
         lines.push(format!("Options  {}", i.options.join(" ")));
     }
@@ -73,28 +81,12 @@ fn describe(def: &Definition, lines: &mut Vec<String>) -> Result<(), String> {
     for source in &i.source {
         let source = expand(source, &vars);
         known_dir &= i.has_option("no_extract") && !source.starts_with("git+");
-        let note = if let Some(spec) = source.strip_prefix("git+") {
-            if !spec
-                .rsplit_once('#')
-                .is_some_and(|(url, rev)| !url.is_empty() && !rev.is_empty())
-            {
-                return Err(format!("invalid source {source:?}, expected git+URL#ref"));
-            }
+        let note = if source.starts_with("git+") {
             "git checkout".to_string()
         } else if source == "pypi" || source.starts_with("pypi:") {
-            if source == "pypi:" {
-                return Err("empty PyPI project name".into());
-            }
-            "PyPI lookup at build time".into()
+            "PyPI source distribution".into()
         } else {
-            let (url, name) = split_source(&source);
-            if name.is_empty() || name.contains('/') || matches!(name.as_str(), "." | "..") {
-                return Err(format!(
-                    "invalid source file name in {source:?}, use URL -> name"
-                ));
-            }
-            rsurl::Request::new("GET", &url)
-                .map_err(|e| format!("invalid source URL {url}: {e}"))?;
+            let (_, name) = split_source(&source);
             match def.meta.files.get(&name) {
                 Some(f) => format!("{name}, {} bytes, {} hashes", f.size, f.hashes.len()),
                 None => format!("{name}, no metadata"),

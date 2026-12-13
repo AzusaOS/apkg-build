@@ -25,7 +25,7 @@ pub(crate) fn require_hash(name: &str, known: Option<&FileInfo>) -> Result<(), S
         Ok(())
     } else {
         Err(format!(
-            "{name}: --strict requires a recorded SHA-256 or SHA3-256 digest"
+            "{name}: strict checks and uploads require a recorded SHA-256 or SHA3-256 digest"
         ))
     }
 }
@@ -86,7 +86,7 @@ impl Cache<'_> {
         known: Option<&FileInfo>,
         mut download: impl FnMut(&str, &mut fs::File) -> Result<(), String>,
     ) -> Result<Source, String> {
-        if self.settings.strict {
+        if self.settings.strict || self.settings.upload_sources {
             require_hash(name, known)?;
         }
         let cache = self.settings.cache_dir.join("distfiles");
