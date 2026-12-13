@@ -285,7 +285,7 @@ fi\n"
 
 /// Run `script` as root on `root` with `layer` taking the changes.
 fn run_setup(root: &DistroRoot, layer: &Image, script: &str) -> Result<(), String> {
-    let lower = root.lower.clone();
+    let lower = crate::vm::squashfs_mount(&root.lower)?;
     let upper = layer.mount("/");
     let mut argv = vec!["/bin/sh".to_string(), "-c".into(), script.into()];
     if root.linux32 {
@@ -296,11 +296,8 @@ fn run_setup(root: &DistroRoot, layer: &Image, script: &str) -> Result<(), Strin
         .no_work_dir()
         .network(Network::Host)
         .mount("/", move || {
-            let lower = nixvm::fs::FsToolMount::open_squashfs(&lower)
-                .map(|m| Box::new(m) as Box<dyn nixvm::fs::MountFs>)
-                .unwrap_or_else(|_| Box::new(nixvm::fs::TmpFs::new()));
             crate::vm::with_mount_points(Box::new(nixvm::fs::Overlay::new(
-                lower,
+                lower(),
                 Box::new(upper.clone()),
             )))
         })

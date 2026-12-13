@@ -165,6 +165,25 @@ pub fn open_db_with(
     cfg.offline = offline;
     cfg.unsigned = unsigned.map(Path::to_path_buf);
     let db = apkg::Db::open(cfg).map_err(err)?;
+    if let Some(dir) = unsigned {
+        // apkg skips unreadable images. A build explicitly requesting one
+        // must fail instead of silently using a package from the index.
+        let loaded: std::collections::HashSet<_> = db.list_unsigned().into_iter().collect();
+        let suffix = format!(".{}.squashfs", target.platform);
+        let err = |e| format!("reading {}: {e}", dir.display());
+        for entry in std::fs::read_dir(dir).map_err(err)? {
+            let path = entry.map_err(err)?.path();
+            let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if name.ends_with(&suffix) && !loaded.contains(name.trim_end_matches(".squashfs")) {
+                return Err(format!(
+                    "could not load unsigned package {}",
+                    path.display()
+                ));
+            }
+        }
+    }
     let stale = db
         .last_checked()
         .is_none_or(|t| t.elapsed().is_ok_and(|age| age > azusa::UPDATE_AFTER));
@@ -274,7 +293,7 @@ impl Vm {
         }
     }
 
-    fn builder(&self, cwd: &str, argv: Vec<String>) -> SandboxBuilder {
+    fn builder(&self, cwd: &str, argv: Vec<String>) -> Result<SandboxBuilder, String> {
         let (uid, gid) = (self.uid, self.gid);
         let upper = self.image.mount(IMAGE_ROOT);
         let pkg_main = self.image.mount(IMAGE_PKG_MAIN);
@@ -307,16 +326,12 @@ impl Vm {
                 tools,
                 unsigned,
             } => {
-                let lower = root.lower.clone();
+                let lower = squashfs_mount(&root.lower)?;
                 let tools = tools.mount("/");
                 b = b
                     .arch(root.cpu)
                     .mount("/", move || {
-                        let image: Box<dyn MountFs> = match FsToolMount::open_squashfs(&lower) {
-                            Ok(m) => Box::new(m),
-                            Err(_) => Box::new(TmpFs::new()),
-                        };
-                        let base = Overlay::new(image, Box::new(tools.clone()));
+                        let base = Overlay::new(lower(), Box::new(tools.clone()));
                         with_mount_points(Box::new(Overlay::new(
                             Box::new(base),
                             Box::new(upper.clone()),
@@ -326,13 +341,7 @@ impl Vm {
                         Box::new(pkg_main.clone()) as Box<dyn MountFs>
                     });
                 for (name, file) in unsigned {
-                    let file = file.clone();
-                    b = b.mount(format!("{}/{name}", azusa::PKG_MAIN), move || {
-                        match FsToolMount::open_squashfs(&file) {
-                            Ok(m) => Box::new(m) as Box<dyn MountFs>,
-                            Err(_) => Box::new(TmpFs::new()),
-                        }
-                    });
+                    b = b.mount(format!("{}/{name}", azusa::PKG_MAIN), squashfs_mount(file)?);
                 }
             }
         }
@@ -357,7 +366,7 @@ impl Vm {
         if let Some(m) = self.mem_bytes {
             b = b.mem_bytes(m);
         }
-        b.cwd(cwd).command(self.pid1(argv))
+        Ok(b.cwd(cwd).command(self.pid1(argv)))
     }
 
     /// PID 1's argv: nixvm's, for a root of `self.platform`'s packages.
@@ -405,7 +414,7 @@ impl Vm {
         let mut full = vec!["/usr/bin/env".to_string(), "-i".to_string()];
         full.extend(env.iter().cloned());
         full.extend(argv.iter().cloned());
-        let mut b = self.builder(cwd, full).stderr(std::io::stderr());
+        let mut b = self.builder(cwd, full)?.stderr(std::io::stderr());
         let cap = Capture::new();
         b = match out {
             Output::Inherit => b.stdout(std::io::stdout()),
@@ -437,12 +446,25 @@ impl Vm {
 
     /// Run `argv` interactively on the host's terminal; returns its exit code.
     pub fn interactive(&self, cwd: &str, argv: Vec<String>, env: &[String]) -> Result<i32, String> {
-        let mut b = self.builder(cwd, argv);
+        let mut b = self.builder(cwd, argv)?;
         for kv in env {
             b = b.env(kv.clone());
         }
         b.run().map_err(|e| format!("sandbox: {e}"))
     }
+}
+
+// nixvm accepts an infallible Fn for each mount. Prepare fallible mounts
+// before handing them to the builder. Each builder here is run exactly once.
+fn mount_once(fs: Box<dyn MountFs>) -> impl Fn() -> Box<dyn MountFs> {
+    let fs = std::sync::Mutex::new(Some(fs));
+    move || fs.lock().unwrap().take().expect("single sandbox execution")
+}
+
+pub(crate) fn squashfs_mount(path: &Path) -> Result<impl Fn() -> Box<dyn MountFs> + use<>, String> {
+    let fs = FsToolMount::open_squashfs(path)
+        .map_err(|e| format!("opening SquashFS {}: {e}", path.display()))?;
+    Ok(mount_once(Box::new(fs)))
 }
 
 fn display_cmd(argv: &[String]) -> String {
@@ -473,6 +495,16 @@ pub(crate) fn with_mount_points(mut fs: Box<dyn MountFs>) -> Box<dyn MountFs> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn malformed_squashfs_is_an_error() {
+        let file =
+            std::env::temp_dir().join(format!("apkg-invalid-{}.squashfs", std::process::id()));
+        std::fs::write(&file, b"invalid").unwrap();
+        let message = squashfs_mount(&file).err().unwrap();
+        std::fs::remove_file(&file).unwrap();
+        assert!(message.contains(&file.display().to_string()));
+    }
 
     #[test]
     fn canonical_target_names() {
