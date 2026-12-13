@@ -234,14 +234,36 @@ fn is_noop(cmd: &str) -> bool {
     matches!(cmd, "acheck" | "envcheck" | "set -e" | "true" | ":")
 }
 
+/// Translate mirror shortcuts used by older scripts to the HTTPS bases
+/// used by other recipes. Unknown schemes must stay with the script.
+fn download_url(url: &str) -> Option<String> {
+    if let Some(path) = url.strip_prefix("mirror://sourceforge/") {
+        Some(format!("https://downloads.sourceforge.net/{path}"))
+    } else if let Some(path) = url.strip_prefix("mirror://debian/") {
+        Some(format!("https://deb.debian.org/debian/{path}"))
+    } else {
+        (!url.starts_with("mirror://")).then(|| url.to_string())
+    }
+}
+
+/// The shell helper can reuse a previously downloaded file. Declarative
+/// sources require a unique metadata record per filename. Keep repeated
+/// calls in the shell instead of silently discarding either URL.
+fn repeats_download(previous: &[String], source: &str) -> bool {
+    let file = crate::build::split_source(source).1;
+    previous
+        .iter()
+        .any(|s| crate::build::split_source(s).1 == file)
+}
+
 /// A script's source download, as a `source` entry.
 fn source_entry(args: &[String]) -> Option<String> {
     if args.iter().any(|a| needs_shell(a)) {
         return None;
     }
     match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
-        ["get", url] => Some(url.to_string()),
-        ["get", url, name] => Some(format!("{url} -> {name}")),
+        ["get", url] => download_url(url),
+        ["get", url, name] => Some(format!("{} -> {name}", download_url(url)?)),
         ["fetchgit", url, rev] => Some(format!("git+{url}#{rev}")),
         ["pythondownload", "$PN", "$PV"] | ["pythondownload", "${PN}", "${PV}"] => {
             Some("pypi".into())
@@ -369,6 +391,9 @@ fn declarative(lines: &[Line]) -> Option<Instructions> {
             // downloads extract where the script is: sources only go to
             // the work directory
             if engine_done || !pre.is_empty() || !i.import.is_empty() || cwd != Cwd::Work {
+                return None;
+            }
+            if repeats_download(&i.source, &src) {
                 return None;
             }
             i.source.push(src);
@@ -762,7 +787,10 @@ fn as_script(lines: &[Line]) -> Instructions {
             {
                 continue;
             }
-            if leading && let Some(src) = source_entry(&words).filter(|s| s != "pypi") {
+            if leading
+                && let Some(src) = source_entry(&words).filter(|s| s != "pypi")
+                && !repeats_download(&i.source, &src)
+            {
                 i.source.push(src);
                 continue;
             }
@@ -850,6 +878,32 @@ mod tests {
 
     fn conv(s: &str) -> (Instructions, Kind) {
         convert(s)
+    }
+
+    #[test]
+    fn legacy_mirrors_and_reused_download_names() {
+        let (i, k) = conv(
+            "get mirror://debian/pool/d/a.tar.gz\nget mirror://sourceforge/project/b.zip b-1.zip\ncd $T\ndoconf\nmake\nmake install DESTDIR=$D\nfinalize\n",
+        );
+        assert_eq!(k, Kind::Declarative);
+        assert_eq!(
+            i.source,
+            [
+                "https://deb.debian.org/debian/pool/d/a.tar.gz",
+                "https://downloads.sourceforge.net/project/b.zip -> b-1.zip"
+            ]
+        );
+        let (i, k) = conv(
+            "get https://one/data.bin\nget https://two/other.bin data.bin\ncd $T\ndoconf\nmake\nmake install DESTDIR=$D\nfinalize\n",
+        );
+        assert_eq!(k, Kind::Script);
+        assert_eq!(i.source, ["https://one/data.bin"]);
+        assert!(i.script[0].contains("get https://two/other.bin data.bin"));
+        let (i, k) = conv(
+            "get mirror://other/a.tar.gz\ncd $T\ndoconf\nmake\nmake install DESTDIR=$D\nfinalize\n",
+        );
+        assert_eq!(k, Kind::Script);
+        assert!(i.script[0].contains("get mirror://other/a.tar.gz"));
     }
 
     #[test]

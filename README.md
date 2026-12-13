@@ -532,7 +532,9 @@ script is kept whole: its leading downloads as `source`, the rest as the
 `script` hook of engine `none`, which runs it with the same helpers and
 variables. An older version whose script converts differently gets its own
 `[[build]]` entry. Conversion keeps the newest revision for each upstream
-version. Shell operators, dynamic flags and explicit job limits can require
+version. The converter maps `mirror://debian/` and `mirror://sourceforge/`
+downloads to HTTPS. Repeated `get` calls for the same filename, unknown
+mirrors, shell operators, dynamic flags and explicit job limits can require
 a hook. Review the generated recipe and compare its packages with a
 `--script` build before switching.
 
