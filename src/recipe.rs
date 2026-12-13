@@ -4,9 +4,10 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
@@ -380,6 +381,14 @@ impl Package {
         }
     }
 
+    /// Serialize writers in this package directory. Hold the returned file
+    /// across the whole read/modify/write operation and drop it to unlock.
+    pub fn lock(&self) -> io::Result<fs::File> {
+        let dir = fs::File::open(&self.dir)?;
+        dir.lock()?;
+        Ok(dir)
+    }
+
     /// Write `meta`: to `metadata.toml`, or `metadata.yaml` for a
     /// `build.yaml` recipe.
     pub fn save_metadata(&self, meta: &Metadata) -> io::Result<()> {
@@ -444,11 +453,48 @@ pub fn strip_revision(v: &str) -> &str {
     v
 }
 
-/// Write `data` to `path` through a temporary file and a rename.
+/// A completely written temporary file next to its destination. In a
+/// migration, stage both outputs before publishing either one.
+pub(crate) struct PendingWrite {
+    path: PathBuf,
+    tmp: PathBuf,
+}
+
+impl PendingWrite {
+    pub(crate) fn new(path: &Path, data: &[u8]) -> io::Result<Self> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        loop {
+            let id = NEXT.fetch_add(1, Ordering::Relaxed);
+            let tmp = path.with_file_name(format!(".apkg-build-{}-{id}.tmp", std::process::id()));
+            let mut f = match fs::File::create_new(&tmp) {
+                Ok(f) => f,
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            };
+            let pending = Self {
+                path: path.to_owned(),
+                tmp,
+            };
+            f.write_all(data)?;
+            f.sync_all()?;
+            return Ok(pending);
+        }
+    }
+
+    pub(crate) fn commit(self) -> io::Result<()> {
+        fs::rename(&self.tmp, &self.path)
+    }
+}
+
+impl Drop for PendingWrite {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.tmp);
+    }
+}
+
+/// Write `data` to `path` through a unique temporary file and a rename.
 pub fn write_atomic(path: &Path, data: &[u8]) -> io::Result<()> {
-    let tmp = path.with_extension("tmp~");
-    fs::write(&tmp, data)?;
-    fs::rename(&tmp, path)
+    PendingWrite::new(path, data)?.commit()
 }
 
 /// Every `category/name` directory of the repo.
@@ -564,6 +610,23 @@ install -D x "$D/x"
         assert!(matches!(pkg.recipe(None, true), Ok(Recipe::Script(_))));
         assert!(matches!(pkg.recipe(None, false), Ok(Recipe::Toml(_))));
         fs::remove_dir_all(pkg.dir).unwrap();
+    }
+
+    #[test]
+    fn pending_writes_do_not_interfere() {
+        let dir = std::env::temp_dir().join(format!("apkg-pending-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let output = dir.join(METADATA_TOML);
+        let first = PendingWrite::new(&output, b"one").unwrap();
+        let second = PendingWrite::new(&output, b"two").unwrap();
+        assert!(!output.exists());
+        first.commit().unwrap();
+        assert_eq!(fs::read(&output).unwrap(), b"one");
+        second.commit().unwrap();
+        assert_eq!(fs::read(&output).unwrap(), b"two");
+        drop(PendingWrite::new(&output, b"cancel").unwrap());
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
