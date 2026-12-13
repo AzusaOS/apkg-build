@@ -9,7 +9,7 @@
 //! * [`migrate_package`]: from the former `build.yaml` / `metadata.yaml`,
 //!   losslessly.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::{fs, io};
 
@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use crate::info;
 use crate::recipe::{
     BUILD_TOML, BUILD_YAML, BuildConfig, FileInfo, Instructions, METADATA_TOML, METADATA_YAML,
-    Metadata, Package, PendingWrite, Versions, all_packages, strip_revision, write_atomic,
+    Metadata, Package, PendingWrite, Script, Versions, all_packages, strip_revision, write_atomic,
 };
 use crate::shconv::{self, Kind};
 
@@ -95,10 +95,14 @@ impl Options {
             ));
         }
         let dir = root.join(name);
-        if self.dry_run {
+        if !self.dry_run {
+            fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        } else if !dir
+            .try_exists()
+            .map_err(|e| format!("{}: {e}", dir.display()))?
+        {
             return Ok((dir, None));
         }
-        fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         let dest = dir
             .canonicalize()
             .map_err(|e| format!("{}: {e}", dir.display()))?;
@@ -106,6 +110,9 @@ impl Options {
             return Err(format!(
                 "--out-dir would overwrite the source package {name}"
             ));
+        }
+        if self.dry_run {
+            return Ok((dir, None));
         }
         let output = Package {
             dir,
@@ -138,9 +145,13 @@ fn check_output(path: &Path, text: &str, options: &Options) -> Result<(), String
     };
     if options.dry_run {
         println!("# {}\n{text}", path.display());
-        if exists {
+        if !exists {
+            info!("Would create {}", path.display());
+        } else if options.force {
+            info!("Would replace {} (--force)", path.display());
+        } else {
             info!(
-                "{} already exists (use --force to replace it)",
+                "Conflict: {} already exists (use --force to replace it)",
                 path.display()
             );
         }
@@ -151,6 +162,49 @@ fn check_output(path: &Path, text: &str, options: &Options) -> Result<(), String
         ));
     }
     Ok(())
+}
+
+/// Show which scripts would be ignored, including non-recipe helpers
+/// and older revisions of the same version. An empty selection skips all.
+fn ignored_scripts(pkg: &Package, scripts: &[Script]) -> Vec<String> {
+    let chosen: BTreeMap<_, _> = scripts
+        .iter()
+        .map(|s| (strip_revision(&s.version), &s.path))
+        .collect();
+    let mut ignored = fs::read_dir(&pkg.dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|x| x == "sh"))
+        .collect::<BTreeSet<_>>();
+    for path in chosen.values() {
+        ignored.remove(*path);
+    }
+    ignored
+        .into_iter()
+        .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+        .collect()
+}
+
+fn preview_scripts(pkg: &Package, scripts: &[Script]) {
+    let ignored = ignored_scripts(pkg, scripts);
+    if !ignored.is_empty() {
+        info!("{}: ignored scripts: {}", pkg.full_name, ignored.join(", "));
+    }
+}
+
+fn preview_conversion(pkg: &Package, scripts: &[Script]) {
+    preview_scripts(pkg, scripts);
+    for name in [METADATA_YAML, METADATA_TOML] {
+        let path = pkg.dir.join(name);
+        if path.exists() {
+            info!(
+                "Ignored {} (script conversion leaves metadata unchanged)",
+                path.display()
+            );
+        }
+    }
 }
 
 /// Write `build.toml` for a package from its shell scripts.
@@ -173,6 +227,9 @@ fn convert_scripts(pkg: &Package, options: &Options) -> Result<bool, String> {
         ));
     }
     let scripts = pkg.scripts();
+    if options.dry_run {
+        preview_conversion(pkg, &scripts);
+    }
     if scripts.is_empty() {
         return Err("no shell scripts found".into());
     }
@@ -189,9 +246,9 @@ fn convert_scripts(pkg: &Package, options: &Options) -> Result<bool, String> {
     check_output(&path, &text, options)?;
     if !options.dry_run {
         write_atomic(&path, text.as_bytes()).map_err(|e| format!("{}: {e}", path.display()))?;
-    } else if pkg.has_yaml() {
+    } else if pkg.has_yaml() && options.out_dir.is_none() {
         info!(
-            "{} uses {BUILD_YAML}, migrate it first to preserve metadata",
+            "Conflict: {} uses {BUILD_YAML}, migrate it first to preserve metadata",
             pkg.full_name
         );
     }
@@ -230,13 +287,20 @@ fn convert_batch(repo: &Path, limit: usize, mut options: Options) -> (usize, usi
     }
     let (mut converted, mut declarative, mut failed) = (0, 0, 0);
     for pkg in all_packages(repo) {
-        if pkg.has_config() {
+        if pkg.has_config() || pkg.scripts().is_empty() {
             if options.dry_run {
-                info!("Skipped {} (existing recipe)", pkg.full_name);
+                if pkg.has_config() {
+                    let file = if pkg.has_toml() {
+                        BUILD_TOML
+                    } else {
+                        BUILD_YAML
+                    };
+                    info!("Skipped {} (existing recipe {file})", pkg.full_name);
+                } else {
+                    info!("Skipped {} (no matching scripts)", pkg.full_name);
+                }
+                preview_conversion(&pkg, &[]);
             }
-            continue;
-        }
-        if pkg.scripts().is_empty() {
             continue;
         }
         match convert_scripts(&pkg, &options) {
@@ -385,6 +449,10 @@ fn yaml_words(name: &str, value: serde_yaml::Value) -> Result<serde_yaml::Value,
 /// A package's `build.yaml` recipe and its downloaded files (its `files`,
 /// and `metadata.yaml`'s, which win), as `build.toml` would hold them.
 pub fn read_yaml(pkg: &Package) -> Result<(BuildConfig, Metadata), String> {
+    read_yaml_with_preview(pkg, false)
+}
+
+fn read_yaml_with_preview(pkg: &Package, preview: bool) -> Result<(BuildConfig, Metadata), String> {
     let by = pkg.dir.join(BUILD_YAML);
     let my = pkg.dir.join(METADATA_YAML);
     let text = fs::read_to_string(&by).map_err(|e| format!("{}: {e}", by.display()))?;
@@ -397,8 +465,15 @@ pub fn read_yaml(pkg: &Package) -> Result<(BuildConfig, Metadata), String> {
         let t = fs::read_to_string(&my).map_err(|e| format!("{}: {e}", my.display()))?;
         let m: YamlMeta = serde_yaml::from_str(&t).map_err(|e| format!("{}: {e}", my.display()))?;
         // metadata.yaml wins: it's what the build kept up to date
-        meta.files
-            .extend(m.files.into_iter().map(|(k, v)| (k, v.into())));
+        for (name, file) in m.files {
+            if preview && meta.files.contains_key(&name) {
+                info!(
+                    "{}: {METADATA_YAML} overrides {BUILD_YAML} metadata for {name}",
+                    pkg.full_name
+                );
+            }
+            meta.files.insert(name, file.into());
+        }
     }
     let cfg = BuildConfig {
         versions: y.versions,
@@ -419,6 +494,47 @@ pub fn yaml_metadata(meta: &Metadata) -> Result<String, String> {
         .collect())
 }
 
+/// Differences in file records compared with the destination TOML. A
+/// replacement could drop records even if all YAML entries are preserved.
+fn metadata_changes(old: &Metadata, new: &Metadata) -> Vec<String> {
+    let mut changes = Vec::new();
+    for (name, file) in &new.files {
+        match old.files.get(name) {
+            Some(current) if current == file => {}
+            Some(_) => changes.push(format!("update {name}")),
+            None => changes.push(format!("add {name}")),
+        }
+    }
+    for name in old.files.keys() {
+        if !new.files.contains_key(name) {
+            changes.push(format!("remove {name}"));
+        }
+    }
+    changes
+}
+
+fn preview_metadata(path: &Path, proposed: &Metadata) {
+    let old = match fs::read_to_string(path) {
+        Ok(text) => toml::from_str(&text).map_err(|e| e.to_string()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Metadata::default()),
+        Err(e) => Err(e.to_string()),
+    };
+    match old {
+        Ok(old) => {
+            let changes = metadata_changes(&old, proposed);
+            if changes.is_empty() {
+                info!("{}: metadata records unchanged", path.display());
+            } else {
+                info!("{}: would {}", path.display(), changes.join(", "));
+            }
+        }
+        Err(e) => info!(
+            "Cannot compare existing metadata in {}: {e}",
+            path.display()
+        ),
+    }
+}
+
 /// Replace a package's `build.yaml` (and `metadata.yaml`) with `build.toml`
 /// and `metadata.toml`.
 pub fn migrate_package(pkg: &Package) -> Result<(), String> {
@@ -430,7 +546,7 @@ pub fn migrate_package_with(pkg: &Package, options: Options) -> Result<(), Strin
     let source_lock = pkg.lock().map_err(|e| e.to_string())?;
     let by = pkg.dir.join(BUILD_YAML);
     let my = pkg.dir.join(METADATA_YAML);
-    let (cfg, meta) = read_yaml(pkg)?;
+    let (cfg, meta) = read_yaml_with_preview(pkg, options.dry_run)?;
     let recipe = checked_toml(&cfg)?;
     let metadata = (!meta.files.is_empty() || my.exists())
         .then(|| checked_toml(&meta))
@@ -442,7 +558,23 @@ pub fn migrate_package_with(pkg: &Package, options: Options) -> Result<(), Strin
     if let Some(text) = &metadata {
         check_output(&mt, text, &options)?;
     }
-    if !options.dry_run {
+    if options.dry_run {
+        preview_scripts(pkg, &[]);
+        if metadata.is_some() {
+            preview_metadata(&mt, &meta);
+        } else if mt.exists() {
+            info!("Would keep {} unchanged", mt.display());
+        }
+        if options.out_dir.is_none() {
+            for path in [&by, &my] {
+                if path.exists() {
+                    info!("Would remove {} after successful migration", path.display());
+                }
+            }
+        } else {
+            info!("Would keep YAML originals in {}", pkg.dir.display());
+        }
+    } else {
         publish(&bt, &recipe, &mt, metadata.as_deref())
             .map_err(|e| format!("writing {}: {e}", pkg.full_name))?;
         if options.out_dir.is_none() {
@@ -507,6 +639,12 @@ pub fn migrate_all_with(repo: &Path, options: Options) -> (usize, usize) {
     let (mut ok, mut failed) = (0, 0);
     for pkg in all_packages(repo) {
         if !pkg.dir.join(BUILD_YAML).exists() {
+            if options.dry_run && pkg.dir.join(METADATA_YAML).exists() {
+                info!(
+                    "Ignored {} (no {BUILD_YAML})",
+                    pkg.dir.join(METADATA_YAML).display()
+                );
+            }
             continue;
         }
         match migrate_package_with(&pkg, options.clone()) {
@@ -616,6 +754,62 @@ build:
         dry_run: false,
         force: true,
     };
+
+    #[test]
+    fn preview_identifies_ignored_scripts_and_metadata_changes_without_writing() {
+        let (root, pkg) = fixture("details");
+        for file in ["helper.sh", "x-1.sh", "x-1-r1.sh", "x-2.sh"] {
+            fs::write(pkg.dir.join(file), "echo build\nfinalize\n").unwrap();
+        }
+        assert_eq!(
+            ignored_scripts(&pkg, &pkg.scripts()),
+            ["helper.sh", "x-1.sh"]
+        );
+        convert_package_with(&pkg, PREVIEW).unwrap();
+        assert!(!pkg.has_config());
+
+        let originals = [
+            (
+                BUILD_YAML,
+                "versions: {list: [1]}\nfiles: {a: {size: 4}, b: {size: 2}, c: {size: 3}}\n",
+            ),
+            (METADATA_YAML, "files: {a: {size: 1}}\n"),
+            (BUILD_TOML, "[versions]\nlist = ['3']\n"),
+            (
+                METADATA_TOML,
+                "[files]\nb = { size = 1 }\nc = { size = 3 }\nd = { size = 5 }\n",
+            ),
+        ];
+        for (name, text) in originals {
+            fs::write(pkg.dir.join(name), text).unwrap();
+        }
+        let (_, yaml) = read_yaml(&pkg).unwrap();
+        assert_eq!(yaml.files["a"].size, 1);
+        assert_eq!(
+            metadata_changes(&pkg.read_metadata().unwrap(), &yaml),
+            ["add a", "update b", "remove d"]
+        );
+        assert_eq!(convert_all_with(&root, PREVIEW), (0, 0));
+        assert_eq!(migrate_all_with(&root, PREVIEW), (1, 0));
+        migrate_package_with(
+            &pkg,
+            Options {
+                force: true,
+                ..PREVIEW
+            },
+        )
+        .unwrap();
+        let same = Options {
+            out_dir: Some(root.clone()),
+            ..PREVIEW
+        };
+        assert!(migrate_package_with(&pkg, same).is_err());
+        for (name, text) in originals {
+            assert_eq!(fs::read_to_string(pkg.dir.join(name)).unwrap(), text);
+        }
+        assert_eq!(fs::read_dir(&pkg.dir).unwrap().count(), 8);
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn review_tree_preserves_the_source_and_respects_preview_and_force() {
