@@ -39,6 +39,7 @@ pub mod convert;
 pub mod fetch;
 mod finalize;
 pub mod image;
+pub mod inspect;
 pub mod ownmap;
 mod plan;
 pub mod recipe;

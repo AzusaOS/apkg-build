@@ -1168,7 +1168,7 @@ const PYTHON_IMPORT: &str = "sys-libs/llvm-libunwind";
 
 /// A `source` entry as (URL, file name): `URL -> name`, or the URL's last
 /// path component.
-fn split_source(u: &str) -> (String, String) {
+pub(crate) fn split_source(u: &str) -> (String, String) {
     match u.split_once(" -> ") {
         Some((url, f)) => (url.trim().to_string(), f.trim().to_string()),
         None => {
