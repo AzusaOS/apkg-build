@@ -1,18 +1,14 @@
-//! apkg-build: build AzusaOS packages from the azusa-opensource-recipes
-//! repository, in an AzusaOS userland run by nixvm.
+//! Command line for building and maintaining AzusaOS recipes.
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use apkg_build::recipe::Package;
-use apkg_build::{Settings, convert, info, repo, repology, vm};
+use apkg_build::{Settings, convert, info, inspect, repo, repology, vm};
 use clap::{Args, Parser, Subcommand};
 
 #[derive(Parser)]
-#[command(
-    version,
-    about = "Build AzusaOS packages (.sh or build.toml recipes) in a nixvm sandbox"
-)]
+#[command(version, about = "Build AzusaOS packages in a nixvm sandbox")]
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,
@@ -22,52 +18,120 @@ struct Cli {
 enum Cmd {
     /// Update (git pull) the recipes repository.
     Update,
-    /// Build a package: `category/name`, or a name found in one category.
+    /// Build a package by category/name or unambiguous name.
     Build {
         package: String,
         #[command(flatten)]
         opts: BuildOpts,
+        /// Require recorded SHA-256 or SHA3-256 digests and declared outputs.
+        #[arg(long, conflicts_with = "script")]
+        strict: bool,
+        /// Mirror verified fallback downloads to Azusa S3 using the host aws CLI.
+        #[arg(long, conflicts_with_all = ["offline", "script"])]
+        upload_sources: bool,
     },
-    /// Open a shell in the build sandbox (in the package's recipe directory
-    /// when one is given).
+    /// Validate the selected local recipe without running a VM or fetching sources.
+    Check(InspectOpts),
+    /// Show selected rules, variables, sources and commands without running them.
+    Plan(InspectOpts),
+    /// Re-download upstream sources and replace their recorded hashes without building.
+    RefreshHashes {
+        package: String,
+        #[command(flatten)]
+        target: TargetOpts,
+    },
+    /// Open a shell in the build sandbox, optionally in a recipe directory.
     Shell {
         package: Option<String>,
         #[command(flatten)]
         opts: BuildOpts,
     },
-    /// Write build.toml from a package's .sh scripts (all packages with
-    /// scripts and no build.toml when none is given).
-    Convert { package: Option<String> },
-    /// Replace build.yaml/metadata.yaml with build.toml/metadata.toml (all
-    /// packages when none is given).
-    Migrate { package: Option<String> },
-    /// List packages with a newer upstream version (per Repology). Filters:
-    /// `category/`, `category/name` or `name`.
+    /// Generate build.toml from scripts. By default select all script-only packages.
+    Convert(ConvertOpts),
+    /// Migrate build.yaml and metadata.yaml to TOML for one or all packages.
+    Migrate(ConvertOpts),
+    /// List newer upstream versions via Repology. Filter by category/, category/name or name.
     Outdated { filters: Vec<String> },
 }
 
 #[derive(Args)]
-struct BuildOpts {
-    /// Version to build (default: the latest).
+struct ConvertOpts {
+    package: Option<String>,
+    /// Print proposed TOML and report conflicts without writing files.
+    #[arg(long)]
+    dry_run: bool,
+    /// Replace existing TOML destinations.
+    #[arg(long)]
+    force: bool,
+    /// Write review copies under DIR/category/name, leaving the source package intact.
+    #[arg(long, value_name = "DIR")]
+    out_dir: Option<PathBuf>,
+}
+
+#[derive(Args)]
+struct TargetOpts {
+    /// Select a package version (default: the latest).
     #[arg(short = 'V', long = "pkg-version", alias = "ver")]
     version: Option<String>,
-    /// Target architecture: amd64, arm64, 386, or arm (--bootstrap only).
+    /// Target architecture: amd64, arm64, 386 (AzusaOS only) or arm (bootstrap only).
     #[arg(long, default_value_t = vm::host_arch().to_string())]
     arch: String,
-    /// Build from the .sh script even if there is a build.toml.
+    /// Guest CPUs (default: all).
+    #[arg(short, long, value_parser = clap::value_parser!(usize))]
+    jobs: Option<usize>,
+    /// Use a distribution root without apkg. Use --bootstrap=IMAGE for alpine
+    /// or a registry reference. A bare --bootstrap selects Debian.
+    #[arg(long, value_name = "IMAGE", num_args = 0..=1, require_equals = true, default_missing_value = "debian")]
+    bootstrap: Option<String>,
+}
+
+impl TargetOpts {
+    fn settings(&self) -> Settings {
+        let mut s = Settings::new(&self.arch);
+        s.version.clone_from(&self.version);
+        s.jobs = self.jobs;
+        s.bootstrap.clone_from(&self.bootstrap);
+        s
+    }
+}
+
+#[derive(Args)]
+struct InspectOpts {
+    package: String,
+    #[command(flatten)]
+    target: TargetOpts,
+    /// Select the .sh script even if a declarative recipe exists.
     #[arg(long)]
     script: bool,
-    /// Keep the build's disk image afterwards (to look into what it did).
+    /// Check the declared outputs and recorded hashes of static sources.
+    #[arg(long, conflicts_with = "script")]
+    strict: bool,
+}
+
+impl InspectOpts {
+    fn settings(&self) -> Settings {
+        let mut s = self.target.settings();
+        s.prefer_script = self.script;
+        s.strict = self.strict;
+        s
+    }
+}
+
+#[derive(Args)]
+struct BuildOpts {
+    #[command(flatten)]
+    target: TargetOpts,
+    /// Require the .sh script even if a declarative recipe exists.
+    #[arg(long)]
+    script: bool,
+    /// Keep the build's disk image afterwards.
     #[arg(long)]
     keep: bool,
-    /// Use only cached packages and downloads.
+    /// Use only cached packages, bootstrap layers and sources. Disable guest networking.
     #[arg(long)]
     offline: bool,
-    /// Guest CPUs (default: all).
-    #[arg(short, long)]
-    jobs: Option<usize>,
-    /// Guest memory ceiling, in GiB.
-    #[arg(long)]
+    /// Guest memory ceiling in GiB.
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..=17179869183))]
     mem: Option<u64>,
     /// Scripts: on failure, open a shell in the sandbox (DEBUG=1).
     #[arg(long)]
@@ -75,35 +139,23 @@ struct BuildOpts {
     /// Where packages are written [env: APKG_OUT] (default /tmp/apkg).
     #[arg(long)]
     out_dir: Option<PathBuf>,
-    /// Where the builds' disk images are made [env: APKG_BUILD_DIR]
-    /// (default ~/.cache/apkg-build/build).
+    /// Where build disks are made [env: APKG_BUILD_DIR] (default ~/.cache/apkg-build/build).
     #[arg(long)]
     build_dir: Option<PathBuf>,
-    /// The most a build can write to its disk, in GiB (default 128): the
-    /// image is sparse, so it only takes what's written.
-    #[arg(long, value_name = "GIB")]
+    /// Maximum sparse build disk size in GiB (default 128).
+    #[arg(long, value_name = "GIB", value_parser = clap::value_parser!(u64).range(1..16384))]
     disk_size: Option<u64>,
-    /// Bootstrap mode: build on a distribution's root instead of AzusaOS's,
-    /// without apkg (to start a new architecture, or while apkg or a
-    /// critical package is broken). IMAGE: debian (the default), alpine, or
-    /// a registry reference. Only --unsigned packages are in /pkg/main.
-    #[arg(long, value_name = "IMAGE", num_args = 0..=1, require_equals = true, default_missing_value = "debian")]
-    bootstrap: Option<String>,
-    /// Bootstrap mode: a package of the distribution to install with the
-    /// build tools; repeatable.
+    /// Extra distribution package to install with the bootstrap tools. Repeatable.
     #[arg(long, value_name = "NAME", requires = "bootstrap")]
     bootstrap_pkg: Vec<String>,
-    /// An unsigned package the build sees in /pkg/main, over the
-    /// repository's (to build against one not released yet): a
-    /// `<name>.<os>.<arch>.squashfs` file or a directory of them; repeatable.
+    /// Unsigned .squashfs file or directory of packages to overlay in /pkg/main. Repeatable.
     #[arg(long, value_name = "PATH")]
     unsigned: Vec<PathBuf>,
 }
 
 impl BuildOpts {
     fn settings(&self) -> Settings {
-        let mut s = Settings::new(&self.arch);
-        s.version.clone_from(&self.version);
+        let mut s = self.target.settings();
         s.prefer_script = self.script;
         if let Some(d) = &self.out_dir {
             s.out_dir.clone_from(d);
@@ -116,74 +168,86 @@ impl BuildOpts {
         }
         s.keep = self.keep;
         s.offline = self.offline;
-        s.jobs = self.jobs;
         s.mem_gb = self.mem;
         s.debug = self.debug;
         s.unsigned.clone_from(&self.unsigned);
-        s.bootstrap.clone_from(&self.bootstrap);
         s.bootstrap_packages.clone_from(&self.bootstrap_pkg);
         s
     }
 }
 
-fn find(repo: &Path, name: &str) -> Result<Package, String> {
-    info!("Using repository found in {}", repo.display());
-    Package::find(repo, name)
-}
-
-fn cmd_build(repo: &Path, name: &str, opts: &BuildOpts) -> Result<(), String> {
-    info!("Using repository found in {}", repo.display());
-    let out = apkg_build::build_package(repo, name, &opts.settings())?;
-    for p in out {
-        info!("Package: {}", p.display());
+fn run_conversion(repo: &Path, opts: ConvertOpts, migrate: bool) -> Result<(), String> {
+    let options = convert::Options {
+        dry_run: opts.dry_run,
+        force: opts.force,
+        out_dir: opts.out_dir,
+    };
+    if let Some(name) = opts.package {
+        let pkg = Package::find(repo, &name)?;
+        return if migrate {
+            convert::migrate_package_with(&pkg, options)
+        } else {
+            convert::convert_package_with(&pkg, options)
+        };
     }
+    let (ok, failed) = if migrate {
+        convert::migrate_all_with(repo, options)
+    } else {
+        convert::convert_all_with(repo, options)
+    };
+    if failed != 0 {
+        return Err(format!("{ok} packages succeeded, {failed} failed"));
+    }
+    info!("Processed {ok} packages");
     Ok(())
 }
 
-fn main() -> ExitCode {
-    let cli = Cli::parse();
-    let offline = match &cli.cmd {
+fn run(cmd: Cmd) -> Result<i32, String> {
+    let local_only = match &cmd {
         Cmd::Build { opts, .. } | Cmd::Shell { opts, .. } => opts.offline,
+        Cmd::Check(_) | Cmd::Plan(_) => true,
+        Cmd::Convert(opts) | Cmd::Migrate(opts) => opts.dry_run,
         _ => false,
     };
-    let repo = match repo::ensure_with_offline(offline) {
-        Ok(p) => p,
-        Err(e) => {
-            info!("{e}");
-            return ExitCode::FAILURE;
+    let repo = repo::ensure_with_offline(local_only)?;
+    match cmd {
+        Cmd::Update => repo::update()?,
+        Cmd::Build {
+            package,
+            opts,
+            strict,
+            upload_sources,
+        } => {
+            info!("Using repository found in {}", repo.display());
+            let mut settings = opts.settings();
+            settings.strict = strict;
+            settings.upload_sources = upload_sources;
+            let out = apkg_build::build_package(&repo, &package, &settings)
+                .map_err(|e| format!("build failed: {e}"))?;
+            for path in out {
+                info!("Package: {}", path.display());
+            }
         }
-    };
-    let res: Result<i32, String> = match &cli.cmd {
-        Cmd::Update => repo::update().map(|()| 0),
-        Cmd::Build { package, opts } => cmd_build(&repo, package, opts)
-            .map(|()| 0)
-            .map_err(|e| format!("build failed: {e}")),
+        Cmd::Check(opts) => {
+            inspect::check(&repo, &opts.package, &opts.settings())?;
+            info!("{} passed local checks", opts.package);
+        }
+        Cmd::Plan(opts) => println!("{}", inspect::plan(&repo, &opts.package, &opts.settings())?),
+        Cmd::RefreshHashes { package, target } => {
+            apkg_build::refresh_hashes(&repo, &package, &target.settings())?;
+        }
         Cmd::Shell { package, opts } => {
-            apkg_build::shell(&repo, package.as_deref(), &opts.settings())
+            return apkg_build::shell(&repo, package.as_deref(), &opts.settings());
         }
-        Cmd::Convert { package: Some(p) } => find(&repo, p)
-            .and_then(|pkg| convert::convert_package(&pkg))
-            .map(|()| 0)
-            .map_err(|e| format!("conversion failed: {e}")),
-        Cmd::Convert { package: None } => {
-            convert::convert_all(&repo, 0);
-            Ok(0)
-        }
-        Cmd::Migrate { package: Some(p) } => find(&repo, p)
-            .and_then(|pkg| convert::migrate_package(&pkg))
-            .map(|()| 0),
-        Cmd::Migrate { package: None } => {
-            let (ok, failed) = convert::migrate_all(&repo);
-            info!("Migrated {ok} packages, {failed} failed");
-            Ok(i32::from(failed > 0))
-        }
-        Cmd::Outdated { filters } => {
-            repology::run(&repo, filters);
-            Ok(0)
-        }
-    };
-    match res {
-        Ok(0) => ExitCode::SUCCESS,
+        Cmd::Convert(opts) => run_conversion(&repo, opts, false)?,
+        Cmd::Migrate(opts) => run_conversion(&repo, opts, true)?,
+        Cmd::Outdated { filters } => repology::run_checked(&repo, &filters)?,
+    }
+    Ok(0)
+}
+
+fn main() -> ExitCode {
+    match run(Cli::parse().cmd) {
         Ok(code) => ExitCode::from(u8::try_from(code).unwrap_or(1)),
         Err(e) => {
             info!("{e}");

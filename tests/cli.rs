@@ -64,3 +64,145 @@ fn extra_tools_need_bootstrap() {
     assert_eq!(result.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&result.stderr).contains("--bootstrap"));
 }
+
+impl Fixture {
+    fn write(&self, name: &str, contents: impl AsRef<[u8]>) -> PathBuf {
+        let path = self.0.join("recipes/demo/pkg").join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, contents).unwrap();
+        path
+    }
+
+    fn run(&self, args: &[&str], code: i32) -> (String, String) {
+        let output = self.cli().args(args).output().unwrap();
+        let err = String::from_utf8(output.stderr).unwrap();
+        assert_eq!(output.status.code(), Some(code), "{args:?}: {err}");
+        (String::from_utf8(output.stdout).unwrap(), err)
+    }
+}
+
+#[test]
+fn local_commands_need_no_clone_and_flags_are_checked_before_setup() {
+    let f = Fixture::new();
+    for cmd in ["check", "plan", "convert", "migrate"] {
+        let mut args = vec![cmd, "demo/pkg"];
+        if matches!(cmd, "convert" | "migrate") {
+            args.push("--dry-run");
+        }
+        assert!(f.run(&args, 1).1.contains("no local recipes"));
+    }
+    for flags in [
+        ["--script", "--strict"],
+        ["--upload-sources", "--offline"],
+        ["--upload-sources", "--script"],
+        ["--disk-size", "0"],
+    ] {
+        f.run(&["build", "demo/pkg", flags[0], flags[1]], 2);
+    }
+    assert!(!f.0.join("recipes").exists());
+}
+
+#[test]
+fn check_and_plan_share_the_selected_recipe_and_strict_checks() {
+    let f = Fixture::new();
+    let recipe = r#"
+[versions]
+list = ["2", "1"]
+[[build]]
+version = "*"
+engine = "make"
+source = ["https://example.invalid/$P.tar.gz"]
+"#;
+    f.write("build.toml", recipe);
+    let args = ["check", "demo/pkg", "--strict"];
+    assert!(f.run(&args, 1).1.contains("declared outputs"));
+    f.write(
+        "build.toml",
+        format!("{recipe}outputs=['core','ARCH:amd64?dev']"),
+    );
+    assert!(f.run(&args, 1).1.contains("recorded SHA-256"));
+    assert!(
+        f.run(&["build", "--offline", "--strict", "pkg"], 1)
+            .1
+            .contains("recorded SHA-256")
+    );
+    f.write(
+        "metadata.toml",
+        format!(
+            "[files.'pkg-2.tar.gz']\nsize=9\nhashes.sha256='{}'\n",
+            "1".repeat(64)
+        ),
+    );
+    f.run(&args, 0);
+    let plan = f
+        .run(
+            &["plan", "--arch", "x86_64", "--strict", "--bootstrap", "pkg"],
+            0,
+        )
+        .0;
+    for expected in [
+        "linux.amd64",
+        "Version  2",
+        "Outputs  core dev",
+        "pkg-2.tar.gz",
+        "9 bytes",
+    ] {
+        assert!(plan.contains(expected), "{expected}: {plan}");
+    }
+    f.run(&["check", "--script", "pkg"], 1);
+    f.run(&["plan", "--bootstrap", "--arch", "i686", "pkg"], 1);
+    f.run(&["plan", "--arch", "arm", "pkg"], 1);
+    f.run(&["plan", "--bootstrap", "--arch", "arm", "pkg"], 0);
+    assert!(!f.0.join("cache").exists());
+    assert!(!f.0.join("disks").exists());
+    assert!(!f.0.join("out").exists());
+}
+
+#[test]
+fn previews_and_review_copies_keep_the_originals() {
+    let f = Fixture::new();
+    let yaml = f.write(
+        "build.yaml",
+        "versions: { list: [1.10] }\nbuild:\n  - version: 1.10\n    engine: make\n",
+    );
+    f.write("pkg-1.sh", "echo demo\n");
+    f.run(&["convert", "pkg", "--force"], 1);
+    let toml = f.write("build.toml", "# hand written\n");
+    let (preview, warnings) = f.run(&["migrate", "pkg", "--dry-run"], 0);
+    assert!(preview.contains("\"1.10\""), "{preview}");
+    assert!(warnings.contains("build.toml"));
+    f.run(&["migrate", "pkg"], 1);
+    f.run(&["convert", "pkg"], 1);
+    let out = f.0.join("review");
+    let review = out.to_str().unwrap();
+    f.run(&["migrate", "--out-dir", review, "--dry-run"], 0);
+    assert!(!out.exists());
+    f.run(&["migrate", "--out-dir", review], 0);
+    let dest = out.join("demo/pkg/build.toml");
+    assert!(fs::read_to_string(&dest).unwrap().contains("\"1.10\""));
+    f.run(&["convert", "pkg", "--out-dir", review], 1);
+    f.run(&["convert", "pkg", "--out-dir", review, "--force"], 0);
+    assert!(!fs::read_to_string(dest).unwrap().contains("\"1.10\""));
+    assert!(yaml.exists());
+    assert_eq!(fs::read_to_string(&toml).unwrap(), "# hand written\n");
+    f.run(&["migrate", "pkg", "--force"], 0);
+    assert!(fs::read_to_string(toml).unwrap().contains("\"1.10\""));
+    assert!(!yaml.exists());
+}
+
+#[test]
+fn bulk_errors_and_unsupported_hash_refresh_return_failure() {
+    let f = Fixture::new();
+    f.write("pkg-1.sh", [0xff]);
+    f.run(&["convert"], 1);
+    f.run(&["refresh-hashes", "pkg"], 1);
+    f.write("build.yaml", "unknown: key");
+    f.run(&["migrate"], 1);
+    f.write("build.toml", "[versions]\nlist=['1']\n[[build]]\nversion='*'\nsource=['git+https://example.invalid/repo#v1']");
+    assert!(
+        f.run(&["refresh-hashes", "pkg"], 1)
+            .1
+            .contains("Git checkouts")
+    );
+    assert!(!f.0.join("disks").exists());
+}
