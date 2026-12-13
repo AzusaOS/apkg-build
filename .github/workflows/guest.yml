@@ -1,0 +1,38 @@
+name: Debian guest tests
+
+# The initial image pull and tool installation depend on external services.
+# Exercise them weekly without making pull requests depend on their availability.
+on:
+  schedule:
+    - cron: '27 4 * * 3'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: guest-tests-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  guest:
+    name: Offline builds (Debian amd64)
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      # Cache Rust dependencies only. The bootstrap tool layer is a sparse
+      # 32 GiB image, shared by the tests within this job.
+      - uses: Swatinem/rust-cache@v2
+      - name: Warm the pinned Debian bootstrap and verify guest tools
+        run: |
+          APKG_RECIPES=$(mktemp -d)
+          export APKG_RECIPES
+          cargo run --locked --bin apkg-build -- shell --arch amd64 --bootstrap=debian --jobs 2 --disk-size 1 <<'GUEST'
+          set -e
+          command -v make
+          command -v mksquashfs
+          GUEST
+      - name: Run offline guest fixtures
+        run: cargo test --locked --offline --test guest -- --ignored --test-threads=1
