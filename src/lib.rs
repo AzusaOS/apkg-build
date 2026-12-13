@@ -67,7 +67,7 @@ pub fn build_package(repo: &Path, name: &str, settings: &Settings) -> Result<Vec
         return Err("cannot upload sources offline".into());
     }
     let pkg = Package::find(repo, name)?;
-    vm::arch_of(&settings.arch)?;
+    settings.target()?;
     match pkg.recipe(settings.version.as_deref(), settings.prefer_script)? {
         Recipe::Toml(cfg) => BuildEnv::new(&pkg, settings, repo, cfg)?.build(),
         Recipe::Script(_) if settings.strict || settings.upload_sources => {

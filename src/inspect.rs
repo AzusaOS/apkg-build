@@ -30,12 +30,7 @@ pub fn check(repo: &Path, name: &str, settings: &Settings) -> Result<(), String>
 /// As for [`check`].
 pub fn plan(repo: &Path, name: &str, settings: &Settings) -> Result<String, String> {
     let pkg = Package::find(repo, name)?;
-    let target = crate::vm::arch_of(&settings.arch)?;
-    match (target.platform, settings.bootstrap.is_some()) {
-        ("linux.arm", false) => return Err("arm requires --bootstrap".into()),
-        ("linux.386", true) => return Err("no bootstrap root for arch 386".into()),
-        _ => {}
-    }
+    let target = settings.target()?;
     let mut lines = vec![
         format!("Package  {}", pkg.full_name),
         format!("Target   {}", target.platform),

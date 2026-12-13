@@ -30,7 +30,7 @@ pub const IMAGE_OUT: &str = "/out";
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct Settings {
-    /// Target architecture, as Azusa names it (`amd64`, `arm64`, `386`).
+    /// Target architecture, as Azusa names it (`amd64`, `arm64`, `386`, `arm`).
     pub arch: String,
     /// Version to build; the latest when `None`.
     pub version: Option<String>,
@@ -39,7 +39,7 @@ pub struct Settings {
     /// Host directory receiving the `.squashfs` packages.
     pub out_dir: PathBuf,
     /// Host directory holding the builds' disk images, a sparse ext4 file
-    /// each (`<package>-<version>.<arch>.ext4`), removed after the build
+    /// each (`<package>-<version>.<arch>.<run>.ext4`), removed after the build
     /// unless [`Settings::keep`].
     pub build_root: PathBuf,
     /// The size of a build's disk image, in bytes: what the build can write
@@ -76,6 +76,67 @@ pub struct Settings {
     pub unsigned: Vec<PathBuf>,
 }
 
+/// Reserve a unique name even when the process id has been reused and an
+/// earlier run kept its image. Also clean up after failures during VM setup.
+struct RunPaths {
+    state: PathBuf,
+    image: PathBuf,
+    keep: bool,
+    handed_off: bool,
+}
+
+impl RunPaths {
+    fn reserve(settings: &Settings, tag: &str, arch: &str) -> Result<Self, String> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        if tag.is_empty() || tag.contains('/') {
+            return Err(format!("invalid build name: {tag:?}"));
+        }
+        let states = settings.cache_dir.join("vm");
+        for dir in [&states, &settings.build_root] {
+            fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        }
+        loop {
+            let id = NEXT.fetch_add(1, Ordering::Relaxed);
+            let name = format!("{tag}.{arch}.{}-{id}", std::process::id());
+            let state = states.join(&name);
+            let image = settings.build_root.join(format!("{name}.ext4"));
+            match fs::create_dir(&state) {
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(format!("{}: {e}", state.display())),
+                Ok(()) => {}
+            }
+            match fs::symlink_metadata(&image) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    return Ok(Self {
+                        state,
+                        image,
+                        keep: settings.keep,
+                        handed_off: false,
+                    });
+                }
+                result => {
+                    let _ = fs::remove_dir(&state);
+                    result.map_err(|e| format!("{}: {e}", image.display()))?;
+                }
+            }
+        }
+    }
+}
+
+impl Drop for RunPaths {
+    fn drop(&mut self) {
+        if !self.handed_off {
+            let _ = util::remove_all(&self.state);
+            if !self.keep {
+                let _ = fs::remove_file(&self.image);
+            } else if self.image.exists() {
+                info!("Build image kept: {}", self.image.display());
+            }
+        }
+    }
+}
+
 impl Settings {
     /// The defaults for building for `arch`: the latest version, from
     /// `build.toml` when there is one, all host CPUs;
@@ -91,7 +152,7 @@ impl Settings {
         let out_dir =
             std::env::var_os("APKG_OUT").map_or_else(|| PathBuf::from(GUEST_OUT), PathBuf::from);
         Self {
-            arch: arch.to_string(),
+            arch: crate::vm::canonical_arch(arch).unwrap_or(arch).to_string(),
             version: None,
             prefer_script: false,
             out_dir,
@@ -111,20 +172,31 @@ impl Settings {
         }
     }
 
+    pub(crate) fn target(&self) -> Result<crate::vm::Target, String> {
+        let target = crate::vm::arch_of(&self.arch)?;
+        match (target.platform, self.bootstrap.is_some()) {
+            ("linux.arm", false) => Err("arm requires --bootstrap".into()),
+            ("linux.386", true) => Err("no bootstrap root for arch 386".into()),
+            (_, false) if !self.bootstrap_packages.is_empty() => {
+                Err("--bootstrap-pkg requires --bootstrap".into())
+            }
+            _ => Ok(target),
+        }
+    }
+
     /// The sandbox for building `pkg`, its state under the cache directory.
     pub fn vm(&self, repo: &Path, pkg_tag: &str) -> Result<Vm, String> {
-        let target = crate::vm::arch_of(&self.arch)?;
-        let state = self
-            .cache_dir
-            .join("vm")
-            .join(format!("{pkg_tag}.{}", self.arch));
+        let target = self.target()?;
+        let arch = crate::vm::canonical_arch(&self.arch)?;
+        let mut run = RunPaths::reserve(self, pkg_tag, arch)?;
         let root = match &self.bootstrap {
             Some(image) => {
-                let root = crate::bootstrap::prepare(
+                let root = crate::bootstrap::prepare_with_offline(
                     &crate::bootstrap::image_ref(image),
-                    &self.arch,
+                    arch,
                     &self.bootstrap_packages,
                     &self.cache_dir,
+                    self.offline,
                 )?;
                 let tools = Image::open_read_only(&root.tools)
                     .map_err(|e| format!("{}: {e}", root.tools.display()))?;
@@ -143,13 +215,8 @@ impl Settings {
                     unsigned,
                 }
             }
-            None if target.platform == "linux.arm" => {
-                return Err(
-                    "there are no AzusaOS packages for arm yet: build with --bootstrap".into(),
-                );
-            }
             None => {
-                let unsigned = self.link_unsigned(&state.join("unsigned"), target.platform)?;
+                let unsigned = self.link_unsigned(&run.state.join("unsigned"), target.platform)?;
                 Root::Azusa(crate::vm::open_db_with(
                     target,
                     self.offline,
@@ -157,14 +224,10 @@ impl Settings {
                 )?)
             }
         };
-        for d in [&self.out_dir, &self.build_root] {
-            fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
-        }
-        let path = self
-            .build_root
-            .join(format!("{pkg_tag}.{}.ext4", self.arch));
-        let image =
-            Image::create(&path, self.disk_size).map_err(|e| format!("{}: {e}", path.display()))?;
+        fs::create_dir_all(&self.out_dir)
+            .map_err(|e| format!("{}: {e}", self.out_dir.display()))?;
+        let image = Image::create(&run.image, self.disk_size)
+            .map_err(|e| format!("{}: {e}", run.image.display()))?;
         ldconfig_stub(&image)?;
         let image_mounts = vec![
             ImageMount {
@@ -183,7 +246,15 @@ impl Settings {
             scratch: true,
         }];
         let bootstrap = matches!(root, Root::Distro { .. });
-        let mut vm = Vm::new(root, target.platform, &state, image, image_mounts, mounts)?;
+        let mut vm = Vm::new(
+            root,
+            target.platform,
+            &run.state,
+            image,
+            image_mounts,
+            mounts,
+        )?;
+        vm.set_offline(self.offline);
         if let Some(j) = self.jobs {
             vm.set_ncpus(j);
         }
@@ -197,13 +268,14 @@ impl Settings {
                 crate::bootstrap::SHIM.into(),
             ];
             let env = [
-                format!("A={}", self.arch),
-                format!("C={}", arch_info(&self.arch)?.0),
+                format!("A={arch}"),
+                format!("C={}", arch_info(arch)?.0),
                 "PATH=/usr/sbin:/usr/bin:/sbin:/bin".into(),
             ];
             vm.run("/", &argv, &env, Output::Inherit)
                 .map_err(|e| format!("bootstrap shim: {e}"))?;
         }
+        run.handed_off = true;
         Ok(vm)
     }
 
@@ -384,7 +456,7 @@ impl Definition {
             |n| n.max(1),
         );
         let os = "linux";
-        let arch = settings.arch.clone();
+        let arch = crate::vm::canonical_arch(&settings.arch)?.to_string();
         let (chost, libsuffix, bits) = arch_info(&arch)?;
         let name = pkg.name().to_string();
         let category = pkg.category().to_string();
@@ -1251,6 +1323,32 @@ pub fn which(prog: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn simultaneous_builds_and_kept_images_are_independent() {
+        let root = std::env::temp_dir().join(format!("apkg-paths-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let mut s = Settings::new("x86_64");
+        assert_eq!(s.arch, "amd64");
+        s.build_root = root.join("build");
+        s.cache_dir = root.join("cache");
+        s.keep = true;
+        let first = RunPaths::reserve(&s, "demo", &s.arch).unwrap();
+        let kept = first.image.clone();
+        fs::write(&kept, b"keep").unwrap();
+        s.keep = false;
+        let second = RunPaths::reserve(&s, "demo", &s.arch).unwrap();
+        assert_ne!(first.state, second.state);
+        assert_ne!(kept, second.image);
+        fs::write(&second.image, b"discard").unwrap();
+        drop(first);
+        assert!(second.state.is_dir());
+        drop(second);
+        assert_eq!(fs::read_dir(s.cache_dir.join("vm")).unwrap().count(), 0);
+        assert_eq!(fs::read_dir(s.build_root).unwrap().count(), 1);
+        assert_eq!(fs::read(kept).unwrap(), b"keep");
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn sources() {
