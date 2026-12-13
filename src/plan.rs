@@ -464,9 +464,22 @@ unset __apkg_env __apkg_cwd
 /// when it succeeds, its environment is written to `env_out` (NUL
 /// separated, as `env -0` prints it).
 pub fn hook_script(body: &str, env_out: &str) -> String {
-    format!(
-        "{HOOK_PRELUDE}trap '__apkg_rc=$?; if [ $__apkg_rc -eq 0 ]; then env -0 >{}; fi; exit $__apkg_rc' EXIT\n{body}\n",
+    // common/init.sh's skipsymlinks and the recipes' KEEP_LA_FILES
+    // assignments set shell variables. Carry those to Rust finalization
+    // even when they were conditional or the hook ended with "exit 0".
+    let on_exit = format!(
+        r#"__apkg_rc=$?
+if [ $__apkg_rc -eq 0 ]; then
+    if [[ -n ${{SKIPSYMLINKS:-}} ]]; then export SKIPSYMLINKS; fi
+    if [[ -n ${{KEEP_LA_FILES:-}} ]]; then export KEEP_LA_FILES; fi
+    env -0 >{}
+fi
+exit $__apkg_rc"#,
         shell_quote(env_out)
+    );
+    format!(
+        "{HOOK_PRELUDE}trap {} EXIT\n{body}\n",
+        shell_quote(&on_exit)
     )
 }
 
@@ -812,6 +825,35 @@ mod tests {
             let i = Instructions::default();
             let v = vars();
             assert!(layout(&i, &v).steps(e).is_ok(), "{e}");
+        }
+    }
+
+    #[test]
+    fn hook_exports_dynamic_finalization_flags() {
+        let script = hook_script(
+            r#"set -euo pipefail
+skipsymlinks() { SKIPSYMLINKS=true; }
+if [[ $ARCH = amd64 ]]; then skipsymlinks; fi
+KEEP_LA_FILES=$KEEP
+UNRELATED=private
+exit 0"#,
+            "/dev/stdout",
+        );
+        // Exercise only the EXIT trap. The prelude needs the guest's helpers.
+        for (arch, keep) in [("amd64", "1"), ("arm64", "")] {
+            let output = std::process::Command::new("bash")
+                .env_clear()
+                .env("ARCH", arch)
+                .env("KEEP", keep)
+                .args(["-c", script.strip_prefix(HOOK_PRELUDE).unwrap()])
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            let mut vars = HashMap::new();
+            apply_hook_env(&mut vars, &output.stdout);
+            assert_eq!(vars.contains_key("SKIPSYMLINKS"), arch == "amd64");
+            assert_eq!(vars.contains_key("KEEP_LA_FILES"), !keep.is_empty());
+            assert!(!vars.contains_key("UNRELATED"));
         }
     }
 
