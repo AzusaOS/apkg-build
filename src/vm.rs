@@ -133,6 +133,20 @@ pub fn host_arch() -> &'static str {
     canonical_arch(std::env::consts::ARCH).unwrap_or("amd64")
 }
 
+// A host daemon may fetch packages on demand, even when the guest has no
+// network. Offline builds must use the local package cache exclusively.
+fn host_packages(offline: bool, setting: Option<&str>) -> azusa::HostPkg {
+    use azusa::HostPkg;
+    if offline {
+        return HostPkg::Off;
+    }
+    match setting.map(str::to_ascii_lowercase).as_deref() {
+        Some("0" | "no" | "false" | "off") => HostPkg::Off,
+        Some("1" | "yes" | "true" | "on") => HostPkg::On,
+        _ => HostPkg::from_env(),
+    }
+}
+
 /// Open the AzusaOS package database for `target`.
 pub fn open_db(target: Target, offline: bool) -> Result<Azusa, String> {
     open_db_with(target, offline, None)
@@ -149,18 +163,26 @@ pub fn open_db_with(
     use azusa::apkg;
     apkg::set_quiet(std::env::var_os("APKG_BUILD_APKG_LOG").is_none());
     let err = |e: apkg::Error| format!("failed to open the AzusaOS package database: {e}");
+    // nixvm as a library does not read process NIXVM_* settings by default.
+    // Honor package settings without changing the process-wide VM defaults.
+    let cache = std::env::var_os("NIXVM_CACHE")
+        .filter(|dir| !dir.is_empty())
+        .map_or_else(azusa::default_cache_dir, |dir| {
+            PathBuf::from(dir).join("apkg")
+        });
     if unsigned.is_none() && target.platform == azusa::platform(target.cpu) {
         let opts = azusa::OpenOptions {
             arch: target.cpu,
             offline,
+            host_pkg: host_packages(offline, std::env::var("NIXVM_HOST_PKG").ok().as_deref()),
             ..azusa::OpenOptions::default()
         };
-        return azusa::open_with(&azusa::default_cache_dir(), &opts).map_err(err);
+        return azusa::open_with(&cache, &opts).map_err(err);
     }
     // A platform nixvm has no guest of its own for, or unsigned packages
     // (which nixvm's options don't take, nor the host's /pkg/main has):
     // the index opened as open_with does, run on `target.cpu`.
-    let mut cfg = apkg::Config::new(azusa::DATABASE, azusa::default_cache_dir());
+    let mut cfg = apkg::Config::new(azusa::DATABASE, cache);
     cfg.archos = apkg::ArchOs::parse(target.platform).expect("a valid platform");
     cfg.offline = offline;
     cfg.unsigned = unsigned.map(Path::to_path_buf);
@@ -597,6 +619,15 @@ chost_for_arch() {
         let message = squashfs_mount(&file).err().unwrap();
         std::fs::remove_file(&file).unwrap();
         assert!(message.contains(&file.display().to_string()));
+    }
+
+    #[test]
+    fn host_packages_are_off_when_offline() {
+        use azusa::HostPkg;
+        assert_eq!(host_packages(true, None), HostPkg::Off);
+        assert_eq!(host_packages(true, Some("1")), HostPkg::Off);
+        assert_eq!(host_packages(false, Some("0")), HostPkg::Off);
+        assert_eq!(host_packages(false, Some("yes")), HostPkg::On);
     }
 
     #[test]
