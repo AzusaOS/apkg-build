@@ -15,7 +15,7 @@ use std::path::Path;
 use crate::build::{BuildEnv, GUEST_OUT};
 use crate::image::{Image, Kind};
 use crate::info;
-use crate::recipe::Package;
+use crate::recipe::{Instructions, Package};
 use crate::util::{shell_quote, trim_os_arch};
 
 const PATCHELF: &str = "/pkg/main/dev-util.patchelf.core/bin/patchelf";
@@ -507,7 +507,15 @@ impl BuildEnv<'_> {
             .img()
             .read_dir(&self.d("/pkg/main"))
             .map_err(|e| format!("$D/pkg/main: {e} (did the install put anything there?)"))?;
-        select_packages(self.pkg, entries, Kind::Dir, self.settings.strict)
+        select_staged_packages(
+            self.pkg,
+            &self.i,
+            entries,
+            self.settings.strict,
+            &self.version,
+            &self.os,
+            &self.arch,
+        )
     }
 
     /// Make the `.squashfs` packages; returns their paths in the image.
@@ -618,6 +626,82 @@ impl BuildEnv<'_> {
         }
         self.vm.register_archives(&loaded)
     }
+}
+
+/// Check the complete output set before creating or loading any archives.
+/// A declaration describes subpackage IDs, so multiple Python or Perl
+/// runtime variants of the same module all satisfy one `mod` declaration.
+fn select_staged_packages(
+    pkg: &Package,
+    instructions: &Instructions,
+    entries: Vec<(String, Kind)>,
+    strict: bool,
+    version: &str,
+    os: &str,
+    arch: &str,
+) -> Result<Vec<String>, String> {
+    let packages = select_packages(pkg, entries, Kind::Dir, strict)?;
+    instructions
+        .validate_outputs(strict)
+        .map_err(|e| format!("{}: {e}", pkg.full_name))?;
+    if instructions.outputs.is_empty() {
+        return Ok(packages);
+    }
+
+    let prefix = format!("{}.{}.", pkg.category(), pkg.name());
+    let platform = format!(".{os}.{arch}");
+    let mut produced = std::collections::HashSet::new();
+    for name in &packages {
+        let Some((id, _)) = name.strip_prefix(&prefix).and_then(|s| s.split_once('.')) else {
+            return Err(format!("{}: invalid package output {name}", pkg.full_name));
+        };
+        if !instructions.outputs.iter().any(|declared| declared == id) {
+            return Err(format!(
+                "{}: undeclared package output {name}",
+                pkg.full_name
+            ));
+        }
+        if strict {
+            let full = package_name(name, os, arch);
+            let expected = format!("{prefix}{id}.{version}");
+            let valid = full
+                .strip_suffix(&platform)
+                .and_then(|bare| bare.strip_prefix(&expected))
+                .is_some_and(|rest| {
+                    rest.is_empty() || (id == "mod" && module_variant(rest, &platform))
+                });
+            if !valid {
+                return Err(format!(
+                    "{}: unexpected package output {name} (expected version {version} on {os}.{arch})",
+                    pkg.full_name
+                ));
+            }
+        }
+        produced.insert(id);
+    }
+    for id in &instructions.outputs {
+        if !produced.contains(id.as_str()) {
+            return Err(format!(
+                "{}: missing declared package output {id}",
+                pkg.full_name
+            ));
+        }
+    }
+    Ok(packages)
+}
+
+// A helper stages .mod.$PVR.py3.12 or .mod.$PVR.perl5.40, while the
+// organizer can also append a Python version to .mod.$PVRF.
+fn module_variant(rest: &str, platform: &str) -> bool {
+    let suffix = rest.strip_prefix(platform).unwrap_or(rest);
+    suffix
+        .strip_prefix(".py")
+        .or_else(|| suffix.strip_prefix(".perl"))
+        .is_some_and(|runtime| {
+            runtime
+                .split('.')
+                .all(|s| s.as_bytes().first().is_some_and(u8::is_ascii_digit))
+        })
 }
 
 /// Select this recipe's staged directories or already archived script outputs.
@@ -786,6 +870,87 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn declared_outputs_match_the_entire_emitted_set() {
+        let pkg = Package {
+            full_name: "cat/foo".into(),
+            dir: "cat/foo".into(),
+        };
+        let select = |outputs: &[&str], staged: &[&str], strict| {
+            let instructions = Instructions {
+                outputs: outputs.iter().map(|s| s.to_string()).collect(),
+                ..Instructions::default()
+            };
+            let entries = staged.iter().map(|s| (s.to_string(), Kind::Dir)).collect();
+            select_staged_packages(
+                &pkg,
+                &instructions,
+                entries,
+                strict,
+                "1.2",
+                "linux",
+                "amd64",
+            )
+        };
+        let core = "cat.foo.core.1.2.linux.amd64";
+        let doc = "cat.foo.doc.1.2";
+        assert!(
+            select(&[], &[core], true)
+                .unwrap_err()
+                .contains("requires declared outputs")
+        );
+        let unrelated = "cat.other.core.1.2";
+        assert!(
+            select(&[], &[core, unrelated], true)
+                .unwrap_err()
+                .contains("unexpected package output cat.other")
+        );
+        for strict in [true, false] {
+            assert_eq!(
+                select(&["doc", "core"], &[core, doc], strict).unwrap(),
+                [core, doc]
+            );
+            assert!(
+                select(&["core"], &[core, doc], strict)
+                    .unwrap_err()
+                    .contains("undeclared")
+            );
+            assert!(
+                select(&["core", "doc"], &[core], strict)
+                    .unwrap_err()
+                    .contains("missing declared")
+            );
+        }
+        for wrong in [
+            "cat.foo.core.1.20.linux.amd64",
+            "cat.foo.core.1.2.linux.arm",
+            "cat.foo.core.1.2.freebsd.amd64",
+            "cat.foo.core.1.2.py3.13",
+        ] {
+            assert!(
+                select(&["core"], &[wrong], true)
+                    .unwrap_err()
+                    .contains(wrong)
+            );
+        }
+        select(
+            &["mod"],
+            &[
+                "cat.foo.mod.1.2.py3.13.linux.amd64",
+                "cat.foo.mod.1.2.linux.amd64.py3.12",
+                "cat.foo.mod.1.2.perl5.40.1",
+            ],
+            true,
+        )
+        .unwrap();
+        for wrong in [
+            "cat.foo.mod.1.20.py3.13",
+            "cat.foo.mod.1.2.py3.13.linux.arm",
+        ] {
+            assert!(select(&["mod"], &[wrong], true).is_err());
+        }
     }
 
     #[test]

@@ -68,6 +68,10 @@ impl Versions {
 pub struct Instructions {
     /// Glob the version must match (`*`, `1.*`).
     pub version: String,
+    /// Exact set of subpackage names to produce (e.g. `core`, `libs`, `doc`).
+    /// Required in strict mode. An empty list otherwise leaves discovery enabled.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub outputs: Vec<String>,
     /// `KEY=value` assignments, in order (values are `$VAR`-expanded).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub env: Vec<String>,
@@ -183,6 +187,27 @@ fn one_or_many<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D:
 }
 
 impl Instructions {
+    /// Validate output declarations after applying recipe conditionals.
+    pub fn validate_outputs(&self, strict: bool) -> Result<(), String> {
+        if strict && self.outputs.is_empty() {
+            return Err(r#"strict mode requires declared outputs, e.g. outputs = ["core"]"#.into());
+        }
+        let mut seen = std::collections::HashSet::new();
+        for name in &self.outputs {
+            if name.is_empty()
+                || !name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"_+-".contains(&b))
+            {
+                return Err(format!("invalid subpackage name in outputs: {name:?}"));
+            }
+            if !seen.insert(name) {
+                return Err(format!("duplicate subpackage in outputs: {name}"));
+            }
+        }
+        Ok(())
+    }
+
     pub fn has_option(&self, opt: &str) -> bool {
         self.options.iter().any(|o| o == opt)
     }
@@ -545,6 +570,24 @@ options = ["light"]
         assert!(i.has_option("light"));
         assert!(c.instructions_for("2.0").is_none());
         assert!(toml::from_str::<BuildConfig>("bogus = 1").is_err());
+    }
+
+    #[test]
+    fn output_names_are_optional_and_round_trip() {
+        let mut i: Instructions = toml::from_str(r#"version = "*""#).unwrap();
+        assert!(!toml::to_string(&i).unwrap().contains("outputs"));
+        i.validate_outputs(false).unwrap();
+        assert!(i.validate_outputs(true).is_err());
+        i.outputs = vec!["core".into(), "doc".into()];
+        i.validate_outputs(true).unwrap();
+        assert_eq!(
+            toml::from_str::<Instructions>(&toml::to_string(&i).unwrap()).unwrap(),
+            i
+        );
+        for invalid in ["core", "core.1", "", "any/name", "*"] {
+            i.outputs[1] = invalid.into();
+            assert!(i.validate_outputs(false).is_err(), "{invalid}");
+        }
     }
 
     #[test]
