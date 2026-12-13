@@ -7,6 +7,45 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0](https://github.com/AzusaOS/apkg-build/compare/v0.3.0...v0.4.0) - 2026-12-13
+
+### Other
+
+- Translate legacy Debian and SourceForge mirrors and retain repeated shell downloads
+- Document inspection, source verification, migration safeguards, guest support and integration tests
+- Permit explicit no-output jobs and test offline CLI status and strict output requirements
+- Expose check, plan, strict builds, hash refresh and conversion previews with meaningful exit status
+- Validate source declarations and output sets before starting builds and share selection with refresh
+- Show ignored scripts, conflicting outputs and metadata differences during dry runs
+- Check declared subpackage sets and verify strict output versions and target platforms
+- Isolate concurrent VM runs and apply offline and architecture settings across roots
+- Compare numeric recipe revisions separately from upstream letter suffixes
+- Allow conversion and migration review copies in a separate output tree
+- Map shell finalization flags to TOML options and defer conditional flags to hooks
+- Keep shell operators and explicit Make job limits in hooks and strip real comments from arguments
+- Exercise offline guest builds, conversion and package aliases in Debian fixtures
+- Preserve dynamic skipsymlinks and libtool settings on hook exit
+- Honor Azusa cache and host package settings, avoid host fetches offline
+- Clean failed tools layers and test concurrent and interrupted package exports
+- Support 32-bit ARM with legacy architecture helpers in the guest overlay
+- Honor SKIPSYMLINKS and KEEP_LA_FILES in the evaluated build environment
+- Resolve unsigned version prefixes naturally and refresh package links when loading archives
+- Report invalid unsigned and root filesystems before executing guest commands
+- Enforce offline bootstrap and guest networking, normalize architecture names
+- Validate staged outputs for script and TOML builds, split docs and fonts
+- Verify downloads before caching, merge hash records under lock and require explicit source uploads
+- Preview conversions, protect existing recipes and publish checked metadata before switching formats
+- Expose offline recipe checks and previews of the selected build plan
+- Preserve YAML version spellings and read legacy make recipes without losing flags
+- Distinguish unknown upstream status from current and cache successful fallbacks
+- Resolve recipe rules, YAML timestamps and patch globs before starting the guest
+- Expand engine commands and generated CMake rules after pre-hooks run
+- Coordinate recipe writes with a package lock and independently staged files
+- Order prereleases before releases, pick the latest listed version and honor --script strictly
+- Keep the install target when make or ninja options take operands
+- Export SquashFS files atomically and skip in-place daemon copies
+- Fail failed extractions and empty builds, honor offline checkout and clarify bootstrap flags
+
 ## [0.3.0](https://github.com/AzusaOS/apkg-build/compare/v0.2.2...v0.3.0) - 2026-12-13
 
 ### Other
