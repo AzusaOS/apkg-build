@@ -1013,6 +1013,26 @@ mod tests {
     }
 
     #[test]
+    fn concurrent_exports_only_publish_complete_files() {
+        use std::fs;
+        let dir = std::env::temp_dir().join(format!("apkg-export-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let dest = dir.join("package.squashfs");
+        std::thread::scope(|scope| {
+            for n in 0..4 {
+                let path = &dest;
+                scope.spawn(move || copy_atomic(&mut vec![n; 65536].as_slice(), path).unwrap());
+            }
+        });
+        let data = fs::read(&dest).unwrap();
+        assert_eq!(data.len(), 65536);
+        assert!(data.iter().all(|&n| n == data[0]));
+
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn posix_semantics_through_a_mount() {
         let (img, path) = img("posix");
         img.mkdir_all("/build", 0o755).unwrap();
@@ -1070,8 +1090,9 @@ mod tests {
         std::fs::create_dir(&dir).unwrap();
         let dest = dir.join("pkg.squashfs");
         std::fs::write(&dest, "old").unwrap();
-        let mut unreadable = std::fs::File::open(&dir).unwrap();
-        assert!(copy_atomic(&mut unreadable, &dest).is_err());
+        let unreadable = std::fs::File::open(&dir).unwrap();
+        let mut interrupted = b"partial".as_slice().chain(unreadable);
+        assert!(copy_atomic(&mut interrupted, &dest).is_err());
         assert_eq!(std::fs::read(&dest).unwrap(), b"old");
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
         std::fs::remove_dir_all(dir).unwrap();

@@ -245,16 +245,18 @@ pub fn prepare_with_offline(
     let tmp = root
         .tools
         .with_extension(format!("tmp{}-{n}", std::process::id()));
-    let layer = Image::create(&tmp, 32 << 30).map_err(|e| format!("{}: {e}", tmp.display()))?;
-    let script = install_script(&packages);
-    let res = run_setup(&root, &layer, &script);
-    let res = res.and_then(|()| layer.flush().map_err(|e| format!("{}: {e}", tmp.display())));
-    drop(layer);
-    if let Err(e) = res {
+    let install = || {
+        let err = |e| format!("{}: {e}", tmp.display());
+        let layer = Image::create(&tmp, 32 << 30).map_err(err)?;
+        run_setup(&root, &layer, &install_script(&packages))?;
+        layer.flush().map_err(err)?;
+        drop(layer);
+        std::fs::rename(&tmp, &root.tools).map_err(|e| format!("{}: {e}", root.tools.display()))
+    };
+    if let Err(e) = install() {
         let _ = std::fs::remove_file(&tmp);
         return Err(format!("installing the build tools: {e}"));
     }
-    std::fs::rename(&tmp, &root.tools).map_err(|e| format!("{}: {e}", root.tools.display()))?;
     Ok(root)
 }
 
