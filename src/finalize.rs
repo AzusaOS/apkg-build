@@ -624,7 +624,7 @@ pub fn publish_unsigned(squash: &Path) {
     if fs::metadata("/proc/self").is_ok_and(|m| m.uid() == 0)
         && dir.is_dir()
         && let Some(name) = squash.file_name()
-        && let Err(e) = fs::copy(squash, dir.join(name))
+        && let Err(e) = publish_to(squash, &dir.join(name))
     {
         info!(
             "failed to copy {} to {}: {e}",
@@ -632,6 +632,17 @@ pub fn publish_unsigned(squash: &Path) {
             dir.display()
         );
     }
+}
+
+/// A root build may be writing directly to the daemon's directory.
+fn publish_to(src: &Path, dest: &Path) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let mut file = fs::File::open(src)?;
+    let source = file.metadata()?;
+    if fs::metadata(dest).is_ok_and(|m| (m.dev(), m.ino()) == (source.dev(), source.ino())) {
+        return Ok(());
+    }
+    crate::image::copy_atomic(&mut file, dest)
 }
 
 /// Move everything in `src` into `dst` (image paths), merging directories
@@ -671,6 +682,25 @@ mod tests {
         assert!(interp.is_some_and(|i| i.contains("ld-")), "{exe:?}");
         let txt = b"#!/bin/sh\necho not an elf, but long enough to have a header....\n";
         assert_eq!(of(txt.to_vec()), None);
+    }
+
+    #[test]
+    fn publishing_in_place_preserves_the_package() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = std::env::temp_dir().join(format!("apkg-publish-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let src = dir.join("package.squashfs");
+        let link = dir.join("other.squashfs");
+        fs::write(&src, b"package").unwrap();
+        fs::hard_link(&src, &link).unwrap();
+        publish_to(&src, &src).unwrap();
+        publish_to(&src, &link).unwrap();
+        assert_eq!(fs::read(&src).unwrap(), b"package");
+        assert_eq!(fs::metadata(&link).unwrap().nlink(), 2);
+        let dest = dir.join("copy.squashfs");
+        publish_to(&src, &dest).unwrap();
+        assert_eq!(fs::read(dest).unwrap(), b"package");
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

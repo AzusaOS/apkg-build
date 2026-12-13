@@ -13,6 +13,7 @@
 use std::fmt;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -319,11 +320,7 @@ impl Image {
         let mut g = self.lock();
         let Inner { fs, dev, .. } = &mut *g;
         let mut r = fs.read_file(dev, Path::new(&norm(p))).map_err(to_io)?;
-        let tmp = host.with_extension("part");
-        let mut f = std::fs::File::create(&tmp)?;
-        io::copy(&mut r, &mut f)?;
-        f.sync_all()?;
-        std::fs::rename(&tmp, host)
+        copy_atomic(&mut r, host)
     }
 
     /// Make directory `p` and its missing parents.
@@ -433,6 +430,31 @@ impl Image {
             Kind::Other => Ok(()),
         }
     }
+}
+
+/// Copy into a private file beside the destination so concurrent exports
+/// only replace one another once all the data has been written.
+pub(crate) fn copy_atomic(src: &mut impl Read, dest: &Path) -> io::Result<()> {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let (tmp, mut file) = loop {
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let tmp = dest.with_file_name(format!(".apkg-{}-{n}.part", std::process::id()));
+        match std::fs::File::create_new(&tmp) {
+            Ok(file) => break (tmp, file),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    };
+    let result = (|| {
+        io::copy(src, &mut file)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&tmp, dest)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(tmp);
+    }
+    result
 }
 
 impl Drop for Inner {
@@ -1040,6 +1062,19 @@ mod tests {
         assert!(!img.exists("/build/d"));
         drop(img);
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn failed_export_preserves_old_file() {
+        let dir = std::env::temp_dir().join(format!("apkg-atomic-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let dest = dir.join("pkg.squashfs");
+        std::fs::write(&dest, "old").unwrap();
+        let mut unreadable = std::fs::File::open(&dir).unwrap();
+        assert!(copy_atomic(&mut unreadable, &dest).is_err());
+        assert_eq!(std::fs::read(&dest).unwrap(), b"old");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
