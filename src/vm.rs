@@ -113,8 +113,8 @@ pub fn canonical_arch(name: &str) -> Result<&'static str, String> {
     }
 }
 
-/// The target of an Azusa arch name. i386 runs as i386 programs in an
-/// x86-64 guest (nixvm's ia32 compat layer); 32-bit ARM has no nixvm guest.
+/// The target of an Azusa arch name. The 32-bit targets use a compatible
+/// 64-bit guest CPU, x86-64 for i386 and AArch64 for ARMv7.
 pub fn arch_of(name: &str) -> Result<Target, String> {
     let (cpu, platform) = match canonical_arch(name)? {
         "amd64" => (Arch::X86_64, "linux.amd64"),

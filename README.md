@@ -4,61 +4,59 @@ A package build system for [Azusa OS](https://github.com/AzusaOS). It builds
 software from the [azusa-opensource-recipes](https://github.com/AzusaOS/azusa-opensource-recipes)
 repository into SquashFS packages for the Azusa package manager.
 
-Builds run in an AzusaOS userland provided by [nixvm](https://crates.io/crates/nixvm):
-a VM-style sandbox that runs real Linux binaries by emulating Linux syscalls
-(KVM-accelerated on x86-64 Linux, a software CPU elsewhere). There is no QEMU,
-no guest kernel, no root, and no prebuilt image: the root is assembled from
-signed Azusa packages, fetched on demand.
+Builds run in [nixvm](https://crates.io/crates/nixvm). It emulates Linux
+syscalls and runs guest binaries with KVM on supported x86-64 Linux hosts or
+a software CPU elsewhere. The default root comes from signed Azusa packages
+fetched on demand. No guest kernel, container runtime or root access is
+required.
+
+> **Version note** — This README tracks `master`. The `check`, `plan` and
+> `refresh-hashes` commands, strict mode, explicit source uploads, conversion
+> previews, output declarations, `--allow-empty` and the offline changes
+> are newer than v0.3.0. Install from this checkout to use them.
 
 ## Features
 
-- **Two recipe kinds**: `.sh` build scripts, run as they are, and declarative
-  `build.toml` recipes
-- **Build engines** for `build.toml`: autoconf, CMake, Meson, make, Python,
-  Perl, waf, or custom shell hooks (with the scripts' helpers), detected
-  automatically when not given
-- **Sandboxed**: every command runs in nixvm, against the signed package tree
-  at `/pkg/main`; the host is only touched through the build, output and
-  cache directories
-- **Cross-architecture**: amd64, arm64 and 386 guests (`--arch`), and 32-bit ARM in bootstrap mode
-- **Bootstrap mode**: build on a Debian (or other) root without apkg, for new architectures or when Azusa itself is broken
-- **Reproducible builds**: `SOURCE_DATE_EPOCH` from the recipe's last commit,
-  deterministic archives, root-owned packages
-- **Checked downloads**: sizes and SHA-1/SHA-256/SHA3-256 kept in
-  `metadata.toml`; sources come from the Azusa source cache first
-- **Automatic organization** into core, libs, dev, doc, fonts and module
-  sub-packages
+- Build shell scripts, declarative `build.toml` recipes and legacy YAML recipes.
+- Use autoconf, CMake, Meson, Make, Python, Perl, waf or shell hooks.
+- Inspect the selected build, review conversions and verify source digests.
+- Target amd64, arm64 and 386 on AzusaOS. Bootstrap on a distribution root
+  for amd64, arm64 or 32-bit ARM.
+- Produce root-owned SquashFS packages split into core, libs, dev, doc,
+  fonts and modules, using `SOURCE_DATE_EPOCH` from the selected recipe.
 
 ## Installation
 
-Each [release](https://github.com/AzusaOS/apkg-build/releases) carries static,
-libc-free binaries for x86-64, aarch64, i686 and armv7 Linux (built with
-[fullrust](https://github.com/KarpelesLab/fullrust)): they need nothing but a
-Linux kernel.
+[Releases](https://github.com/AzusaOS/apkg-build/releases) carry static,
+libc-free [fullrust](https://github.com/KarpelesLab/fullrust) binaries for
+x86-64, aarch64, i686 and armv7 Linux. Download the archive for your host.
+Git on the host is needed for cloning, updating and reading commit times.
+You can also point `APKG_RECIPES` at a local tree without Git. In that case
+the builder falls back to file modification times.
 
 ```bash
-v=v0.1.0  # the release to install
-curl -L "https://github.com/AzusaOS/apkg-build/releases/download/$v/apkg-build-$v-linux-x86_64.tar.gz" | tar xz
+v=v0.3.0  # the release to install
+curl -fL "https://github.com/AzusaOS/apkg-build/releases/download/$v/apkg-build-$v-linux-x86_64.tar.gz" | tar xz
 ./apkg-build --version
 ```
 
-Or from source, with Rust 1.95 or newer:
+Source installations require Rust 1.95 or newer.
 
 ```bash
-cargo install apkg-build
-# or, from a checkout: cargo install --path .
+cargo install --locked apkg-build
+# To use the code in this checkout
+cargo install --locked --path .
 ```
 
-Build in release mode for real use: the whole syscall layer is in-process, and
-an unoptimized build is several times slower.
+Use release mode for real builds. Unoptimized syscall emulation can be
+several times slower.
 
 ### As a library
 
-The crate is also a library: the command line is its `cli` feature (on by
-default, the only user of clap).
+Disable the default `cli` feature to use the builder without clap.
 
 ```toml
-apkg-build = { version = "0.1", default-features = false }
+apkg-build = { version = "0.3", default-features = false }
 ```
 
 ```rust
@@ -71,13 +69,17 @@ let packages = build_package(&recipes, "sys-libs/zlib", &settings)?;
 ```
 
 See [docs.rs](https://docs.rs/apkg-build) for the modules (recipes, the
-sandbox, conversion, Repology).
+sandbox, conversion, Repology). On `master`, `inspect::check` and
+`inspect::plan` take the same repository, name and settings as `build_package`.
+Use `repo::ensure_with_offline(true)` when locating a checkout for an offline
+build. `Settings::offline` controls the build itself.
 
 ## Releases
 
 [release-plz](https://release-plz.dev) keeps a release PR open on `master`
-with the next version and its changelog; merging it publishes the crate to
-crates.io, tags the release and attaches the binaries
+with the next version and its changelog. Merging it publishes the crate to
+crates.io, tags the release and attaches binaries and `SHA256SUMS` after
+all four archives are present
 (`.github/workflows/release-binaries.yml`).
 
 ## Usage
@@ -86,16 +88,37 @@ crates.io, tags the release and attaches the binaries
 apkg-build update                         # git pull the recipes repository
 apkg-build build zlib                     # by name...
 apkg-build build sys-libs/zlib            # ...or category/name
-apkg-build build -V 1.2.13 sys-libs/zlib  # a specific version
+apkg-build build -V 1.3.1 sys-libs/zlib  # a specific version
 apkg-build build --arch arm64 sys-libs/zlib
 apkg-build build --script sys-libs/zlib   # use the .sh even if there's a build.toml
 apkg-build shell sys-libs/zlib            # interactive shell in the build sandbox
 apkg-build outdated sys-libs/ jq          # compare with upstream (Repology)
-apkg-build convert sys-apps/sed           # draft a build.toml from the .sh scripts
-apkg-build migrate                        # build.yaml/metadata.yaml -> TOML, every package
+apkg-build check sys-libs/zlib
+apkg-build plan --arch arm64 sys-libs/zlib
+apkg-build convert --dry-run sys-apps/sed
+apkg-build migrate --out-dir ./review     # write review copies for all YAML packages
 ```
 
-Build options:
+### Inspect a recipe locally
+
+`check` and `plan` use an existing checkout. Neither starts a VM, runs recipe
+scripts, downloads sources or writes files. Both accept `-V`, `--arch`,
+`--bootstrap[=IMAGE]`, `-j`, `--script` and `--strict`.
+
+`check` validates the selected version, build rule, engine, options, metadata,
+environment assignments, static source names and patch paths. `plan` also
+prints the selected variables, sources, patches, imports, hooks and engine
+commands. It leaves extraction-dependent paths symbolic. Scripts receive
+selection and readability checks only. Auto-detection, dynamic sources, hook
+effects and actual archive contents require a build.
+
+Invalid arguments exit with status 2. A failed command exits with status 1.
+Bulk conversion reports failures even when other packages succeed. `outdated`
+reports unknown upstream versions separately and fails on query errors.
+It caches Repology results for 24 hours in the checkout's `.repology_cache.json`.
+An interactive shell returns the guest's exit status.
+
+### Build options
 
 | Option | Description |
 |--------|-------------|
@@ -103,7 +126,10 @@ Build options:
 | `--arch` | `amd64`, `arm64`, `386`, or `arm` with `--bootstrap` (default: the host's) |
 | `--script` | Build from the `.sh` script even when there is a `build.toml` |
 | `--keep` | Keep the build's disk image afterwards, failed or not (its path is printed) |
-| `--offline` | Use only cached packages and downloads |
+| `--offline` | Require local inputs and restrict the guest to loopback |
+| `--allow-empty` | Allow an intentional job with no packages. Incompatible with strict mode |
+| `--strict` | Require strong source hashes and declared subpackages for a declarative build |
+| `--upload-sources` | Mirror verified fallback downloads to Azusa S3 using the host AWS CLI |
 | `-j`, `--jobs` | Guest CPUs (default: all) |
 | `--mem` | Guest memory ceiling in GiB |
 | `--debug` | Scripts: open a shell in the sandbox when the build fails (`DEBUG=1`) |
@@ -111,16 +137,20 @@ Build options:
 | `--build-dir` | Where the builds' disk images go (`$APKG_BUILD_DIR`, default `~/.cache/apkg-build/build`) |
 | `--disk-size GIB` | The most a build can write (default 128): the image is sparse, so it takes only what's written |
 | `--bootstrap[=IMAGE]` | Build on a distribution's root instead of AzusaOS's, without apkg (see [Bootstrap Mode](#bootstrap-mode)); `IMAGE` is `debian` (the default), `alpine` or a registry reference |
-| `--bootstrap-pkg NAME` | Bootstrap mode: one more of the distribution's packages to install with the build tools; repeatable |
+| `--bootstrap-pkg NAME` | Install an extra distribution package with the tools. Requires `--bootstrap` and can be repeated |
 | `--unsigned PATH` | An unsigned package (`<name>.<os>.<arch>.squashfs`) or a directory of them, served in `/pkg/main` over the repository's, to build against packages not released yet; repeatable |
 
-Running as root also copies packages to `/var/lib/apkg/unsigned/`, for a local
-apkg daemon to load.
+When running as root with an existing `/var/lib/apkg/unsigned/`, the builder
+also publishes a copy there for the local daemon. Publication is best effort.
+An identical source and destination file is left in place.
 
 ## Recipe Repository
 
 The repository is used from `$APKG_RECIPES`, `~/apkg-recipes` or
 `~/projects/apkg-recipes`, and otherwise cloned to `~/.cache/apkg-recipes`.
+`XDG_CACHE_HOME` overrides `~/.cache` for both checkout and build caches.
+Online builds can clone a missing checkout. Run `apkg-build update` to
+explicitly clone or update it.
 
 Each package is a directory:
 
@@ -133,16 +163,23 @@ category/package-name/
 └── files/           # patches and other files
 ```
 
-When a package has both, `build.toml` is used unless `--script` is given.
+Selection prefers `build.toml`, then `build.yaml`, then a script.
+`--script` requires a matching script. The default declarative version is
+the greatest entry in `versions.list`, falling back to `versions.stable`
+when the list is empty. Pre-releases such as `1.0-rc1` sort before `1.0`,
+and `1.0-r2` sorts before `1.0-r10`. `outdated` prefers `stable` when set.
+`-V` can select an unlisted version if a `[[build]]` rule matches. The
+first matching rule wins and a missing rule is an error.
 
 ## The Build Sandbox
 
-Each build gets a fresh nixvm sandbox and its own disk: an ext4 filesystem in
-a sparse image file (`<package>-<version>.<arch>.ext4` in the build directory),
-made with [fstool](https://crates.io/crates/fstool). Everything the build
-writes goes to that disk, never to a host directory; the packages are copied
-out of it at the end, and the image is removed (`--keep` keeps it, to mount or
-open with fstool).
+Each build gets a separate VM state directory and a sparse ext4 disk
+(`<package>-<version>.<arch>.<run>.ext4`) made with
+[fstool](https://crates.io/crates/fstool). `--keep` retains that disk on
+success or failure and reports its path. Later builds use fresh paths.
+The host downloads sources, maintains recipe metadata and exports completed
+archives by atomic replacement. The guest sees a temporary overlay of the
+recipe checkout.
 
 | Guest path | What it is |
 |------------|------------|
@@ -152,18 +189,31 @@ open with fstool).
 | `/tmp/apkg` | Where packages are written, on the build's disk (copied to `--out-dir` after) |
 | `/root/azusa-opensource-recipes` | The recipes repository, read from the host (changes made there are discarded) |
 
-On its disk the build is root, as on a real machine: files keep the owners and
-modes it gives them, and the host user's permissions don't come into it. The
-guest has network access; `/build/bin` (first in `PATH`) holds a no-op
-`ldconfig`, as installs that run one would otherwise walk every package's
-libraries.
+Within its image the guest is root. Files keep their guest owners and modes.
+`/build/bin` leads `PATH` and provides a no-op `ldconfig` so an install step
+cannot trigger an expensive scan of every package's library directories.
+Use `NIXVM_CACHE` to relocate the Azusa cache to `$NIXVM_CACHE/apkg`.
+
+### Offline builds
+
+Prepare the checkout, packages, source files and any bootstrap tools online
+first. Run the same build with `--offline` to reuse them. The builder limits
+guest networking to loopback, skips host daemon lookups and refuses missing inputs.
+An offline shell follows the same network rules. Script downloads and Git
+checkouts that need a network connection cannot work offline.
+
+For bootstrap, use the same image, target and list of `--bootstrap-pkg`
+values when warming the cache. A floating registry tag must previously have
+been resolved online. Prefer a digest when repeatability matters.
 
 ## Bootstrap Mode
 
 `--bootstrap` builds without AzusaOS's package tree: to start a new
 architecture, or to rebuild a critical package while apkg or the package is
 broken. The build runs on a stock distribution root pulled from a container
-registry, Debian 13 by default (glibc, as Azusa is), pinned by digest:
+registry. The default is Debian 13 pinned by digest. The bare flag may
+come before or after the package name. Specify other images with an equals
+sign, for example `--bootstrap=alpine` or `--bootstrap=debian:13`.
 
 ```bash
 apkg-build build sys-libs/zlib --bootstrap
@@ -179,8 +229,11 @@ apkg-build shell --bootstrap
   image is in `~/.cache/apkg-build/images`.
 - **`/pkg/main`** holds only the `--unsigned` packages, each mounted read-only
   under its name and apkg's version-less names (`sys-libs.zlib.libs`,
-  `sys-libs.zlib.libs.linux.amd64`). That's how a package built in bootstrap
-  mode feeds the next build: pass the output directory as `--unsigned`.
+  `sys-libs.zlib.libs.linux.amd64`). Version prefixes select the newest
+  matching version, so `1.10` takes precedence over `1.9`. Repeated filenames
+  are errors and packages for other platforms are skipped. Pass an earlier
+  build's output directory as `--unsigned` to make it available. These local
+  packages carry no signature verification.
 - **Shim.** Recipes and the build steps expect some Azusa paths. Bootstrap mode
   points them at the distribution's files when no unsigned package provides
   them: `azusa.symlinks.core` (its pkg-config files, unsigned packages' first,
@@ -205,7 +258,8 @@ list = ["1.0.0", "1.1.0", "1.2.0"]
 stable = "1.2.0"
 
 [[build]]
-version = "1.*"                 # glob; the first matching entry is used
+version = "1.*"                 # the first matching glob wins
+# outputs = ["core", "libs", "dev", "doc"]  # declare the actual set for this rule
 source = [
   "https://example.com/pkg-${PV}.tar.gz",
   "https://example.com/extra.zip -> extra.zip",   # save under another name
@@ -243,41 +297,81 @@ archive_load = false
 post_load = []
 ```
 
-Steps, in order: download and extract the sources, apply `patches`, import,
-apply `env`, run `prepare`, run the engine (with its hooks), then fixelf,
-organize and archive (see `options`).
+The builder downloads and extracts sources, applies patches, imports
+dependencies, applies `env`, runs `prepare`, runs the engine with its hooks,
+then fixes ELF interpreters, organizes files and archives the result.
+`env` is also evaluated before downloading so the source URLs can use it.
 
 ### Sources
 
-Each `source` entry is downloaded (from the Azusa source cache first),
-checked against `metadata.toml` and extracted into `$WORKDIR`; `$S` is the
-first directory extracted. Besides URLs:
+Downloads go into `$WORKDIR`. `$S` defaults to the first directory extracted
+or to `$WORKDIR` when there is none. A failed extraction fails the build.
+Use `no_extract` when the recipe handles the archives itself.
 
-- `pypi` / `pypi:name`: the source release of the PyPI project (`$PN` by
-  default) at `$PV`, as the scripts' `pythondownload` finds it.
-- `git+URL#ref`: a checkout of a tag, branch or commit, by the scripts'
-  `fetchgit` (with submodules; from the source cache when it has it). Not
-  hashed.
+- Use a URL or `URL -> filename`. Give each source a distinct filename.
+- `pypi` or `pypi:name` selects the project's source release at `$PV`,
+  with `$PN` as the default project.
+- `git+URL#ref` delegates a tag, branch or commit checkout with submodules to
+  `fetchgit`. These checkouts have no archive digest and are rejected in
+  strict and offline modes.
 
 ```toml
 source = ["pypi"]
-source = ["git+https://github.com/google/snappy.git#${PV}"]
+# Alternative for a Git source
+# source = ["git+https://github.com/google/snappy.git#${PV}"]
 ```
+
+### Source verification and recovery
+
+Normally the host tries the local cache, the Azusa source mirror, the
+upstream URL and then Gentoo mirrors. Each file is checked against its
+recorded size and supported digests. For an unknown file the first
+successful download establishes the size, SHA-1, SHA-256 and SHA3-256.
+The builder merges new records into the checkout's `metadata.toml` or
+`metadata.yaml` after the download and extraction phase. This can happen
+even if a later compile fails. Review and commit those changes with the recipe.
+
+The cache stores content under `~/.cache/apkg-build/distfiles/sha256/`.
+First-use lookups also track the package, URL and filename. Legacy files
+in `distfiles/` require a matching recorded hash. A corrupt entry triggers
+an online retry. If all candidates disagree, check the upstream release
+and the recorded digests before deliberately replacing them.
+
+```bash
+apkg-build refresh-hashes sys-libs/zlib
+apkg-build check --strict sys-libs/zlib     # after declaring outputs in the recipe
+apkg-build build --strict --offline sys-libs/zlib
+```
+
+`refresh-hashes` fetches the selected version's files directly from upstream
+and updates their records together. It bypasses cached content and mirrors.
+Static URLs require no guest. A `source_script` runs in the selected guest
+to produce the list. No extraction, compile, installation or upload follows.
+
+`--strict` requires a SHA-256 or SHA3-256 digest for each declared download
+and leaves metadata unchanged. Static sources are checked before VM startup.
+Dynamic entries are checked as they are produced. Strict builds also require
+`outputs` as described under [Output Structure](#output-structure). Raw
+script builds are excluded. These checks cover the builder's source entries.
+Hooks and helper scripts can perform their own downloads when online.
+
+Uploads are off by default. `--upload-sources` requires a recorded strong
+digest and invokes `aws s3 cp` only for a verified upstream or Gentoo
+fallback, targeting `s3://azusa-pkg/src/main/<category>/<name>/<file>`.
+It conflicts with `--offline` and `--script`. An upload failure fails the build.
 
 ### Hooks
 
-Hooks are shell, run by bash. Each may be a list of snippets or one
-(multi-line) string; each snippet runs in its own bash, with:
+Each hook may be one multi-line string or a list of snippets. Each snippet
+runs in a fresh Bash process with `set -eo pipefail` and the checkout's
+`common/init.sh` helpers, including `apatch`, `aautoreconf`, `importpkg`,
+`dobin`, `dosbin`, `doman`, `dodoc`, `makepkgconfig` and `inherit`.
 
-- the recipes' `common/init.sh` helpers loaded, as in a build script:
-  `apatch`, `aautoreconf`, `importpkg`, `dobin`, `dosbin`, `doman`, `dodoc`,
-  `makepkgconfig`, `inherit` (then `pythonsetup`, `perlsetup`, `dowaf`, …),
-  `ver_cut`, `die`, … and their variables (`$LIB_SUFFIX`, `$NPROC`,
-  `$CHPATH`, `$BASEDIR`, `$ROOTDIR`, `$MULTILIB`);
-- `set -eo pipefail`: a failing command fails the build;
-- the variables it **exports** kept for every later step (hooks and engine
-  commands alike): `export CFLAGS="$CFLAGS -fcommon"` in `prepare` is seen by
-  configure. Plain assignments and the working directory don't carry over.
+The builder carries exported variables forward and expands engine arguments
+after that phase's pre-hooks. For example, `compile_pre` can export a value
+used by `compile_args`. The working directory and ordinary assignments stay
+local to the snippet. The builder also records the shell helpers'
+`SKIPSYMLINKS` and `KEEP_LA_FILES` flags for finalization.
 
 ```toml
 prepare = [
@@ -306,25 +400,32 @@ directory for `configure_post`).
 | `no_install` | skip the engine's install command (install in hooks instead) |
 | `no_fixelf` | don't fix ELF interpreters |
 | `no_organize` | don't organize `$D` into core/libs/dev/doc |
+| `no_extract` | leave downloaded archives intact in `$WORKDIR` |
+| `keep_la_files` | preserve libtool `.la` files during organization |
 | `skip_symlinks` | mark the packages as left out of the global symlinks (`skipsymlinks`) |
 
 ### Patches
 
-`patches` are paths under the package's `files/` directory (subdirectories
-allowed, and globs: `gcc15/*.patch`, applied in version order). Each is
-applied in the source directory with `patch -Nt`, trying `-p1`, then `-p0`,
-then `-p2`, as the scripts' `apatch` does; one that doesn't apply fails the
-build. A patch that only some versions need goes in a `[[build]]` entry
-matching those versions, or behind a conditional (`"PV:1.2.3?fix.patch"`).
+Patch paths are relative to the package's `files/` directory.
+Each component accepts `*`, `?` and bracket classes such as `[0-9]`.
+For example, `gcc*/f?.patch` expands directories and files. Globs stop at
+`/`. Matches within each entry are sorted in version order. A missing file
+or empty match fails before the guest starts.
+
+The guest applies each file in the source directory with `patch -Nt`,
+trying `-p1`, `-p0` and `-p2` in order. A patch that fails all three fails
+the build. Put version-specific patches in the matching `[[build]]` entry
+or use a conditional such as `"PV:1.2.3?fix.patch"`.
 
 The recipes repository is used as it is on disk, so patches not committed yet
 are picked up.
 
 ### Conditionals
 
-Any list entry may be prefixed with `VAR:pattern?`, keeping it only when the
-variable matches the pattern, or `VAR!pattern?`, keeping it only when it
-doesn't. A pattern is one or more globs separated by `|`:
+Build instruction lists, including `outputs` and hooks, are filtered before
+recipe `env` assignments and hooks run. Prefix an entry with `VAR:pattern?`
+to keep it when the variable matches, or `VAR!pattern?` to exclude a match.
+A pattern is one or more globs separated by `|`.
 
 ```toml
 arguments = [
@@ -343,16 +444,48 @@ expanded like shell words: `$VAR`, `${VAR}`, `${VAR:-default}`,
 `${VAR/pat/rep}`, `${VAR//pat/rep}` and `${#VAR}`. Hooks are shell: they
 expand their own.
 
+### Reviewing conversion and migration
+
+```bash
+apkg-build convert --dry-run sys-apps/sed
+apkg-build convert --out-dir ./review
+apkg-build migrate --dry-run
+apkg-build migrate --out-dir ./review dev-libs/openssl
+```
+
+Both commands accept a single package or process the checkout in bulk.
+`--dry-run` prints proposed TOML to stdout and reports conflicts, ignored
+scripts, metadata changes and planned YAML removals on stderr. An existing
+destination can be previewed even when writing would require `--force`.
+`--out-dir DIR` writes just the generated files under `DIR/category/name/`
+and keeps the originals active. It does not copy patches, scripts or helpers.
+
+`convert` preserves scripts and leaves download metadata alone. Bulk
+conversion skips packages with either build format, even with `--force`.
+A named conversion can replace existing TOML with `--force`. Migrate an
+active YAML recipe first, or use a separate review directory.
+
 ### Migrating from build.yaml
 
-A package with a `build.yaml` and no `build.toml` is built from the YAML as
-it is (read as `migrate` would convert it); new download hashes go to its
-`metadata.yaml`, as the Go tool kept them.
+Legacy YAML uses a `versions` mapping, a `build` list of rules, and optional
+`files` records. Separate `metadata.yaml` records take precedence over
+embedded records with the same filename. Version strings preserve their
+spelling, including bare `1.10`. Quote numbers in argument and option lists
+when the original spelling matters. Unknown keys and duplicate aliases fail.
 
-`apkg-build migrate [package]` rewrites `build.yaml` and `metadata.yaml` as
-`build.toml` and `metadata.toml` (same fields), and checks the result reads
-back identically before deleting the YAML. A version written as a bare YAML
-number that can't be kept exactly (`1.10`) is refused: quote it first.
+| Legacy field | TOML equivalent |
+|---|---|
+| `importpkg` | `import` |
+| `pre_compile` | `compile_pre` |
+| `makevars` | `arguments` with simple quoted assignments unwrapped |
+| `inplace` in Make options | Omitted because Make already runs in `$S` |
+
+An in-place `migrate` checks that both TOML representations read back
+identically, writes metadata before switching the active recipe, then
+removes the YAML originals. Existing destinations require `--force`.
+Review the proposed metadata changes before replacing any hand-written
+TOML. A successful migration preserves the typed data, while formatting
+and YAML comments are lost.
 
 ## Shell Build Scripts
 
@@ -398,8 +531,10 @@ around the engine call as `prepare` and `install_post` hooks. Any other
 script is kept whole: its leading downloads as `source`, the rest as the
 `script` hook of engine `none`, which runs it with the same helpers and
 variables. An older version whose script converts differently gets its own
-`[[build]]` entry. Review the result. (Of the repository's 1559 packages
-with scripts, 1244 convert declaratively.)
+`[[build]]` entry. Conversion keeps the newest revision for each upstream
+version. Shell operators, dynamic flags and explicit job limits can require
+a hook. Review the generated recipe and compare its packages with a
+`--script` build before switching.
 
 ## Build Engines
 
@@ -415,8 +550,9 @@ with scripts, 1244 convert declaratively.)
 | `none` | | the hooks and `script` only, in `$S` |
 
 `compile_args` go to the compile command (`make`, `ninja`) and
-`install_args` to the install command; a target among `install_args`
-replaces `install` (`install_args = ["install-strip"]`). For `python`,
+`install_args` to the install command. A target such as `install-strip`
+replaces `install`. An option operand such as `2` in `["-j", "2"]`
+preserves the install target. For `python`,
 `perl` and `waf`, configure, compile and install are one helper call: the
 `_pre` hooks run before it and the `_post` hooks after.
 
@@ -472,13 +608,13 @@ Available to `build.toml` expansion and hooks:
 | `$T` | Temporary build directory |
 | `$FILESDIR` | The package's `files/` directory |
 | `$CHOST` | Target host triplet (e.g., `x86_64-pc-linux-gnu`) |
-| `$ARCH` | Target architecture (`amd64`, `arm64`, `386`) |
+| `$ARCH` | Target architecture (`amd64`, `arm64`, `386` or `arm`) |
 | `$OS` | `linux` |
 | `$BITS` | `64` or `32` |
 | `$LIBSUFFIX`, `$LIB_SUFFIX` | Library suffix (`64` for amd64, empty otherwise) |
 | `$NPROC` | Guest CPUs |
 | `$CPPFLAGS` | `-pipe -Wall` to start with, as scripts have it |
-| `$SOURCE_DATE_EPOCH` | Time of the recipe's last commit |
+| `$SOURCE_DATE_EPOCH` | Last commit time of the selected TOML, YAML or script file, falling back to its modification time |
 
 Imports are done by the scripts' `importpkg`: they add to `CPPFLAGS`,
 `LDFLAGS`, `CPATH`, `C_INCLUDE_PATH`, `LIBRARY_PATH`, `RUSTFLAGS`,
@@ -488,24 +624,55 @@ Imports are done by the scripts' `importpkg`: they add to `CPPFLAGS`,
 
 ## Output Structure
 
-Built packages are organized into subpackages:
+A successful build normally exports at least one matching SquashFS file.
+Use `--allow-empty` for an intentional no-output job. This exception applies
+only to an empty output area. It cannot bypass declared outputs, strict mode
+or `archive_load`.
+Only `category.name.` outputs are selected. The organizer splits common
+files and leaves links from their original locations where appropriate.
 
 | Subpackage | Contents |
 |------------|----------|
 | `.core` | Executables, runtime files, configuration |
 | `.libs` | Shared libraries |
 | `.dev` | Headers, static libraries, pkg-config, cmake files |
-| `.doc` | Man pages, info files, documentation |
-| `.fonts` | Font files |
-| `.mod.pyX.Y` | Python version-specific modules |
+| `.doc` | Core `man`, `info` and `doc` directories, including those under `share/` |
+| `.fonts` | Core `share/fonts` and fonts installed through the font-util tree, except for font-util itself |
+| `.mod` | Version-specific Python and Perl modules |
+
+Use `outputs` in a `[[build]]` rule to check the complete set. For example,
+a library shipping runtime files, headers and optional documentation could
+declare the following when it ships documentation only on amd64.
+
+```toml
+outputs = ["core", "libs", "dev", "ARCH:amd64?doc"]
+```
+
+When present and nonempty after filtering, the list must match the produced
+subpackage IDs. A single `mod` covers the Python or Perl runtime variants.
+Without a declaration, normal builds discover the set. Strict mode requires
+a nonempty list, rejects unrelated staged entries, and checks the selected
+version, operating system and architecture. With `archive_load`, the builder
+refreshes package aliases before running `post_load`.
 
 ## Architectures
 
-amd64 and arm64 run on nixvm guests of their own (an arm64 guest on an x86-64
-host is emulated, and much slower). 32-bit ARM (`arm`) has no Azusa packages
-yet: it builds in [bootstrap mode](#bootstrap-mode) only. The recipes'
-`common/arch.sh` doesn't know the architecture either, so `.sh` recipes don't
-build for it yet.
+| `--arch` | Accepted aliases | AzusaOS | Bootstrap |
+|---|---|---|---|
+| `amd64` | `x86_64` | Yes | Yes |
+| `arm64` | `aarch64` | Yes | Yes |
+| `386` | `x86`, `i386`, `i686` | Yes | No |
+| `arm` | — | No | Linux ARMv7 |
+
+The CLI uses the host architecture when recognized and defaults to amd64
+otherwise. Cross-architecture emulation can be slow. A 32-bit ARM host
+defaults to `arm` and needs `--bootstrap`.
+
+Scripts, imports, Git fetches, helper engines and hooks can all source
+`common/init.sh`. For 32-bit ARM, the guest overlay adds the missing
+architecture and compiler triplet cases to recognized older versions
+of `common/arch.sh`. Custom helpers must support the target themselves.
+The checkout on the host stays unchanged.
 
 ### 386
 
@@ -515,6 +682,32 @@ programs through nixvm's ia32 compatibility layer. Every command runs under
 `setarch i686`, so `uname -m` says `i686`, as `common/arch.sh` and
 `config.guess` expect.
 
+## Testing
+
+```bash
+cargo fmt --all --check
+cargo test --locked
+cargo clippy --locked --all-targets -- -D warnings
+cargo clippy --locked --lib --no-default-features -- -D warnings
+RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps
+```
+
+Five end-to-end tests use a Debian amd64 guest. Warm its tools once online
+and then run the fixtures offline. They use temporary recipes, disks and
+output directories and check the actual SquashFS contents.
+
+```bash
+recipes=$(mktemp -d)
+APKG_RECIPES="$recipes" cargo run --locked -- shell --bootstrap=debian --arch amd64 --disk-size 1 </dev/null
+rmdir "$recipes"
+cargo test --locked --offline --test guest -- --ignored --test-threads=1
+```
+
+GitHub Actions runs the [guest suite](.github/workflows/guest.yml) weekly.
+Use **Debian guest tests → Run workflow** to run it manually. The ordinary
+CI jobs cover unit tests, CLI tests, documentation, Rust 1.95 and all four
+static binary targets.
+
 ## License
 
-MIT: see [LICENSE](LICENSE).
+See the [MIT license](LICENSE).

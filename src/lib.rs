@@ -1,33 +1,33 @@
 //! # apkg-build — build AzusaOS packages in a nixvm sandbox
 //!
-//! Builds packages of the [azusa-opensource-recipes] repository: either
-//! from a `build.toml` (download, patch, configure with autoconf, CMake or
-//! Meson, compile, install), or by running a package's `{name}-{version}.sh`
-//! script as it is. Everything runs in an AzusaOS userland that
-//! [nixvm](https://docs.rs/nixvm) runs from the signed package repository:
-//! no root, no container runtime, no VM image. The results are the
-//! `.squashfs` sub-packages (`core`, `libs`, `dev`, `doc`, …) AzusaOS
-//! installs.
+//! Read a `build.toml`, a legacy YAML recipe or a shell script from
+//! [azusa-opensource-recipes]. The guest runs in [nixvm](https://docs.rs/nixvm)
+//! on the signed Azusa package tree or a [distribution root](crate::bootstrap).
+//! Each build gets its own sparse disk and exports SquashFS subpackages.
+//! The host handles downloads, recipe metadata and export.
 //!
 //! ```no_run
-//! use apkg_build::{Settings, build_package, repo};
+//! use apkg_build::{Settings, build_package, inspect, repo};
 //!
 //! let recipes = repo::ensure()?;
 //! let mut settings = Settings::new("amd64");
 //! settings.jobs = Some(8);
+//! inspect::check(&recipes, "sys-libs/zlib", &settings)?;
 //! for pkg in build_package(&recipes, "sys-libs/zlib", &settings)? {
 //!     println!("{}", pkg.display());
 //! }
 //! # Ok::<(), String>(())
 //! ```
 //!
-//! Progress goes to stderr, with a timestamp per line ([`info!`]); build
-//! tools' output goes to stdout and stderr as it comes.
+//! Use [`inspect::plan`] to preview commands without starting the guest.
+//! For local builds, combine [`repo::ensure_with_offline`] with [`Settings::offline`].
+//! Normal declarative builds can record new hashes in the checkout.
+//! [`Settings::strict`] requires existing hashes and declared output names.
+//! [`refresh_hashes`] explicitly replaces hashes using upstream sources.
 //!
-//! The modules give access to the parts: [`recipe`] reads recipes,
-//! [`build`] runs a `build.toml` build, [`vm`] is the sandbox, [`convert`]
-//! writes `build.toml` from scripts or the former YAML files, and
-//! [`repology`] compares versions with upstream's.
+//! [`convert`] previews and writes recipes. [`repology`] compares upstream
+//! versions. Progress goes to stderr via [`info!`] and build tools inherit
+//! stdout and stderr.
 //!
 //! [azusa-opensource-recipes]: https://github.com/AzusaOS/azusa-opensource-recipes
 
