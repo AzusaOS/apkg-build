@@ -6,8 +6,8 @@
 //! declarative entries, the commands around the engine call kept as
 //! hooks. Anything else is kept whole: engine `none`, the leading
 //! downloads as `source`, and the rest of the script, as it is, as the
-//! `script` hook (which has the same helpers and variables), so that every
-//! script converts to something that builds the same.
+//! `script` hook. Review generated recipes before relying on them, especially
+//! scripts that compute their configuration or finalization flags at runtime.
 
 use std::collections::HashMap;
 
@@ -58,7 +58,11 @@ fn logical_lines(text: &str) -> Vec<Line> {
             rawtext.push('\n');
             i += 1;
             match l.trim_end().strip_suffix('\\') {
-                Some(head) if i < raw.len() => {
+                Some(head)
+                    if i < raw.len()
+                        && !split_args(head)
+                            .is_some_and(|(cmd, _)| cmd.len() < head.trim().len()) =>
+                {
                     text.push_str(head);
                     text.push(' ');
                 }
@@ -153,14 +157,23 @@ fn heredoc_end(line: &str) -> Option<String> {
     (!word.is_empty()).then_some(word)
 }
 
-/// Split shell words, quotes removed (no escapes, as recipes rarely need).
-pub fn split_args(s: &str) -> Vec<String> {
+/// A simple command without its trailing comment, and the words to pass
+/// to the engine. Leave shell syntax we cannot reproduce in a script hook.
+fn split_args(s: &str) -> Option<(&str, Vec<String>)> {
+    let mut text = s.trim();
     let mut args = Vec::new();
     let mut cur = String::new();
     let mut quote: Option<char> = None;
     let mut any = false;
-    for c in s.trim().chars() {
+    for (n, c) in text.char_indices() {
         match (quote, c) {
+            (None, '#') if !any => {
+                text = text[..n].trim_end();
+                break;
+            }
+            (None, '&' | '|' | ';' | '<' | '>' | '(' | ')') => return None,
+            // Recipe expansion would also expand a single-quoted dollar.
+            (Some('\''), '$') | (None | Some('"'), '\\' | '`') => return None,
             (None, '"' | '\'') => {
                 quote = Some(c);
                 any = true;
@@ -181,7 +194,7 @@ pub fn split_args(s: &str) -> Vec<String> {
     if any {
         args.push(cur);
     }
-    args
+    quote.is_none().then_some((text, args))
 }
 
 /// `$FILESDIR/x`, `${FILESDIR}/x`, `"$FILESDIR"/x`, … as `x`.
@@ -222,8 +235,7 @@ fn is_noop(cmd: &str) -> bool {
 }
 
 /// A script's source download, as a `source` entry.
-fn source_entry(text: &str) -> Option<String> {
-    let args = split_args(text);
+fn source_entry(args: &[String]) -> Option<String> {
     if args.iter().any(|a| needs_shell(a)) {
         return None;
     }
@@ -240,8 +252,7 @@ fn source_entry(text: &str) -> Option<String> {
 
 /// Convert a script; `None` when it has no shape the conversion knows
 /// (then [`as_script`] keeps it whole).
-fn declarative(text: &str) -> Option<Instructions> {
-    let lines = logical_lines(text);
+fn declarative(lines: &[Line]) -> Option<Instructions> {
     let mut i = Instructions {
         version: "*".into(),
         ..Instructions::default()
@@ -259,20 +270,57 @@ fn declarative(text: &str) -> Option<Instructions> {
     let mut make_pending: Option<Vec<String>> = None; // engine make: args of `make`
     let mut autoconf_stage = 0; // 1: configured, 2: made, 3: installed
 
-    for l in &lines {
-        let t = l.text.as_str();
+    for l in lines {
         if finished {
             return None;
         }
-        if t.starts_with("#!") || is_noop(t) {
+        if let Some((name, elems)) = array(l) {
+            if engine_done || autoconf_stage > 0 {
+                post.push(l.raw.trim_end().to_string());
+            } else {
+                arrays.insert(name, elems);
+            }
             continue;
         }
-        let mut words = split_args(t);
-        // VAR=value engine-call: the variables go to env
-        let mut assigns = words
+        if l.block {
+            // An array changed by shell code cannot be expanded statically.
+            if arrays.keys().any(|name| l.raw.contains(name)) {
+                return None;
+            }
+            if [
+                "doconf",
+                "docmake",
+                "domeson",
+                "perlsetup",
+                "pythonsetup",
+                "dowaf",
+                "get ",
+                "fetchgit",
+                "importpkg",
+                "finalize",
+            ]
             .iter()
-            .take_while(|w| assignments(w).is_some() && !w.starts_with("export"))
-            .count();
+            .any(|k| l.raw.contains(k))
+            {
+                return None;
+            }
+            if engine_done || autoconf_stage > 0 {
+                post.push(l.raw.trim_end().to_string());
+            } else {
+                if cwd != pre_cwd {
+                    pre.push(cd_line(cwd).into());
+                    pre_cwd = cwd;
+                }
+                pre.push(l.raw.trim_end().to_string());
+            }
+            continue;
+        }
+        let (t, mut words) = split_args(&l.text)?;
+        if is_noop(t) {
+            continue;
+        }
+        // VAR=value engine-call: the variables go to env
+        let mut assigns = words.iter().take_while(|w| assignment(w).is_some()).count();
         if assigns > 0
             && words.get(assigns).is_some_and(|c| {
                 ["doconf", "doconflight", "doconf213", "docmake", "domeson"].contains(&c.as_str())
@@ -317,44 +365,7 @@ fn declarative(text: &str) -> Option<Instructions> {
             }
             continue;
         }
-        if let Some((name, elems)) = array(l) {
-            if engine_done || autoconf_stage > 0 {
-                post.push(l.raw.trim_end().to_string());
-            } else {
-                arrays.insert(name, elems);
-            }
-            continue;
-        }
-        if l.block {
-            if [
-                "doconf",
-                "docmake",
-                "domeson",
-                "perlsetup",
-                "pythonsetup",
-                "dowaf",
-                "get ",
-                "fetchgit",
-                "importpkg",
-                "finalize",
-            ]
-            .iter()
-            .any(|k| l.raw.contains(k))
-            {
-                return None;
-            }
-            if engine_done || autoconf_stage > 0 {
-                post.push(l.raw.trim_end().to_string());
-            } else {
-                if cwd != pre_cwd {
-                    pre.push(cd_line(cwd).into());
-                    pre_cwd = cwd;
-                }
-                pre.push(l.raw.trim_end().to_string());
-            }
-            continue;
-        }
-        if let Some(src) = source_entry(t) {
+        if let Some(src) = source_entry(&words) {
             // downloads extract where the script is: sources only go to
             // the work directory
             if engine_done || !pre.is_empty() || !i.import.is_empty() || cwd != Cwd::Work {
@@ -385,14 +396,14 @@ fn declarative(text: &str) -> Option<Instructions> {
             continue;
         }
         // VAR=value assignments and exports: env
-        if let Some(kvs) = assignments(t).filter(|_| assigns == 0) {
+        if let Some(kvs) = assignments(&words).filter(|_| assigns == 0) {
             if engine_done || autoconf_stage > 0 {
                 post.push(t.to_string());
                 continue;
             }
             for (k, v) in kvs {
                 // $PYTHON_LATEST is python.sh's, unknown to env
-                if needs_shell(&v) || v.contains("PYTHON_LATEST") {
+                if needs_shell(v) || v.contains("PYTHON_LATEST") {
                     return None;
                 }
                 i.env.push(format!("{k}={v}"));
@@ -460,7 +471,7 @@ fn declarative(text: &str) -> Option<Instructions> {
             }
             "make" if autoconf_stage > 0 && cwd != engine_cwd => return None,
             "make" if autoconf_stage == 1 && !words.iter().any(|w| w == "install") => {
-                i.compile_args = make_args(&with_arrays(&words[1..], &arrays))?;
+                i.compile_args = make_args(&with_arrays(&words[1..], &arrays), false)?;
                 i.compile_pre = std::mem::take(&mut post);
                 autoconf_stage = 2;
             }
@@ -471,7 +482,7 @@ fn declarative(text: &str) -> Option<Instructions> {
                 } else {
                     i.compile_post = std::mem::take(&mut post);
                 }
-                i.install_args = install_args(&with_arrays(&words[1..], &arrays))?;
+                i.install_args = make_args(&with_arrays(&words[1..], &arrays), true)?;
                 autoconf_stage = 3;
                 engine_done = true;
             }
@@ -502,7 +513,7 @@ fn declarative(text: &str) -> Option<Instructions> {
                 // plain make: the compile, then the install
                 if words.iter().any(|w| w == "install") {
                     let compile = make_pending.take().unwrap_or_default();
-                    let install = install_args(&with_arrays(&words[1..], &arrays))?;
+                    let install = make_args(&with_arrays(&words[1..], &arrays), true)?;
                     // what both have is the shared `arguments`
                     let (shared, compile_only): (Vec<String>, Vec<String>) =
                         compile.into_iter().partition(|a| install.contains(a));
@@ -520,7 +531,7 @@ fn declarative(text: &str) -> Option<Instructions> {
                     if make_pending.is_some() {
                         return None;
                     }
-                    make_pending = Some(make_args(&with_arrays(&words[1..], &arrays))?);
+                    make_pending = Some(make_args(&with_arrays(&words[1..], &arrays), false)?);
                     engine_cwd = Cwd::S;
                 }
             }
@@ -605,27 +616,22 @@ fn declarative(text: &str) -> Option<Instructions> {
     Some(i)
 }
 
-/// `NAME=value`, or `export NAME=value…`, as (name, value) pairs with
-/// quotes removed.
-fn assignments(t: &str) -> Option<Vec<(String, String)>> {
-    let (exported, body) = match t.strip_prefix("export ") {
-        Some(b) => (true, b),
-        None => (false, t),
+fn assignment(word: &str) -> Option<(&str, &str)> {
+    let (k, v) = word.split_once('=')?;
+    let name_ok = !k.is_empty()
+        && !k.starts_with(|c: char| c.is_ascii_digit())
+        && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+    (name_ok && !v.starts_with('(')).then_some((k, v))
+}
+
+/// `NAME=value`, or `export NAME=value…`, as (name, value) pairs.
+fn assignments(words: &[String]) -> Option<Vec<(&str, &str)>> {
+    let body = match words {
+        [cmd, tail @ ..] if cmd == "export" && !tail.is_empty() => tail,
+        [_] => words,
+        _ => return None, // NAME=x cmd
     };
-    let words = split_args(body);
-    if words.is_empty() || (!exported && words.len() > 1) {
-        return None; // NAME=x cmd
-    }
-    words
-        .into_iter()
-        .map(|w| {
-            let (k, v) = w.split_once('=')?;
-            let name_ok = !k.is_empty()
-                && !k.starts_with(|c: char| c.is_ascii_digit())
-                && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
-            (name_ok && !v.starts_with('(')).then(|| (k.to_string(), v.to_string()))
-        })
-        .collect()
+    body.iter().map(|w| assignment(w)).collect()
 }
 
 /// `NAME=( … )` as (name, elements); comment lines in it dropped.
@@ -636,12 +642,11 @@ fn array(l: &Line) -> Option<(String, Vec<String>)> {
     }
     let raw = l.raw.split_once("=(")?.1;
     let inner = raw.trim_end().strip_suffix(')')?;
-    let text: Vec<&str> = inner
-        .lines()
-        .map(str::trim)
-        .filter(|x| !x.starts_with('#'))
-        .collect();
-    Some((name.to_string(), split_args(&text.join(" "))))
+    let mut elements = Vec::new();
+    for line in inner.lines() {
+        elements.extend(split_args(line)?.1);
+    }
+    Some((name.to_string(), elements))
 }
 
 /// `${NAME[@]}` as `NAME`.
@@ -712,53 +717,56 @@ fn is_destdir(w: &str) -> bool {
     matches!(w, "DESTDIR=${D}" | "DESTDIR=$D" | "DESTDIR=${D}/")
 }
 
-/// `make` arguments minus the `-j` the engine adds (and a `DESTDIR`).
-fn make_args(words: &[String]) -> Option<Vec<String>> {
-    let w: Vec<String> = words
-        .iter()
-        .filter(|w| !w.starts_with("-j") && !is_destdir(w))
-        .cloned()
-        .collect();
-    engine_args(&w)
-}
-
-/// `make install` arguments minus `install` and `DESTDIR=$D`.
-fn install_args(words: &[String]) -> Option<Vec<String>> {
-    let w: Vec<String> = words
-        .iter()
-        .filter(|w| w.as_str() != "install" && !is_destdir(w) && !w.starts_with("-j"))
-        .cloned()
-        .collect();
-    engine_args(&w)
+/// Only the compile engine supplies `-j$NPROC`. Keep explicit job limits
+/// and split options (`-j 2`) in a shell hook so 2 cannot become a target.
+fn make_args(words: &[String], install: bool) -> Option<Vec<String>> {
+    let mut args = Vec::new();
+    for w in words {
+        if is_destdir(w)
+            || (install && w == "install")
+            || (!install && matches!(w.as_str(), "-j$NPROC" | "-j${NPROC}"))
+        {
+            continue;
+        }
+        if w.starts_with("-j") || w.starts_with("--jobs") || needs_shell(w) {
+            return None;
+        }
+        args.push(w.clone());
+    }
+    Some(args)
 }
 
 /// The script as it is: engine `none`, the downloads it starts with as
 /// `source`, the rest as `script`.
-fn as_script(text: &str) -> Instructions {
+fn as_script(lines: &[Line]) -> Instructions {
     let mut i = Instructions {
         version: "*".into(),
         engine: "none".into(),
         ..Instructions::default()
     };
-    let lines = logical_lines(text);
     let mut body = String::new();
     let mut leading = true;
     // the build finalizes (or only archives) after the script
     let tail = lines
         .last()
-        .filter(|l| !l.block && matches!(l.text.as_str(), "finalize" | "archive"))
-        .map(|l| l.text.clone());
+        .filter(|l| !l.block)
+        .and_then(|l| split_args(&l.text))
+        .map(|(cmd, _)| cmd)
+        .filter(|cmd| matches!(*cmd, "finalize" | "archive"));
     for (n, l) in lines.iter().enumerate() {
-        let t = l.text.as_str();
-        if t.starts_with("#!") || (t.starts_with("source ") && t.contains("common/init.sh")) {
-            continue;
-        }
-        if leading && !l.block {
-            if let Some(src) = source_entry(t).filter(|s| s != "pypi") {
+        if !l.block
+            && let Some((t, words)) = split_args(&l.text)
+        {
+            if matches!(words.first().map(String::as_str), Some("source" | "."))
+                && t.contains("common/init.sh")
+            {
+                continue;
+            }
+            if leading && let Some(src) = source_entry(&words).filter(|s| s != "pypi") {
                 i.source.push(src);
                 continue;
             }
-            if is_noop(t) {
+            if leading && is_noop(t) {
                 // acheck stays: it cuts the network, as in the script
                 body.push_str(&l.lead);
                 body.push_str(&l.raw);
@@ -772,7 +780,7 @@ fn as_script(text: &str) -> Instructions {
         body.push_str(&l.lead);
         body.push_str(&l.raw);
     }
-    if tail.as_deref() != Some("finalize") {
+    if tail != Some("finalize") {
         i.options.extend(["no_fixelf".into(), "no_organize".into()]);
     }
     // the script starts where the downloads are
@@ -782,9 +790,10 @@ fn as_script(text: &str) -> Instructions {
 
 /// Convert a script.
 pub fn convert(text: &str) -> (Instructions, Kind) {
-    match declarative(text) {
+    let lines = logical_lines(text);
+    match declarative(&lines) {
         Some(i) => (i, Kind::Declarative),
-        None => (as_script(text), Kind::Script),
+        None => (as_script(&lines), Kind::Script),
     }
 }
 
@@ -917,6 +926,60 @@ finalize
     }
 
     #[test]
+    fn shell_comments_end_at_newline_and_quoted_hashes_survive() {
+        let (i, k) = conv(
+            r##"get https://x/a#part # archive
+# ignored \
+importpkg dev-libs/foo # dev-libs/bar \
+cd "$T"
+OPTS=(
+    -DA=1 # -DB=2
+    "-DC=a # b"
+    -DD=1#ok
+)
+CC="cc -m32" docmake "${OPTS[@]}" '#literal' '||' #-DE=disabled
+finalize # package
+"##,
+        );
+        assert_eq!(k, Kind::Declarative);
+        assert_eq!(i.source, ["https://x/a#part"]);
+        assert_eq!(i.import, ["dev-libs/foo"]);
+        assert_eq!(i.env, ["CC=cc -m32"]);
+        assert_eq!(
+            i.arguments,
+            ["-DA=1", "-DC=a # b", "-DD=1#ok", "#literal", "||"]
+        );
+    }
+
+    #[test]
+    fn unsupported_commands_stay_in_the_script() {
+        for cmd in [
+            "make || /bin/bash -i",
+            "make&&echo done",
+            "make >build.log",
+            "make; echo done",
+            r"make FOO=one\ two",
+            "make -j1",
+            "make -j 2 all",
+            "make --jobs=3",
+            "make install -j 2",
+            "doconf --opt || exit",
+        ] {
+            let (i, k) = conv(&format!(
+                "cd \"$S\"\n{cmd}\nmake install\nfinalize # finish\n"
+            ));
+            assert_eq!(k, Kind::Script, "{cmd}");
+            assert!(i.script[0].contains(cmd));
+            assert!(!i.script[0].contains("finalize"));
+            assert!(i.options.is_empty());
+        }
+        let (i, k) = conv("get https://x/a >foo\ncd $T\ndocmake\nfinalize\n");
+        assert_eq!(k, Kind::Script);
+        assert!(i.source.is_empty());
+        assert!(i.script[0].contains("get https://x/a >foo"));
+    }
+
+    #[test]
     fn variables_and_arrays() {
         let (i, k) = conv(
             r#"source "../../common/init.sh"
@@ -954,6 +1017,11 @@ finalize
         assert!(i.compile_args.is_empty());
         // DESTDIR="${D}" is the engine's own; dropped from the shared ones
         assert!(i.install_args.is_empty());
+
+        let (_, k) = conv(
+            "cd $T\nFLAGS=(--a)\nif test -f x; then\nFLAGS+=(--b)\nfi\ndocmake \"${FLAGS[@]}\"\nfinalize\n",
+        );
+        assert_eq!(k, Kind::Script);
 
         // a variable set in a prepare step: lost there, so a script
         let (_, k) = conv(
