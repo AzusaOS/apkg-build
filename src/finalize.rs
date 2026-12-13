@@ -503,10 +503,19 @@ impl BuildEnv<'_> {
     // ---- archive --------------------------------------------------------
 
     fn staged_packages(&self) -> Result<Vec<String>, String> {
-        let entries = self
-            .img()
-            .read_dir(&self.d("/pkg/main"))
-            .map_err(|e| format!("$D/pkg/main: {e} (did the install put anything there?)"))?;
+        let optional =
+            self.settings.allow_empty && self.i.outputs.is_empty() && !self.i.archive_load;
+        let path = self.d("/pkg/main");
+        let entries = match self.img().read_dir(&path) {
+            Ok(entries) if optional && entries.is_empty() => return Ok(Vec::new()),
+            Ok(entries) => entries,
+            Err(e) if optional && e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => {
+                return Err(format!(
+                    "$D/pkg/main: {e} (did the install put anything there?)"
+                ));
+            }
+        };
         select_staged_packages(
             self.pkg,
             &self.i,
@@ -522,6 +531,9 @@ impl BuildEnv<'_> {
     pub fn archive(&self) -> Result<Vec<String>, String> {
         let img = self.img();
         let subs = self.staged_packages()?;
+        if subs.is_empty() {
+            return Ok(Vec::new());
+        }
         let info_file = self.pkg.dir.join("azusa.yaml");
         let tgt = self.d(&self.dir("core"));
         // into the core package, when there is one (as `archive` does)

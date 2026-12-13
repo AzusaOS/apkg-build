@@ -93,6 +93,7 @@ fn local_commands_need_no_clone_and_flags_are_checked_before_setup() {
     }
     for flags in [
         ["--script", "--strict"],
+        ["--strict", "--allow-empty"],
         ["--upload-sources", "--offline"],
         ["--upload-sources", "--script"],
         ["--disk-size", "0"],
@@ -205,4 +206,19 @@ fn bulk_errors_and_unsupported_hash_refresh_return_failure() {
             .contains("Git checkouts")
     );
     assert!(!f.0.join("disks").exists());
+}
+
+#[test]
+fn missing_upstream_versions_are_reported_as_unknown() {
+    let f = Fixture::new();
+    f.write("pkg-1.sh", "");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let cache = serde_json::json!({"entries":{"pkg":{"newest":"","timestamp":now}}});
+    fs::write(f.0.join("recipes/.repology_cache.json"), cache.to_string()).unwrap();
+    let report = f.run(&["outdated", "demo/pkg"], 0).0;
+    assert!(report.contains("upstream versions are unknown"), "{report}");
+    assert!(!report.contains("All packages are up to date!"));
 }

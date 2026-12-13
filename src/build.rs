@@ -54,6 +54,9 @@ pub struct Settings {
     /// Require pre-recorded SHA-256 or SHA3-256 hashes for declarative
     /// downloads and reject unexpected output package names.
     pub strict: bool,
+    /// Permit an intentional build with no output files. Cannot be used in
+    /// strict mode and never bypasses a recipe's output declarations.
+    pub allow_empty: bool,
     /// Explicitly mirror verified upstream and fallback downloads to S3.
     pub upload_sources: bool,
     /// Guest CPUs (default: all of the host's).
@@ -162,6 +165,7 @@ impl Settings {
             keep: false,
             offline: false,
             strict: false,
+            allow_empty: false,
             upload_sources: false,
             jobs: None,
             mem_gb: None,
@@ -173,6 +177,9 @@ impl Settings {
     }
 
     pub(crate) fn target(&self) -> Result<crate::vm::Target, String> {
+        if self.allow_empty && self.strict {
+            return Err("strict mode requires nonempty outputs".into());
+        }
         let target = crate::vm::arch_of(&self.arch)?;
         match (target.platform, self.bootstrap.is_some()) {
             ("linux.arm", false) => Err("arm requires --bootstrap".into()),
@@ -349,20 +356,22 @@ fn ldconfig_stub(image: &Image) -> Result<(), String> {
         .map_err(|e| format!("{}: {e}", image.path().display()))
 }
 
-/// Copy the packages `made` (paths in `image`) to host directory `out_dir`;
-/// returns their host paths.
+/// Copy packages from the image into the configured host output directory.
 pub(crate) fn export(
     image: &Image,
     made: &[String],
-    out_dir: &Path,
+    settings: &Settings,
 ) -> Result<Vec<PathBuf>, String> {
     if made.is_empty() {
-        return Err("build did not produce any matching .squashfs packages".into());
+        if !settings.allow_empty || settings.strict {
+            return Err("build did not produce any matching .squashfs packages".into());
+        }
+        info!("No packages produced (--allow-empty)");
     }
     let mut out = Vec::new();
     for p in made {
         let name = p.rsplit('/').next().unwrap_or(p);
-        let host = out_dir.join(name);
+        let host = settings.out_dir.join(name);
         image
             .copy_out(p, &host)
             .map_err(|e| format!("{}: {e}", host.display()))?;
@@ -799,7 +808,7 @@ impl<'a> BuildEnv<'a> {
     /// Copy the packages `made` (image paths) to [`Settings::out_dir`];
     /// returns their host paths.
     pub fn export(&self, made: &[String]) -> Result<Vec<PathBuf>, String> {
-        export(self.img(), made, &self.settings.out_dir)
+        export(self.img(), made, self.settings)
     }
 
     /// `/pkg/main/{category}.{name}.{kind}.{pvrf}`.

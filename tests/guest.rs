@@ -187,6 +187,13 @@ fn empty_builds_and_unrelated_outputs() {
     f.write("fixture/demo/demo-1.sh", "exit 0\n");
     let err = f.build("fixture/demo").unwrap_err();
     assert!(err.contains("no matching packages"), "{err}");
+    f.settings.allow_empty = true;
+    assert!(f.build("fixture/demo").unwrap().is_empty());
+    f.write(
+        "fixture/demo/build.toml",
+        "[versions]\nlist=['1']\n[[build]]\nversion='*'\nscript='true'",
+    );
+    assert!(f.build("fixture/demo").unwrap().is_empty());
     let recipe = r#"
 [versions]
 list = ["1"]
@@ -205,6 +212,7 @@ script = "mkdir -p $D/pkg/main"
             "mkdir -p $D/pkg/main/{fixture.other,fixture.demo}.core.$PVRF && touch $D/pkg/main/{fixture.other,fixture.demo}.core.$PVRF/file",
         ),
     );
+    f.settings.allow_empty = false;
     f.settings.strict = true;
     let err = f.build("fixture/demo").unwrap_err();
     assert!(

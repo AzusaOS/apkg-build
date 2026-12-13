@@ -26,6 +26,9 @@ enum Cmd {
         /// Require recorded SHA-256 or SHA3-256 digests and declared outputs.
         #[arg(long, conflicts_with = "script")]
         strict: bool,
+        /// Permit intentional jobs that produce no packages. Declared outputs are still required.
+        #[arg(long, conflicts_with = "strict")]
+        allow_empty: bool,
         /// Mirror verified fallback downloads to Azusa S3 using the host aws CLI.
         #[arg(long, conflicts_with_all = ["offline", "script"])]
         upload_sources: bool,
@@ -77,7 +80,7 @@ struct TargetOpts {
     #[arg(long, default_value_t = vm::host_arch().to_string())]
     arch: String,
     /// Guest CPUs (default: all).
-    #[arg(short, long, value_parser = clap::value_parser!(usize))]
+    #[arg(short, long)]
     jobs: Option<usize>,
     /// Use a distribution root without apkg. Use --bootstrap=IMAGE for alpine
     /// or a registry reference. A bare --bootstrap selects Debian.
@@ -127,11 +130,11 @@ struct BuildOpts {
     /// Keep the build's disk image afterwards.
     #[arg(long)]
     keep: bool,
-    /// Use only cached packages, bootstrap layers and sources. Disable guest networking.
+    /// Use only cached packages, bootstrap layers and sources. Limit the guest to loopback.
     #[arg(long)]
     offline: bool,
     /// Guest memory ceiling in GiB.
-    #[arg(long, value_parser = clap::value_parser!(u64).range(1..=17179869183))]
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..=(u64::MAX >> 30)))]
     mem: Option<u64>,
     /// Scripts: on failure, open a shell in the sandbox (DEBUG=1).
     #[arg(long)]
@@ -216,11 +219,13 @@ fn run(cmd: Cmd) -> Result<i32, String> {
             package,
             opts,
             strict,
+            allow_empty,
             upload_sources,
         } => {
             info!("Using repository found in {}", repo.display());
             let mut settings = opts.settings();
             settings.strict = strict;
+            settings.allow_empty = allow_empty;
             settings.upload_sources = upload_sources;
             let out = apkg_build::build_package(&repo, &package, &settings)
                 .map_err(|e| format!("build failed: {e}"))?;

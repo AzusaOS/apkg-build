@@ -73,6 +73,9 @@ pub fn build(
         let entries = img
             .read_dir(IMAGE_OUT)
             .map_err(|e| format!("{GUEST_OUT}: {e}"))?;
+        if settings.allow_empty && entries.is_empty() {
+            return crate::build::export(img, &[], settings);
+        }
         let made: Vec<String> = crate::finalize::select_packages(
             pkg,
             entries,
@@ -82,7 +85,7 @@ pub fn build(
         .into_iter()
         .map(|n| format!("{IMAGE_OUT}/{n}"))
         .collect();
-        crate::build::export(img, &made, &settings.out_dir)
+        crate::build::export(img, &made, settings)
     });
     vm.cleanup(settings.keep);
     res
