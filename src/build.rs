@@ -335,13 +335,19 @@ pub struct BuildEnv<'a> {
     pub src: String,
 }
 
-impl<'a> BuildEnv<'a> {
-    pub fn new(
-        pkg: &'a Package,
-        settings: &'a Settings,
-        repo: &Path,
-        config: BuildConfig,
-    ) -> Result<Self, String> {
+/// The parts of a recipe resolved on the host before creating a sandbox.
+/// Inspection and execution use the same version, variables and patch order.
+pub(crate) struct Definition {
+    pub file: &'static str,
+    pub i: Instructions,
+    pub base: String,
+    pub vars: HashMap<String, String>,
+    pub meta: Metadata,
+    pub ncpus: usize,
+}
+
+impl Definition {
+    pub fn new(pkg: &Package, settings: &Settings, config: BuildConfig) -> Result<Self, String> {
         let version = match &settings.version {
             Some(v) => v.clone(),
             None => config
@@ -351,19 +357,37 @@ impl<'a> BuildEnv<'a> {
                 .ok_or_else(|| format!("no versions defined for {}", pkg.full_name))?
                 .to_string(),
         };
+        let file = if pkg.has_yaml() {
+            crate::recipe::BUILD_YAML
+        } else {
+            crate::recipe::BUILD_TOML
+        };
+        if version.is_empty() || version.contains('/') {
+            return Err(format!("{}: invalid version {version:?}", pkg.full_name));
+        }
+        let mut i = config.instructions_for(&version).cloned().ok_or_else(|| {
+            format!(
+                "{}: no build rule in {file} matches version {version}",
+                pkg.full_name
+            )
+        })?;
         let meta = pkg.read_metadata()?;
-        let os = "linux".to_string();
+        let ncpus = settings.jobs.map_or_else(
+            || std::thread::available_parallelism().map_or(1, usize::from),
+            |n| n.max(1),
+        );
+        let os = "linux";
         let arch = settings.arch.clone();
         let (chost, libsuffix, bits) = arch_info(&arch)?;
         let name = pkg.name().to_string();
         let category = pkg.category().to_string();
-        let pvr = version.clone(); // TODO revision
+        let pvr = version.clone();
         let pvrf = format!("{pvr}.{os}.{arch}");
         let base = format!("{GUEST_BUILD}/{name}-{version}");
         let workdir = format!("{base}/work");
         let dist = format!("{base}/dist");
         let temp = format!("{base}/temp");
-        let epoch = pkg.epoch_of(&pkg.dir.join(crate::recipe::BUILD_TOML));
+        let epoch = pkg.epoch_of(&pkg.dir.join(file));
         let rel_dir = pkg.full_name.clone();
         let basedir = format!("{GUEST_RECIPES}/{rel_dir}");
 
@@ -374,15 +398,16 @@ impl<'a> BuildEnv<'a> {
             ("CATEGORY", category.clone()),
             ("PV", version.clone()),
             ("PVR", pvr),
-            ("PVRF", pvrf.clone()),
+            ("PVRF", pvrf),
             ("PVF", format!("{version}.{os}.{arch}")),
             ("PKG", format!("{category}.{name}")),
             ("WORKDIR", workdir.clone()),
-            ("D", dist.clone()),
-            ("T", temp.clone()),
+            ("D", dist),
+            ("T", temp),
             ("CHOST", chost.to_string()),
             ("ARCH", arch.clone()),
-            ("OS", os.clone()),
+            ("OS", os.to_string()),
+            ("NPROC", ncpus.to_string()),
             ("BITS", bits.to_string()),
             ("FILESDIR", format!("{basedir}/files")),
             ("LIBSUFFIX", libsuffix.to_string()),
@@ -395,8 +420,8 @@ impl<'a> BuildEnv<'a> {
             ("SOURCE_DATE_EPOCH", epoch),
             // as common/init.sh has them, for hooks and its helpers
             ("LIB_SUFFIX", libsuffix.to_string()),
-            ("CHPATH", workdir.clone()),
-            ("BASEDIR", basedir.clone()),
+            ("CHPATH", workdir),
+            ("BASEDIR", basedir),
             ("ROOTDIR", GUEST_RECIPES.to_string()),
             ("MULTILIB", if arch == "amd64" { "yes" } else { "no" }.to_string()),
             ("CPPFLAGS", "-pipe -Wall".into()),
@@ -407,18 +432,193 @@ impl<'a> BuildEnv<'a> {
         .map(|(k, v)| (k.to_string(), v))
         .collect();
 
-        let i = config
-            .instructions_for(&version)
-            .cloned()
-            .unwrap_or_else(|| Instructions {
-                engine: "auto".into(),
-                ..Instructions::default()
-            });
-        let vm = settings.vm(repo, &format!("{category}.{name}-{version}"))?;
-        let mut vars = vars;
-        vars.insert("NPROC".into(), vm.ncpus().to_string());
+        apply_conditionals(&mut i, &vars);
+        if i.engine.is_empty() {
+            i.engine = if i.script.is_empty() { "auto" } else { "none" }.into();
+        }
+        add_python_import(&mut i);
+        validate_instructions(&i, &vars)?;
+        i.patches = patch_files(pkg, &i.patches)?;
+        Ok(Self {
+            file,
+            i,
+            base,
+            vars,
+            meta,
+            ncpus,
+        })
+    }
+}
+
+fn add_python_import(i: &mut Instructions) {
+    if i.engine == "python" && !i.import.iter().any(|m| m == PYTHON_IMPORT) {
+        i.import.push(PYTHON_IMPORT.into());
+    }
+}
+
+fn validate_instructions(i: &Instructions, vars: &HashMap<String, String>) -> Result<(), String> {
+    const OPTIONS: &[&str] = &[
+        "autoreconf",
+        "light",
+        "213",
+        "build_in_tree",
+        "serial",
+        "no_install",
+        "no_fixelf",
+        "no_organize",
+        "skip_symlinks",
+        "keep_la_files",
+        "no_extract",
+    ];
+    if i.engine != "auto" && !plan::ENGINES.contains(&i.engine.as_str()) {
+        return Err(format!(
+            "unsupported engine: {} (known: auto, {})",
+            i.engine,
+            plan::ENGINES.join(", ")
+        ));
+    }
+    for opt in &i.options {
+        if !OPTIONS.contains(&opt.as_str()) {
+            return Err(format!(
+                "unsupported option: {opt} (known: {})",
+                OPTIONS.join(", ")
+            ));
+        }
+    }
+    for assignment in &i.env {
+        let valid = assignment.split_once('=').is_some_and(|(k, _)| {
+            !k.is_empty()
+                && !k.starts_with(|c: char| c.is_ascii_digit())
+                && k.chars().all(|c| c == '_' || c.is_ascii_alphanumeric())
+        });
+        if !valid {
+            return Err(format!(
+                "invalid env entry {assignment:?}, expected KEY=value"
+            ));
+        }
+    }
+    if i.engine == "auto" && i.env.iter().any(|a| a.starts_with("S=")) {
+        let mut env = vars.clone();
+        apply_env(&mut env, &i.env);
+        let s = &env["S"];
+        if !s.is_empty()
+            && ![GUEST_BUILD, GUEST_OUT]
+                .iter()
+                .any(|dir| Path::new(s).starts_with(dir))
+        {
+            return Err(format!(
+                "cannot detect engine for S={s} outside {GUEST_BUILD} or {GUEST_OUT}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn apply_env(vars: &mut HashMap<String, String>, env: &[String]) {
+    for assignment in env {
+        if let Some((k, raw)) = assignment.split_once('=') {
+            let value = expand(raw, vars);
+            vars.insert(k.to_string(), value);
+        }
+    }
+}
+
+fn apply_conditionals(i: &mut Instructions, v: &HashMap<String, String>) {
+    for list in [
+        &mut i.env,
+        &mut i.source,
+        &mut i.source_script,
+        &mut i.patches,
+        &mut i.options,
+        &mut i.arguments,
+        &mut i.compile_args,
+        &mut i.install_args,
+        &mut i.import,
+        &mut i.prepare,
+        &mut i.script,
+        &mut i.configure_pre,
+        &mut i.configure_post,
+        &mut i.compile_pre,
+        &mut i.compile_post,
+        &mut i.install_pre,
+        &mut i.install_post,
+        &mut i.post_load,
+    ] {
+        *list = filter_conditionals(list, v);
+    }
+}
+
+/// Expand each component separately so a glob never crosses a slash.
+fn patch_files(pkg: &Package, patches: &[String]) -> Result<Vec<String>, String> {
+    let files = pkg.dir.join("files");
+    let mut out = Vec::new();
+    for patch in patches {
+        let mut found = vec![PathBuf::new()];
+        for part in patch.split('/') {
+            if part == ".." || part.is_empty() {
+                return Err(format!("invalid patch path: {patch}"));
+            }
+            if !part.contains(['*', '[', '?']) {
+                for p in &mut found {
+                    p.push(part);
+                }
+                continue;
+            }
+            let mut next = Vec::new();
+            for dir in &found {
+                let root = files.join(dir);
+                if !root.is_dir() {
+                    continue;
+                }
+                let err = |e| format!("{}: {e}", root.display());
+                for entry in fs::read_dir(&root).map_err(err)? {
+                    let name = entry.map_err(err)?.file_name();
+                    if glob_match(part, &name.to_string_lossy()) {
+                        next.push(dir.join(name));
+                    }
+                }
+            }
+            found = next;
+        }
+        let mut found: Vec<String> = found
+            .into_iter()
+            .filter(|p| files.join(p).is_file())
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
+        if found.is_empty() {
+            if patch.contains(['*', '[', '?']) {
+                return Err(format!("no patch matches {patch} in {}", files.display()));
+            }
+            return Err(format!(
+                "missing patch file: {}",
+                files.join(patch).display()
+            ));
+        }
+        found.sort_by(|a, b| util::compare_versions(a, b).then(a.cmp(b)));
+        out.extend(found);
+    }
+    Ok(out)
+}
+
+impl<'a> BuildEnv<'a> {
+    pub fn new(
+        pkg: &'a Package,
+        settings: &'a Settings,
+        repo: &Path,
+        config: BuildConfig,
+    ) -> Result<Self, String> {
+        let Definition {
+            i,
+            base,
+            vars,
+            meta,
+            file,
+            ncpus,
+        } = Definition::new(pkg, settings, config)?;
+        let version = vars["PV"].clone();
+        let vm = settings.vm(repo, &format!("{}-{version}", vars["PKG"]))?;
         info!(
-            "Using {base} as build directory ({})",
+            "Building from {file} in {base} with {ncpus} CPUs ({})",
             settings.build_root.display()
         );
 
@@ -429,16 +629,16 @@ impl<'a> BuildEnv<'a> {
             meta,
             i,
             version,
-            os,
-            arch,
-            pvrf,
-            chost: chost.to_string(),
-            libsuffix: libsuffix.to_string(),
+            os: vars["OS"].clone(),
+            arch: vars["ARCH"].clone(),
+            pvrf: vars["PVRF"].clone(),
+            chost: vars["CHOST"].clone(),
+            libsuffix: vars["LIBSUFFIX"].clone(),
+            workdir: vars["WORKDIR"].clone(),
+            dist: vars["D"].clone(),
+            temp: vars["T"].clone(),
             vars,
             base,
-            workdir,
-            dist,
-            temp,
             src: String::new(),
         })
     }
@@ -530,43 +730,10 @@ impl<'a> BuildEnv<'a> {
         Ok(())
     }
 
-    fn apply_conditionals(&mut self) {
-        let v = &self.vars;
-        let i = &mut self.i;
-        for list in [
-            &mut i.env,
-            &mut i.source,
-            &mut i.source_script,
-            &mut i.patches,
-            &mut i.options,
-            &mut i.arguments,
-            &mut i.compile_args,
-            &mut i.install_args,
-            &mut i.import,
-            &mut i.prepare,
-            &mut i.script,
-            &mut i.configure_pre,
-            &mut i.configure_post,
-            &mut i.compile_pre,
-            &mut i.compile_post,
-            &mut i.install_pre,
-            &mut i.install_post,
-            &mut i.post_load,
-        ] {
-            *list = filter_conditionals(list, v);
-        }
-    }
-
     fn apply_env(&mut self) {
-        for setv in self.i.env.clone() {
-            let Some((k, v)) = setv.split_once('=') else {
-                continue;
-            };
-            let v = self.expand(v);
-            if k == "S" {
-                self.src.clone_from(&v);
-            }
-            self.vars.insert(k.to_string(), v);
+        apply_env(&mut self.vars, &self.i.env);
+        if let Some(s) = self.vars.get("S").filter(|s| !s.is_empty()) {
+            self.src.clone_from(s);
         }
     }
 
@@ -580,21 +747,11 @@ impl<'a> BuildEnv<'a> {
     }
 
     fn build_in_image(&mut self) -> Result<Vec<String>, String> {
-        if self.i.engine.is_empty() && !self.i.script.is_empty() {
-            self.i.engine = "none".into();
-        }
         info!(
             "building version {} of {} using {}",
-            self.version,
-            self.pkg.full_name,
-            if self.i.engine.is_empty() {
-                "auto"
-            } else {
-                &self.i.engine
-            }
+            self.version, self.pkg.full_name, self.i.engine
         );
         self.init_dir()?;
-        self.apply_conditionals();
 
         // env, for the source URLs and $S; applied for good after the
         // imports, so that it can use what they set (and appends once)
@@ -606,22 +763,21 @@ impl<'a> BuildEnv<'a> {
 
         self.apply_patches()?;
         if self.i.engine.is_empty() || self.i.engine == "auto" {
-            let s = self.img_path(&self.src);
+            let s = self.vm.image_path(&self.src).ok_or_else(|| {
+                format!(
+                    "cannot detect engine for S={} outside the build image",
+                    self.src
+                )
+            })?;
             let (engine, opts) = plan::detect_engine(|f| self.img().exists(&format!("{s}/{f}")))
                 .ok_or("could not detect build type")?;
             info!("detected build engine: {engine}");
             self.i.engine = engine.to_string();
             self.i.options.extend(opts.iter().map(|o| (*o).to_string()));
-        }
-        if self.i.engine == "python" && !self.i.import.iter().any(|m| m == PYTHON_IMPORT) {
-            // as python_do_standard_package
-            self.i.import.push(PYTHON_IMPORT.into());
+            add_python_import(&mut self.i);
         }
         self.do_import()?;
         self.apply_env();
-        if let Some(s) = self.vars.get("S").filter(|s| !s.is_empty()) {
-            self.src.clone_from(s);
-        }
         let prepare = self.i.prepare.clone();
         self.hooks(&self.src.clone(), &prepare)?;
 
@@ -958,45 +1114,8 @@ impl<'a> BuildEnv<'a> {
 
     // ---- patches & imports ---------------------------------------------
 
-    /// The patch files, `files/`-relative: `patches` with globs expanded.
-    fn patch_files(&self) -> Result<Vec<String>, String> {
-        let files = self.pkg.dir.join("files");
-        let mut out = Vec::new();
-        for patch in &self.i.patches {
-            if !patch.contains(['*', '[']) {
-                out.push(patch.clone());
-                continue;
-            }
-            let (dir, pat) = patch.rsplit_once('/').unwrap_or(("", patch));
-            let mut found: Vec<String> = fs::read_dir(files.join(dir))
-                .into_iter()
-                .flatten()
-                .flatten()
-                .map(|e| e.file_name().to_string_lossy().into_owned())
-                .filter(|n| glob_match(pat, n))
-                .map(|n| {
-                    if dir.is_empty() {
-                        n
-                    } else {
-                        format!("{dir}/{n}")
-                    }
-                })
-                .collect();
-            if found.is_empty() {
-                return Err(format!("no patch matches {patch} in {}", files.display()));
-            }
-            found.sort_by(|a, b| util::compare_versions(a, b).then(a.cmp(b)));
-            out.extend(found);
-        }
-        Ok(out)
-    }
-
     fn apply_patches(&self) -> Result<(), String> {
-        for patch in self.patch_files()? {
-            let host = self.pkg.dir.join("files").join(&patch);
-            if !host.is_file() {
-                return Err(format!("missing patch file: {}", host.display()));
-            }
+        for patch in &self.i.patches {
             info!("Applying patch {patch}");
             let p = format!("{}/{patch}", self.var("FILESDIR"));
             let q = util::shell_quote(&p);
