@@ -240,7 +240,7 @@ impl BuildEnv<'_> {
         // no .la files: https://wiki.gentoo.org/wiki/Project:Quality_Assurance/Handling_Libtool_Archives
         let img = self.img();
         let dist = self.img_path(&self.dist);
-        if !self.i.has_option("keep_la_files") {
+        if !self.i.has_option("keep_la_files") && self.var("KEEP_LA_FILES").is_empty() {
             for p in img.find_files(&dist, &["*.la"]) {
                 info!("remove: $D/{p}");
                 img.remove(&format!("{dist}/{p}"))
@@ -534,7 +534,7 @@ impl BuildEnv<'_> {
             }
         });
 
-        if self.i.has_option("skip_symlinks") {
+        if self.i.has_option("skip_symlinks") || !self.var("SKIPSYMLINKS").is_empty() {
             // keep the packages out of azusa.symlinks, as skipsymlinks
             let main = self.d("/pkg/main");
             for name in &subs {
