@@ -351,39 +351,64 @@ pub fn split_version(v: &str) -> Vec<String> {
     parts
 }
 
+/// Separate the recipe's `-rN` revision from the upstream version. A
+/// letter "r" in the upstream version (e.g. OpenSSL 1.1.1r) is ordinary.
+pub(crate) fn split_revision(v: &str) -> (&str, Option<&str>) {
+    if let Some((base, revision)) = v.rsplit_once("-r")
+        && !revision.is_empty()
+        && revision.bytes().all(|b| b.is_ascii_digit())
+    {
+        return (base, Some(revision));
+    }
+    (v, None)
+}
+
 /// Compare versions by component. Prerelease suffixes sort before the
 /// corresponding release, revisions and other extra components after it.
 pub fn compare_versions(a: &str, b: &str) -> Ordering {
-    fn rank(part: &str) -> u8 {
-        match part.trim_start_matches('~').to_ascii_lowercase().as_str() {
-            "dev" | "snapshot" => 0,
-            "alpha" => 1,
-            "beta" => 2,
-            "pre" | "preview" => 3,
-            "rc" => 4,
-            "" => 5,
-            "r" => 6,
-            _ if part.starts_with(|c: char| c.is_ascii_digit()) => 7,
-            _ => 8,
+    #[derive(PartialEq, Eq, PartialOrd, Ord)]
+    enum Part<'a> {
+        Dev,
+        Alpha,
+        Beta,
+        Preview,
+        Rc,
+        End,
+        Number(usize, &'a str),
+        Other(&'a str),
+    }
+    fn number(n: &str) -> (usize, &str) {
+        let n = n.trim_start_matches('0');
+        (n.len(), n)
+    }
+    fn part(s: &str) -> Part<'_> {
+        match s.trim_start_matches('~').to_ascii_lowercase().as_str() {
+            "dev" | "snapshot" => Part::Dev,
+            "alpha" => Part::Alpha,
+            "beta" => Part::Beta,
+            "pre" | "preview" => Part::Preview,
+            "rc" => Part::Rc,
+            "" => Part::End,
+            _ if s.starts_with(|c: char| c.is_ascii_digit()) => {
+                let (len, n) = number(s);
+                Part::Number(len, n)
+            }
+            _ => Part::Other(s),
         }
     }
+    let (a, ra) = split_revision(a);
+    let (b, rb) = split_revision(b);
     let pa = split_version(a);
     let pb = split_version(b);
     for i in 0..pa.len().max(pb.len()) {
-        let va = pa.get(i).map_or("", String::as_str);
-        let vb = pb.get(i).map_or("", String::as_str);
-        let ord = match (rank(va), rank(vb)) {
-            (7, 7) => {
-                let (a, b) = (va.trim_start_matches('0'), vb.trim_start_matches('0'));
-                a.len().cmp(&b.len()).then(a.cmp(b))
-            }
-            (a, b) => a.cmp(&b).then(va.cmp(vb)),
-        };
+        let va = pa.get(i).map_or(Part::End, |s| part(s));
+        let vb = pb.get(i).map_or(Part::End, |s| part(s));
+        let ord = va.cmp(&vb);
         if ord != Ordering::Equal {
             return ord;
         }
     }
-    Ordering::Equal
+    ra.map(number).cmp(&rb.map(number))
 }
 
 /// Single-quote `s` for a POSIX shell.
@@ -564,6 +589,9 @@ mod tests {
         assert_eq!(compare_versions("1.10", "1.9"), Ordering::Greater);
         assert_eq!(compare_versions("1.2.13", "1.2.13"), Ordering::Equal);
         assert_eq!(compare_versions("3p9", "3p10"), Ordering::Less);
+        assert_eq!(compare_versions("1.1.1q", "1.1.1r"), Ordering::Less);
+        assert_eq!(compare_versions("1.1.1r", "1.1.1s"), Ordering::Less);
+        assert_eq!(compare_versions("1.0-rc1", "1.0-RC2"), Ordering::Less);
         assert_eq!(compare_versions("1.0", "1.0.1"), Ordering::Less);
         for [a, b] in [
             "1.2-dev",
@@ -574,6 +602,8 @@ mod tests {
             "1.2-rc10",
             "1.2",
             "1.2-r1",
+            "1.2-r10",
+            "1.2.1",
         ]
         .array_windows()
         {

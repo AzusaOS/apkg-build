@@ -444,13 +444,7 @@ impl Package {
 
 /// `1.2-r3` without its revision.
 pub fn strip_revision(v: &str) -> &str {
-    if let Some((base, rev)) = v.rsplit_once("-r")
-        && !rev.is_empty()
-        && rev.bytes().all(|b| b.is_ascii_digit())
-    {
-        return base;
-    }
-    v
+    crate::util::split_revision(v).0
 }
 
 /// A completely written temporary file next to its destination. In a
