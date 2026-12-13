@@ -33,9 +33,20 @@ pub fn path() -> PathBuf {
 
 /// Clone the repository if there is no checkout yet.
 pub fn ensure() -> Result<PathBuf, String> {
+    ensure_with_offline(false)
+}
+
+/// Locate the recipes checkout. In offline mode never attempt a clone.
+pub fn ensure_with_offline(offline: bool) -> Result<PathBuf, String> {
     let p = path();
-    if p.exists() {
+    if p.is_dir() {
         return Ok(p);
+    }
+    if offline {
+        return Err(format!(
+            "no local recipes directory at {} (offline). Set APKG_RECIPES or run apkg-build update first",
+            p.display()
+        ));
     }
     info!("Repository not found, checking out to {}...", p.display());
     let st = Command::new("git")

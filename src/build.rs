@@ -277,6 +277,9 @@ pub(crate) fn export(
     made: &[String],
     out_dir: &Path,
 ) -> Result<Vec<PathBuf>, String> {
+    if made.is_empty() {
+        return Err("build did not produce any matching .squashfs packages".into());
+    }
     let mut out = Vec::new();
     for p in made {
         let name = p.rsplit('/').next().unwrap_or(p);
@@ -776,13 +779,15 @@ impl<'a> BuildEnv<'a> {
         self.img()
             .copy_in(tgt, &work_tgt)
             .map_err(|e| format!("{work_tgt}: {e}"))?;
+        if self.i.has_option("no_extract") {
+            return Ok(());
+        }
         let Some(cmd) = extract_cmd(fname) else {
             return Ok(());
         };
         info!("extracting {fname}...");
-        if let Err(e) = self.run_in(&self.workdir.clone(), &cmd) {
-            info!("Failed: {e}");
-        }
+        self.run_in(&self.workdir, &cmd)
+            .map_err(|e| format!("extracting {fname}: {e}"))?;
         if self.src.is_empty() {
             self.detect_src();
         }

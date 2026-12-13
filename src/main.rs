@@ -87,11 +87,11 @@ struct BuildOpts {
     /// without apkg (to start a new architecture, or while apkg or a
     /// critical package is broken). IMAGE: debian (the default), alpine, or
     /// a registry reference. Only --unsigned packages are in /pkg/main.
-    #[arg(long, value_name = "IMAGE", num_args = 0..=1, default_missing_value = "debian")]
+    #[arg(long, value_name = "IMAGE", num_args = 0..=1, require_equals = true, default_missing_value = "debian")]
     bootstrap: Option<String>,
     /// Bootstrap mode: a package of the distribution to install with the
     /// build tools; repeatable.
-    #[arg(long, value_name = "NAME")]
+    #[arg(long, value_name = "NAME", requires = "bootstrap")]
     bootstrap_pkg: Vec<String>,
     /// An unsigned package the build sees in /pkg/main, over the
     /// repository's (to build against one not released yet): a
@@ -134,9 +134,6 @@ fn find(repo: &Path, name: &str) -> Result<Package, String> {
 fn cmd_build(repo: &Path, name: &str, opts: &BuildOpts) -> Result<(), String> {
     info!("Using repository found in {}", repo.display());
     let out = apkg_build::build_package(repo, name, &opts.settings())?;
-    if out.is_empty() {
-        info!("Build finished, but no package was written");
-    }
     for p in out {
         info!("Package: {}", p.display());
     }
@@ -145,7 +142,11 @@ fn cmd_build(repo: &Path, name: &str, opts: &BuildOpts) -> Result<(), String> {
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
-    let repo = match repo::ensure() {
+    let offline = match &cli.cmd {
+        Cmd::Build { opts, .. } | Cmd::Shell { opts, .. } => opts.offline,
+        _ => false,
+    };
+    let repo = match repo::ensure_with_offline(offline) {
         Ok(p) => p,
         Err(e) => {
             info!("{e}");
