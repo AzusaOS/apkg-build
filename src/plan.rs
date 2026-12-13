@@ -59,10 +59,36 @@ fn run(dir: &str, argv: Vec<String>) -> Step {
     }
 }
 
-/// A word naming a make/ninja target rather than a `VAR=value` or an
-/// option.
-fn is_target(arg: &str) -> bool {
-    !arg.starts_with('-') && !arg.contains('=')
+/// An option's value (e.g. the "2" of "-j 2") isn't an install target.
+/// Make's jobs and load options take *optional* numeric operands.
+fn has_target(tool: &str, args: &[String]) -> bool {
+    let mut words = args.iter().map(String::as_str).peekable();
+    while let Some(word) = words.next() {
+        if word == "--" {
+            return words.any(|w| !w.contains('='));
+        }
+        if !word.starts_with('-') && !word.contains('=') {
+            return true;
+        }
+        let operand = if tool == "ninja" {
+            matches!(word, "-C" | "-d" | "-f" | "-j" | "-k" | "-l" | "-t" | "-w")
+        } else {
+            match word {
+                "-j" | "--jobs" => words.peek().is_some_and(|v| v.parse::<usize>().is_ok()),
+                "-l" | "--load-average" | "--max-load" => {
+                    words.peek().is_some_and(|v| v.parse::<f64>().is_ok())
+                }
+                "-C" | "--directory" | "-E" | "--eval" | "-f" | "--file" | "--makefile" | "-I"
+                | "--include-dir" | "-o" | "--old-file" | "--assume-old" | "-W" | "--what-if"
+                | "--new-file" | "--assume-new" => true,
+                _ => false,
+            }
+        };
+        if operand {
+            words.next();
+        }
+    }
+    false
 }
 
 impl Layout<'_> {
@@ -106,7 +132,7 @@ impl Layout<'_> {
     fn install_cmd(&self, tool: &str, fixed: &[String]) -> Vec<String> {
         let extra = self.expanded(&self.i.install_args);
         let mut argv = vec![tool.to_string()];
-        if !extra.iter().any(|a| is_target(a)) {
+        if !has_target(tool, &extra) {
             argv.push("install".into());
         }
         argv.extend(fixed.iter().cloned());
@@ -649,6 +675,27 @@ mod tests {
                 format!("{s}: make install DESTDIR=/build/foo-1.0/dist PREFIX=/pkg/main/foo"),
             ]
         );
+    }
+
+    #[test]
+    fn install_targets_and_option_values() {
+        for (tool, args, target) in [
+            ("make", vec!["-j", "2"], false),
+            ("make", vec!["--jobs", "4", "-C", "subdir"], false),
+            ("make", vec!["-j", "install-strip"], true),
+            ("make", vec!["-j2", "DESTDIR=/path"], false),
+            ("make", vec!["-f", "sub.mk", "install-lib"], true),
+            ("ninja", vec!["-k", "0", "-C", "output"], false),
+            ("ninja", vec!["-f", "alt.ninja", "install-lib"], true),
+        ] {
+            let i = Instructions {
+                install_args: args.iter().map(|s| s.to_string()).collect(),
+                ..Instructions::default()
+            };
+            let cmd = layout(&i, &vars()).install_cmd(tool, &[]);
+            assert_eq!(cmd.contains(&"install".to_string()), !target, "{cmd:?}");
+            assert!(cmd.ends_with(&i.install_args));
+        }
     }
 
     #[test]
