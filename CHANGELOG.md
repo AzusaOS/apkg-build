@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0](https://github.com/AzusaOS/apkg-build/compare/v0.2.2...v0.3.0) - 2026-12-13
+
+### Other
+
+- arm bootstrap now waits on nixvm#39 (speed), not #37
+- nixvm 0.0.17, fstool 0.6.1; drop the nixvm#35/#36 workarounds
+- Bootstrap mode: build on a Debian (or other) root without apkg
+- Builds write to an ext4 disk image, never to host directories
+- build.toml downloads fall back to Gentoo's distfiles mirrors
+- scripts to engine settings, or kept whole as a script hook
+- link libraries into dev and lib to lib64, as the scripts do
+- hooks with the scripts' helpers, more engines and sources
+- build.toml conditionals: negation, alternatives and globs
+- Guest root writes in read-only directories
+
 ## [0.2.2](https://github.com/AzusaOS/apkg-build/compare/v0.2.1...v0.2.2) - 2026-12-12
 
 ### Other
