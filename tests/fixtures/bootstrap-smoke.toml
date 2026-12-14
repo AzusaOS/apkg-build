@@ -1,0 +1,63 @@
+# KVM smoke test for the stage runner. This small test fixture copies the
+# Debian compiler and its dependencies and only rebuilds zlib from source.
+# Its packages are for tests only. Never publish them as a real system.
+epoch = 1767225600
+verify = '''
+cd /tmp
+test ! -e /etc/debian_version
+printf '%s\n' '#include <zlib.h>' '#include <errno.h>' '#include <stdio.h>' 'int main(void) { puts(zlibVersion()); }' > hello.c
+# Link the exact archive from this generation, even when the seed also
+# shipped a shared copy of libz for its tools.
+cc -I/pkg/main/sys-libs.zlib.dev/include hello.c /pkg/main/sys-libs.zlib.libs/lib64/libz.a -o hello
+./hello
+test "$(./hello)" = 1.3.1
+'''
+[[package]]
+name = "sys-libs/glibc"
+version = "1"
+outputs = ["core", "libs"]
+script = '''
+mkdir -p "$D$core" "$D$libs"
+if [[ -e /etc/debian_version ]]; then
+    test "$APKG_STAGE" = 1
+    mkdir -p "$D$core/bin" "$D$core/sbin" "$D$libs/lib64" \
+        "$D$core/lib/gcc/x86_64-linux-gnu/14" "$D$core/lib/x86_64-linux-gnu"
+    cp -L /sbin/ldconfig "$D$core/sbin/"
+    cp -a /usr/include "$D$core/"
+    # Debian places the asm headers under its multiarch include prefix.
+    cp -rL /usr/include/x86_64-linux-gnu/asm "$D$core/include/"
+    gccdir=/usr/lib/gcc/x86_64-linux-gnu/14
+    gccbin=$(dirname "$(gcc -print-prog-name=cc1)")
+    mkdir -p "$D$core/libexec/gcc/x86_64-linux-gnu/14"
+    cp -L "$gccbin"/{cc1,collect2,lto-wrapper} "$(gcc -print-file-name=liblto_plugin.so)" "$D$core/libexec/gcc/x86_64-linux-gnu/14/"
+    cp -a "$gccdir"/{include,crt*.o,libgcc*.a,libgcc_s.so} "$D$core/lib/gcc/x86_64-linux-gnu/14/"
+    cp -L /usr/lib/x86_64-linux-gnu/{libc.so*,libc_nonshared.a,*crt*.o,libgcc_s.so.1} "$D$core/lib/x86_64-linux-gnu/"
+    cp -L "$(gcc -print-file-name=libgcc_s.so.1)" "$D$libs/lib64/"
+    for name in bash env mksquashfs mkdir cp mv chmod cat sed grep tee date head sort tr cut \
+                rm ln rmdir touch expr uname wc dirname basename make tar gzip gcc as ld ar ranlib nm strip; do
+        path=$(type -P "$name")
+        cp -L "$path" "$D$core/bin/$name"
+    done
+    for path in "$D$core"/bin/* "$gccbin"/{cc1,collect2,lto-wrapper}; do
+        for file in $(ldd "$path" | awk '{for(i=1;i<=NF;i++) if ($i ~ /^\//) print $i}'); do
+            cp -L "$file" "$D$libs/lib64/"
+        done
+    done
+    for tool in gcc ar ranlib nm; do ln -s "$tool" "$D$core/bin/$CHOST-$tool"; done
+    ln -s gcc "$D$core/bin/cc"
+else
+    cp -a "$core/"* "$D$core/"
+    cp -a "$libs/lib64" "$D$libs/"
+fi
+'''
+[[package]]
+name = "sys-libs/zlib"
+version = "1.3.1"
+source = "https://zlib.net/fossils/zlib-1.3.1.tar.gz"
+size = 1512791
+sha256 = "9a93b2b7dfdac77ceba5a558a580e74667dd6fede4585b91eefb60f03b72df23"
+outputs = ["core", "dev", "libs"]
+script = '''
+./configure --prefix="$core" --libdir="$libs/lib64" --includedir="$dev/include"
+build_install
+'''

@@ -10,10 +10,8 @@ a software CPU elsewhere. The default root comes from signed Azusa packages
 fetched on demand. No guest kernel, container runtime or root access is
 required.
 
-> **Version note** — This README tracks `master`. The `check`, `plan` and
-> `refresh-hashes` commands, strict mode, explicit source uploads, conversion
-> previews, output declarations, `--allow-empty` and the offline changes
-> are newer than v0.3.0. Install from this checkout to use them.
+> **Version note** — The three-stage `bootstrap` command and `--unsigned-root`
+> are on `master` after v0.4.0. Build this checkout to use them.
 
 ## Features
 
@@ -22,6 +20,7 @@ required.
 - Inspect the selected build, review conversions and verify source digests.
 - Target amd64, arm64 and 386 on AzusaOS. Bootstrap on a distribution root
   for amd64, arm64 or 32-bit ARM.
+- [Bootstrap a complete amd64 toolchain](#three-stage-bootstrap) without an Azusa database or recipes checkout.
 - Produce root-owned SquashFS packages split into core, libs, dev, doc,
   fonts and modules, using `SOURCE_DATE_EPOCH` from the selected recipe.
 
@@ -35,7 +34,7 @@ You can also point `APKG_RECIPES` at a local tree without Git. In that case
 the builder falls back to file modification times.
 
 ```bash
-v=v0.3.0  # the release to install
+v=v0.4.0  # the release to install
 curl -fL "https://github.com/AzusaOS/apkg-build/releases/download/$v/apkg-build-$v-linux-x86_64.tar.gz" | tar xz
 ./apkg-build --version
 ```
@@ -85,6 +84,7 @@ all four archives are present
 ## Usage
 
 ```bash
+apkg-build bootstrap --dry-run            # preview the standalone three-stage build
 apkg-build update                         # git pull the recipes repository
 apkg-build build zlib                     # by name...
 apkg-build build sys-libs/zlib            # ...or category/name
@@ -139,8 +139,9 @@ An interactive shell returns the guest's exit status.
 | `--bootstrap[=IMAGE]` | Build on a distribution's root instead of AzusaOS's, without apkg (see [Bootstrap Mode](#bootstrap-mode)); `IMAGE` is `debian` (the default), `alpine` or a registry reference |
 | `--bootstrap-pkg NAME` | Install an extra distribution package with the tools. Requires `--bootstrap` and can be repeated |
 | `--unsigned PATH` | An unsigned package (`<name>.<os>.<arch>.squashfs`) or a directory of them, served in `/pkg/main` over the repository's, to build against packages not released yet; repeatable |
+| `--unsigned-root` | Use only the packages passed with `--unsigned` for the entire amd64 guest. Incompatible with `--bootstrap`. |
 
-When running as root with an existing `/var/lib/apkg/unsigned/`, the builder
+When running a regular build as root with an existing `/var/lib/apkg/unsigned/`, the builder
 also publishes a copy there for the local daemon. Publication is best effort.
 An identical source and destination file is left in place.
 
@@ -205,6 +206,47 @@ checkouts that need a network connection cannot work offline.
 For bootstrap, use the same image, target and list of `--bootstrap-pkg`
 values when warming the cache. A floating registry tag must previously have
 been resolved online. Prefer a digest when repeatability matters.
+
+## Three-stage bootstrap
+
+The experimental `bootstrap` command builds an amd64 base without an Azusa
+database, signed packages or a recipes checkout. It uses the
+[embedded package list](bootstrap/base.toml) and emits unsigned SquashFS
+packages into a new workspace. It never publishes to the local daemon.
+
+```bash
+cargo build --release --locked
+target/release/apkg-build bootstrap --arch amd64 --dry-run
+target/release/apkg-build bootstrap --arch amd64 -j8 --out-dir ./bootstrap-out
+```
+
+| Stage | Build environment |
+|-------|-------------------|
+| 1 | A pinned Debian image with build tools, or a complete unsigned seed. Each recipe can also use earlier outputs in this stage. |
+| 2 | Only the complete unsigned stage 1 package set, mounted read-only. |
+| 3 | Only the complete unsigned stage 2 package set, mounted read-only. |
+
+Each pass rebuilds the same list, including zlib, Linux userspace headers,
+glibc, binutils, GCC with C and C++, and tools for running recipes and
+creating packages. Each stage must compile and run test programs from its
+own packages before the next starts. Stages 2 and 3 run offline. The
+result is a build environment. A boot kernel and a full desktop system
+are outside this package list.
+
+Use `--through 1` or `--through 2` to stop early. Continue an interrupted
+run with the same options and `--resume`. It verifies completed packages
+against `bootstrap.json` and restarts the first unfinished package.
+Choose a new output directory for an independent run.
+
+```bash
+target/release/apkg-build bootstrap --out-dir ./bootstrap-out --resume -j8
+target/release/apkg-build shell --arch amd64 --offline --unsigned-root --unsigned ./bootstrap-out/stage3
+target/release/apkg-build bootstrap --unsigned-root --unsigned ./bootstrap-out/stage3 \
+    --offline --distfiles ./distfiles --out-dir ./next-run -j8
+```
+
+See the [bootstrap guide](bootstrap/README.md) for source preparation,
+seed requirements, verification status, the short KVM test and custom manifests.
 
 ## Bootstrap Mode
 
@@ -694,7 +736,7 @@ cargo clippy --locked --lib --no-default-features -- -D warnings
 RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps
 ```
 
-Five end-to-end tests use a Debian amd64 guest. Warm its tools once online
+Six end-to-end tests start with a Debian amd64 guest. Warm its tools once online
 and then run the fixtures offline. They use temporary recipes, disks and
 output directories and check the actual SquashFS contents.
 
@@ -705,7 +747,8 @@ rmdir "$recipes"
 cargo test --locked --offline --test guest -- --ignored --test-threads=1
 ```
 
-GitHub Actions runs the [guest suite](.github/workflows/guest.yml) weekly.
+GitHub Actions runs the [guest suite](.github/workflows/guest.yml) weekly
+and rebuilds zlib in [three stages](bootstrap/README.md#short-integration-test).
 Use **Debian guest tests → Run workflow** to run it manually. The ordinary
 CI jobs cover unit tests, CLI tests, documentation, Rust 1.95 and all four
 static binary targets.

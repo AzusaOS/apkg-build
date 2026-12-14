@@ -36,3 +36,9 @@ jobs:
           GUEST
       - name: Run offline guest fixtures
         run: cargo test --locked --offline --test guest -- --ignored --test-threads=1
+      - name: Rebuild zlib through three generations of unsigned amd64 packages
+        run: |
+          manifest=tests/fixtures/bootstrap-smoke.toml
+          cargo run --locked --offline -- bootstrap --arch amd64 --manifest "$manifest" --fetch-only
+          cargo run --locked --offline -- bootstrap --arch amd64 --manifest "$manifest" \
+            --offline --jobs 2 --disk-size 4 --out-dir "$RUNNER_TEMP/bootstrap-smoke"
