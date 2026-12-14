@@ -175,12 +175,9 @@ impl Manifest {
         Ok(manifest)
     }
 
-    fn validate(&self, settings: &Settings, through: u8) -> Result<(), String> {
+    fn validate(&self, settings: &Settings, through: u8) -> Result<crate::vm::Target, String> {
         if !(1..=3).contains(&through) {
             return Err("choose a final stage from 1 to 3".into());
-        }
-        if crate::vm::canonical_arch(&settings.arch)? != "amd64" {
-            return Err("the self-hosted bootstrap currently supports --arch amd64".into());
         }
         if settings.unsigned_root {
             settings.target()?;
@@ -188,7 +185,7 @@ impl Manifest {
         if settings.prefer_script || settings.upload_sources || settings.allow_empty {
             return Err("the staged builder controls the root, sources and outputs".into());
         }
-        Ok(())
+        crate::vm::arch_of(&settings.arch)
     }
 
     fn seed(settings: &Settings) -> String {
@@ -201,10 +198,11 @@ impl Manifest {
 
     /// Preview all jobs without fetching, writing files or starting a guest.
     pub fn plan(&self, settings: &Settings, through: u8) -> Result<String, String> {
-        self.validate(settings, through)?;
+        let target = self.validate(settings, through)?;
         let seed = Self::seed(settings);
         let mut lines = vec![format!(
-            "amd64, {} packages per stage, output {}",
+            "{}, {} packages per stage, output {}",
+            target.name,
             self.package.len(),
             settings.out_dir.display()
         )];
@@ -256,14 +254,14 @@ impl Manifest {
     /// A new run requires an empty output directory. Each stage after the
     /// first sees a frozen copy of the preceding stage's package list.
     pub fn run(&self, settings: &Settings, through: u8, resume: bool) -> Result<(), String> {
-        self.validate(settings, through)?;
+        let target = self.validate(settings, through)?;
         let root = &settings.out_dir;
         mkdir(root)?;
         let lock = fs::File::open(root).map_err(|e| e.to_string())?;
         lock.try_lock()
             .map_err(|e| format!("cannot lock bootstrap {}: {e}", root.display()))?;
         let path = root.join("bootstrap.json");
-        let seeds = settings.unsigned_images("linux.amd64")?;
+        let seeds = settings.unsigned_images(target.platform)?;
         let seed_hashes = seeds
             .iter()
             .map(|p| {
@@ -277,7 +275,7 @@ impl Manifest {
         let seed = Self::seed(settings);
         let identity = digest(
             serde_json::to_vec(&(
-                "amd64-v1",
+                format!("{}-v1", target.name),
                 self.epoch,
                 INIT,
                 &seed,
@@ -299,7 +297,7 @@ impl Manifest {
             for p in &self.package {
                 let files = if let Some(done) = state.completed.get(index) {
                     info!("stage{stage} {}: verifying checkpoint", p.name);
-                    done.verify(p, &dir)?
+                    done.verify(p, &dir, target.platform)?
                 } else {
                     info!(
                         "stage{stage} [{}/{}] {} {}",
@@ -376,7 +374,8 @@ impl Manifest {
                 .map_err(|e| format!("invalid bootstrap state: {e}"))?;
             if state.identity != identity {
                 return Err(
-                    "bootstrap seed, helper or epoch changed, use a fresh output directory".into(),
+                    "bootstrap target, seed, helper or epoch changed, use a fresh output directory"
+                        .into(),
                 );
             }
             state
@@ -444,6 +443,7 @@ impl Manifest {
             s.unsigned = produced.to_vec();
             s.offline = true;
             s.out_dir = dir.to_owned();
+            let target = s.target()?;
             let vm = s
                 .vm(repo, "verify")
                 .map_err(|e| format!("stage{stage} self-host check: {e}"))?;
@@ -454,6 +454,12 @@ impl Manifest {
                     "PATH=/bin:/sbin".into(),
                     "LD_LIBRARY_PATH=/lib64:/lib".into(),
                     format!("APKG_STAGE={stage}"),
+                    format!("ARCH={}", target.name),
+                    format!("BITS={}", target.bits),
+                    format!("CHOST={}", target.chost),
+                    format!("LIBSUFFIX={}", target.libsuffix),
+                    format!("KERNEL_ARCH={}", target.kernel_arch),
+                    format!("GLIBC_LOADER={}", target.loader),
                     "HOME=/root".into(),
                 ],
                 Output::Inherit,
@@ -497,13 +503,14 @@ impl State {
 }
 
 impl Completed {
-    fn verify(&self, entry: &Entry, dir: &Path) -> Result<Vec<PathBuf>, String> {
+    fn verify(&self, entry: &Entry, dir: &Path, platform: &str) -> Result<Vec<PathBuf>, String> {
+        let suffix = format!(".{platform}.squashfs");
         let prefix = format!("{}.", self.package.replace('/', "."));
         let mut missing: BTreeSet<_> = entry.outputs.iter().collect();
         for name in self.files.keys() {
             let Some(id) = entry.outputs.iter().find(|id| {
                 let base = format!("{prefix}{id}.{}", entry.version);
-                name.strip_suffix(".linux.amd64.squashfs")
+                name.strip_suffix(&suffix)
                     .and_then(|stem| stem.strip_prefix(&base))
                     .is_some_and(|rest| rest.is_empty() || (*id == "mod" && rest.starts_with('.')))
             }) else {
@@ -527,5 +534,47 @@ impl Completed {
                 Ok(path)
             })
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bootstrap_support_follows_the_guest_targets() {
+        let base = Manifest::parse(BASE).unwrap();
+        for target in crate::vm::TARGETS {
+            let mut settings = Settings::new(target.name);
+            let plan = base.plan(&settings, 3).unwrap();
+            assert_eq!(plan.matches("sys-apps/util-linux ").count(), 3);
+            assert_eq!(target.cpu, target.distro.arch());
+            assert_eq!(target.platform, format!("linux.{}", target.name));
+            assert_eq!(target.personality.is_some(), target.bits == 32);
+            settings.bootstrap = Some("debian".into());
+            assert!(settings.target().is_ok());
+            settings.bootstrap = None;
+            settings.unsigned_root = true;
+            settings.unsigned.push("seed".into());
+            assert_eq!(settings.target().unwrap().platform, target.platform);
+        }
+    }
+
+    #[test]
+    fn checkpoints_reject_packages_of_another_platform() {
+        let entry = Manifest::parse(BASE).unwrap().package.remove(0);
+        let record = Completed {
+            stage: 1,
+            package: entry.name.clone(),
+            recipe: entry.key().unwrap(),
+            files: BTreeMap::from([(
+                "sys-libs.zlib.core.1.3.1.linux.amd64.squashfs".into(),
+                String::new(),
+            )]),
+        };
+        let err = record
+            .verify(&entry, Path::new("."), "linux.arm")
+            .unwrap_err();
+        assert!(err.contains("invalid checkpoint filename"), "{err}");
     }
 }

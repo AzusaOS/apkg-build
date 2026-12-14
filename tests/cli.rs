@@ -151,7 +151,7 @@ source = ["https://example.invalid/$P.tar.gz"]
         assert!(plan.contains(expected), "{expected}: {plan}");
     }
     f.run(&["check", "--script", "pkg"], 1);
-    f.run(&["plan", "--bootstrap", "--arch", "i686", "pkg"], 1);
+    f.run(&["plan", "--bootstrap", "--arch", "i686", "pkg"], 0);
     f.run(&["plan", "--arch", "arm", "pkg"], 1);
     f.run(&["plan", "--bootstrap", "--arch", "arm", "pkg"], 0);
     assert!(!f.0.join("cache").exists());
@@ -255,10 +255,30 @@ fn bootstrap_preview_and_validation_need_no_checkout() {
     );
     assert!(plan.contains("stage1  unsigned packages only"));
     assert!(!plan.contains("stage2") && !plan.contains("debian"));
+    for (arch, canonical) in [
+        ("amd64", "amd64"),
+        ("arm", "arm"),
+        ("armhf", "arm"),
+        ("armv7l", "arm"),
+        ("armv6", "armv6"),
+        ("aarch64", "arm64"),
+        ("i686", "386"),
+    ] {
+        for seed in [false, true] {
+            let mut args = vec!["bootstrap", "--dry-run", "--arch", arch];
+            if seed {
+                args.extend(["--unsigned-root", "--unsigned", "seed"]);
+            }
+            let (result, _) = f.run(&args, 0);
+            assert!(result.starts_with(&format!("{canonical}, ")), "{result}");
+            assert_eq!(result.matches("sys-devel/gcc ").count(), 3);
+            assert_eq!(result.contains("debian"), !seed);
+        }
+    }
     assert!(
-        f.run(&["bootstrap", "--dry-run", "--arch", "arm64"], 1)
+        f.run(&["bootstrap", "--dry-run", "--arch", "unknown"], 1)
             .1
-            .contains("amd64")
+            .contains("unsupported arch")
     );
     for args in [
         &["bootstrap", "--through", "4"][..],
@@ -315,6 +335,9 @@ script = "exit 1"
     fs::write(&manifest, good).unwrap();
     fs::write(&archive, "abc").unwrap();
     f.run(&args, 0);
+    let mut arm = args.to_vec();
+    arm.extend(["--arch", "arm"]);
+    f.run(&arm, 0);
     fs::write(&archive, "xyz").unwrap();
     assert!(f.run(&args, 1).1.contains("sha256 mismatch"));
     for bad in [

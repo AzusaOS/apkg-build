@@ -4,7 +4,7 @@
 //! [azusa-opensource-recipes]. The guest runs in [nixvm](https://docs.rs/nixvm)
 //! on the signed Azusa package tree, a [distribution root](crate::bootstrap)
 //! or an unsigned package set. [`stages::Manifest`] builds a three-stage
-//! amd64 toolchain without an external recipes repository.
+//! toolchain without an external recipes repository.
 //! Each build gets its own sparse disk and exports SquashFS subpackages.
 //! The host handles downloads, recipe metadata and export.
 //!
@@ -56,7 +56,7 @@ pub mod vm;
 
 use std::path::{Path, PathBuf};
 
-use build::{BuildEnv, GUEST_RECIPES};
+use build::{BuildEnv, GUEST_BUILD, GUEST_RECIPES};
 pub use build::{Settings, refresh_hashes};
 use recipe::{Package, Recipe};
 
@@ -107,7 +107,11 @@ pub fn shell(repo: &Path, name: Option<&str>, settings: &Settings) -> Result<i32
     let env = [
         "HOME=/root".to_string(),
         format!("LC_ALL={}", settings.locale()),
-        "PATH=/usr/sbin:/usr/bin:/sbin:/bin".into(),
+        if settings.bootstrap.is_some() && settings.target()?.name == "386" {
+            format!("PATH={GUEST_BUILD}/bin:/usr/sbin:/usr/bin:/sbin:/bin")
+        } else {
+            "PATH=/usr/sbin:/usr/bin:/sbin:/bin".into()
+        },
     ];
     let code = vm.interactive(&cwd, vec!["/bin/bash".into(), "-l".into()], &env);
     vm.cleanup(settings.keep);

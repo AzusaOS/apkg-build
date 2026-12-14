@@ -27,7 +27,7 @@ cli = ["dep:clap"]
 # QEMU guest + SSH the Go version used.
 nixvm = { version = "0.0.17", default-features = false, features = ["apkg", "images", "rsemu"] }
 # build images: ext4 in a sparse file (the version nixvm uses)
-fstool = { version = "0.6.1", default-features = false, features = ["std", "ext"] }
+fstool = { version = "0.6.1", default-features = false, features = ["std", "ext", "squashfs", "gzip"] }
 # HTTP(S) for source downloads and Repology; the same client nixvm/apkg use.
 rsurl = { version = "0.1.22", default-features = false, features = ["purecrypto-tls"] }
 clap = { version = "4", features = ["derive"], optional = true }

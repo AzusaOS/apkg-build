@@ -8,7 +8,11 @@ use nixvm::fs::{FsToolMount, MountFs, NodeKind};
 use crate::image::Image;
 use crate::vm::IMAGE_ROOT;
 
-pub(crate) fn assemble(image: &Image, packages: &[(String, PathBuf)]) -> Result<(), String> {
+pub(crate) fn assemble(
+    image: &Image,
+    packages: &[(String, PathBuf)],
+    needs_setarch: bool,
+) -> Result<(), String> {
     let mut links = BTreeMap::new();
     let dirs = [
         "bin",
@@ -46,7 +50,10 @@ pub(crate) fn assemble(image: &Image, packages: &[(String, PathBuf)]) -> Result<
             }
         }
     }
-    for tool in ["bin/env", "bin/bash", "bin/mksquashfs"] {
+    for tool in ["bin/env", "bin/bash", "bin/mksquashfs"]
+        .into_iter()
+        .chain(needs_setarch.then_some("bin/setarch"))
+    {
         if !links.contains_key(tool) {
             return Err(format!(
                 "unsigned root is missing /{tool} in its package set"

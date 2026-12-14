@@ -18,7 +18,7 @@ struct Cli {
 enum Cmd {
     /// Update (git pull) the recipes repository.
     Update,
-    /// Build an independent amd64 base system from source in three stages.
+    /// Build an independent base system from source in three stages.
     Bootstrap(BootstrapOpts),
     /// Build a package by category/name or unambiguous name.
     Build {
@@ -64,8 +64,8 @@ struct BootstrapOpts {
     /// Use an alternative self-contained stage manifest.
     #[arg(long, value_name = "FILE")]
     manifest: Option<PathBuf>,
-    /// Target architecture of the self-hosted system.
-    #[arg(long, default_value = "amd64")]
+    /// Target architecture of the self-hosted system (amd64, arm64, arm, armv6 or 386).
+    #[arg(long, default_value_t = vm::host_arch().to_string())]
     arch: String,
     /// Initial distribution image for stage 1 (default Debian).
     #[arg(long)]
@@ -170,7 +170,7 @@ struct TargetOpts {
     /// Select a package version (default: the latest).
     #[arg(short = 'V', long = "pkg-version", alias = "ver")]
     version: Option<String>,
-    /// Target architecture: amd64, arm64, 386 (AzusaOS only) or arm (bootstrap only).
+    /// Target architecture (amd64, arm64, 386, arm or armv6).
     #[arg(long, default_value_t = vm::host_arch().to_string())]
     arch: String,
     /// Guest CPUs (default: all).

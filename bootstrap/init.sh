@@ -3,7 +3,8 @@ set -eo pipefail
 core=/pkg/main/$PKG.core.$PVRF
 dev=/pkg/main/$PKG.dev.$PVRF
 libs=/pkg/main/$PKG.libs.$PVRF
-glibc=/pkg/main/sys-libs.glibc.dev.linux.amd64
+glibc=/pkg/main/sys-libs.glibc.dev.linux.$ARCH
+libdir=lib$LIBSUFFIX
 zdev=/pkg/main/sys-libs.zlib.dev
 zlibs=/pkg/main/sys-libs.zlib.libs
 gmp=/pkg/main/dev-libs.gmp.core

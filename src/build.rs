@@ -30,7 +30,7 @@ pub const IMAGE_OUT: &str = "/out";
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct Settings {
-    /// Target architecture, as Azusa names it (`amd64`, `arm64`, `386`, `arm`).
+    /// Target architecture, as Azusa names it (`amd64`, `arm64`, `386`, `arm`, `armv6`).
     pub arch: String,
     /// Version to build; the latest when `None`.
     pub version: Option<String>,
@@ -200,22 +200,23 @@ impl Settings {
             if self.bootstrap.is_some() || !self.bootstrap_packages.is_empty() {
                 return Err("an unsigned root cannot use a distribution image or tools".into());
             }
-            if target.platform != "linux.amd64" {
-                return Err("unsigned roots currently support amd64".into());
-            }
             if self.unsigned.is_empty() {
                 return Err("unsigned root requires package images".into());
             }
             return Ok(target);
         }
-        match (target.platform, self.bootstrap.is_some()) {
-            ("linux.arm", false) => Err("arm requires --bootstrap".into()),
-            ("linux.386", true) => Err("no bootstrap root for arch 386".into()),
-            (_, false) if !self.bootstrap_packages.is_empty() => {
-                Err("--bootstrap-pkg requires --bootstrap".into())
+        if self.bootstrap.is_none() {
+            if target.bootstrap_only {
+                return Err(format!(
+                    "{} requires --bootstrap or --unsigned-root",
+                    target.name
+                ));
             }
-            _ => Ok(target),
+            if !self.bootstrap_packages.is_empty() {
+                return Err("--bootstrap-pkg requires --bootstrap".into());
+            }
         }
+        Ok(target)
     }
 
     /// The sandbox for building `pkg`, its state under the cache directory.
@@ -259,6 +260,9 @@ impl Settings {
         let image = Image::create(&run.image, self.disk_size)
             .map_err(|e| format!("{}: {e}", run.image.display()))?;
         ldconfig_stub(&image)?;
+        if arch == "386" && self.bootstrap.is_some() {
+            multilib_compilers(&image, target.chost)?;
+        }
         let image_mounts = vec![
             ImageMount {
                 dir: IMAGE_BUILD.into(),
@@ -299,7 +303,7 @@ impl Settings {
             ];
             let env = [
                 format!("A={arch}"),
-                format!("C={}", arch_info(arch)?.0),
+                format!("C={}", target.chost),
                 "PATH=/usr/sbin:/usr/bin:/sbin:/bin".into(),
             ];
             vm.run("/", &argv, &env, Output::Inherit)
@@ -392,6 +396,29 @@ fn ldconfig_stub(image: &Image) -> Result<(), String> {
         .map_err(|e| format!("{}: {e}", image.path().display()))
 }
 
+/// The Debian amd64 seed supplies both ABIs. Select its i386 tools for
+/// ordinary calls and for recipes using the CHOST-prefixed names. These
+/// wrappers are confined to the seed disk and never enter an unsigned root.
+fn multilib_compilers(image: &Image, chost: &str) -> Result<(), String> {
+    for tool in ["cc", "gcc", "cpp", "g++", "c++", "as", "ld", "ld.bfd"] {
+        let flags = match tool {
+            "as" => "--32",
+            "ld" | "ld.bfd" => "-m elf_i386",
+            _ => "-m32",
+        };
+        let script = format!("#!/bin/sh\nexec /usr/bin/{tool} {flags} \"$@\"\n");
+        image
+            .write(
+                &format!("{IMAGE_BUILD}/bin/{tool}"),
+                script.as_bytes(),
+                0o755,
+            )
+            .and_then(|()| image.symlink(tool, &format!("{IMAGE_BUILD}/bin/{chost}-{tool}")))
+            .map_err(|e| format!("installing i386 {tool}: {e}"))?;
+    }
+    Ok(())
+}
+
 /// Copy packages from the image into the configured host output directory.
 pub(crate) fn export(
     image: &Image,
@@ -426,17 +453,6 @@ fn default_cache_dir() -> PathBuf {
         .or_else(|| std::env::home_dir().map(|h| h.join(".cache")))
         .unwrap_or_else(|| PathBuf::from("/tmp"))
         .join("apkg-build")
-}
-
-/// `CHOST` and library suffix of an arch.
-fn arch_info(arch: &str) -> Result<(&'static str, &'static str, u32), String> {
-    match arch {
-        "amd64" => Ok(("x86_64-pc-linux-gnu", "64", 64)),
-        "arm64" => Ok(("aarch64-unknown-linux-gnu", "", 64)),
-        "386" => Ok(("i686-pc-linux-gnu", "", 32)),
-        "arm" => Ok(("armv7a-unknown-linux-gnueabihf", "", 32)),
-        _ => Err(format!("unsupported arch: {arch}")),
-    }
 }
 
 /// A `build.toml` build in progress.
@@ -503,8 +519,9 @@ impl Definition {
             |n| n.max(1),
         );
         let os = "linux";
-        let arch = crate::vm::canonical_arch(&settings.arch)?.to_string();
-        let (chost, libsuffix, bits) = arch_info(&arch)?;
+        let target = crate::vm::arch_of(&settings.arch)?;
+        let arch = target.name.to_string();
+        let (chost, libsuffix, bits) = (target.chost, target.libsuffix, target.bits);
         let name = pkg.name().to_string();
         let category = pkg.category().to_string();
         let pvr = version.clone();
@@ -563,6 +580,8 @@ impl Definition {
 
         if let Some((stage, _)) = settings.stage {
             vars.insert("APKG_STAGE".into(), stage.to_string());
+            vars.insert("KERNEL_ARCH".into(), target.kernel_arch.into());
+            vars.insert("GLIBC_LOADER".into(), target.loader.into());
         }
         if settings.unsigned_root {
             vars.insert("LD_LIBRARY_PATH".into(), "/lib64:/lib".into());

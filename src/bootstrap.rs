@@ -22,7 +22,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use nixvm::Arch;
 use nixvm::image::{Connector, NetStream, PullOptions, pull_image_platform};
-use nixvm::oci::{Platform, Reference};
+use nixvm::oci::Reference;
 use nixvm::sandbox::{Network, Sandbox};
 use sha2::{Digest, Sha256};
 
@@ -118,16 +118,6 @@ pub fn image_ref(name: &str) -> String {
     }
 }
 
-/// The registry platform of an Azusa arch.
-fn platform(arch: &str) -> Result<Platform, String> {
-    match arch {
-        "amd64" => Ok(Platform::Amd64),
-        "arm64" => Ok(Platform::Arm64),
-        "arm" => Ok(Platform::ArmV7),
-        _ => Err(format!("no bootstrap root for arch {arch}")),
-    }
-}
-
 /// A distribution root ready to build on: the image, and the layer with
 /// the tools installed (an ext4 image, read-only from now on).
 #[derive(Debug, Clone)]
@@ -184,8 +174,9 @@ pub fn prepare_with_offline(
     cache_dir: &Path,
     offline: bool,
 ) -> Result<DistroRoot, String> {
-    let arch = crate::vm::canonical_arch(arch)?;
-    let platform = platform(arch)?;
+    let target = crate::vm::arch_of(arch)?;
+    let arch = target.name;
+    let platform = target.distro;
     info!("Bootstrap root: {image} ({arch})");
     let mut opts = PullOptions::default();
     let mut reference = Reference::parse(image).map_err(|e| e.to_string())?;
@@ -222,6 +213,9 @@ pub fn prepare_with_offline(
 
     // the tools layer, named by what's in it
     let mut packages: Vec<String> = extra.to_vec();
+    if arch == "386" {
+        packages.extend(["gcc-multilib".into(), "g++-multilib".into()]);
+    }
     packages.sort();
     let key = format!("v2 {} {}", pulled.manifest_digest, packages.join(" "));
     let digest = hex::encode(Sha256::digest(key.as_bytes()));

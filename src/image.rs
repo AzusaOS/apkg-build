@@ -10,6 +10,8 @@
 //! permissions are stored as the guest sets them, and the host's user and
 //! its permission checks don't come into it.
 
+mod archive;
+
 use std::fmt;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -1096,6 +1098,43 @@ mod tests {
         assert_eq!(std::fs::read(&dest).unwrap(), b"old");
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn exported_bootstrap_root_can_be_mounted_by_nixvm() {
+        use nixvm::fs::FsToolMount;
+        let (img, path) = img("squash");
+        let out = path.with_extension("squashfs");
+        img.mkdir_all("/tree/bin", 0o755).unwrap();
+        let data = vec![0xab; 300_000];
+        img.write("/tree/bin/tool", &data, 0o755).unwrap();
+        img.write("/tree/empty", b"", 0o644).unwrap();
+        img.symlink("tool", "/tree/bin/link").unwrap();
+        img.mount("/tree").link("bin/tool", "other").unwrap();
+        img.squash("/tree", "/out.sqfs", 1710000000).unwrap();
+        img.copy_out("/out.sqfs", &out).unwrap();
+        let mut mount = FsToolMount::open_squashfs(&out).unwrap();
+        let mut bytes = vec![0; data.len()];
+        for file in ["bin/tool", "other"] {
+            let attr = mount.stat(file).unwrap();
+            assert_eq!(attr.mode & 0o777, 0o755);
+            assert_eq!(attr.uid, 0);
+            let mut offset = 0;
+            while offset < data.len() {
+                let n = mount
+                    .read_at(file, offset as u64, &mut bytes[offset..])
+                    .unwrap();
+                assert_ne!(n, 0);
+                offset += n;
+            }
+            assert_eq!(bytes, data);
+        }
+        assert_eq!(mount.readlink("bin/link").unwrap(), "tool");
+        assert_eq!(mount.stat("empty").unwrap().size, 0);
+        drop(mount);
+        drop(img);
+        std::fs::remove_file(out).unwrap();
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

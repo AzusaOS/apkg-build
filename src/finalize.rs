@@ -96,20 +96,15 @@ pub fn elf_interpreter(
 }
 
 /// Where an interpreter should point, `None` when it's fine as it is.
-fn fixed_interpreter(interp: &str) -> Option<&'static str> {
-    match interp {
-        "/lib64/ld-linux-x86-64.so.2" => {
-            Some("/pkg/main/sys-libs.glibc.libs.linux.amd64/lib64/ld-linux-x86-64.so.2")
-        }
-        "/lib/ld-linux.so.2" => Some("/pkg/main/sys-libs.glibc.libs.linux.386/lib/ld-linux.so.2"),
-        "/lib/ld-linux-aarch64.so.1" => {
-            Some("/pkg/main/sys-libs.glibc.libs.linux.arm64/lib/ld-linux-aarch64.so.1")
-        }
-        "/lib/ld-linux-armhf.so.3" => {
-            Some("/pkg/main/sys-libs.glibc.libs.linux.arm/lib/ld-linux-armhf.so.3")
-        }
-        _ => None,
-    }
+fn fixed_interpreter(interp: &str) -> Option<String> {
+    let (dir, loader) = interp.rsplit_once('/')?;
+    let target = crate::vm::TARGETS
+        .iter()
+        .find(|t| t.loader == loader && dir.strip_prefix("/lib") == Some(t.libsuffix))?;
+    Some(format!(
+        "/pkg/main/sys-libs.glibc.libs.{}{interp}",
+        target.platform
+    ))
 }
 
 impl BuildEnv<'_> {
@@ -606,15 +601,24 @@ impl BuildEnv<'_> {
                 return Err(format!("multiple staged directories produce {squash}"));
             }
             // files are root's as the guest sees them (see OwnerMap)
-            self.run(&[
-                "mksquashfs",
-                &format!("{}/pkg/main/{sub}", self.dist),
-                &squash,
-                "-all-root",
-                "-nopad",
-                "-noappend",
-            ])
-            .map_err(|e| format!("while running mksquashfs: {e}"))?;
+            let source = format!("{}/pkg/main/{sub}", self.dist);
+            if let Some((_, epoch)) = self.settings.stage
+                && Some(crate::vm::arch_of(&self.arch)?.cpu) != nixvm::Arch::host_native()
+            {
+                info!("Packaging {sub} with fstool");
+                img.squash(&self.img_path(&source), &path, epoch)
+                    .map_err(|e| format!("packing {sub}: {e}"))?;
+            } else {
+                self.run(&[
+                    "mksquashfs",
+                    &source,
+                    &squash,
+                    "-all-root",
+                    "-nopad",
+                    "-noappend",
+                ])
+                .map_err(|e| format!("while running mksquashfs: {e}"))?;
+            }
             out.push(path);
         }
         Ok(out)
@@ -756,7 +760,9 @@ pub(crate) fn select_packages(
 fn package_name(sub: &str, os: &str, arch: &str) -> String {
     let mut parts = sub.rsplit('.');
     let (a, o) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
-    if ["any", "linux"].contains(&o) && ["amd64", "386", "arm", "arm64", "any"].contains(&a) {
+    if ["any", "linux"].contains(&o)
+        && (a == "any" || crate::vm::TARGETS.iter().any(|t| t.name == a))
+    {
         sub.to_string()
     } else {
         format!("{sub}.{os}.{arch}")
@@ -962,6 +968,19 @@ mod tests {
             "cat.foo.mod.1.2.py3.13.linux.arm",
         ] {
             assert!(select(&["mod"], &[wrong], true).is_err());
+        }
+    }
+
+    #[test]
+    fn every_bootstrap_abi_preserves_its_package_suffix_and_loader() {
+        for target in crate::vm::TARGETS {
+            let name = format!("cat.foo.core.1.{}", target.platform);
+            assert_eq!(package_name(&name, "linux", target.name), name);
+            let loader = format!("/lib{}/{}", target.libsuffix, target.loader);
+            assert_eq!(
+                fixed_interpreter(&loader).unwrap(),
+                format!("/pkg/main/sys-libs.glibc.libs.{}{loader}", target.platform)
+            );
         }
     }
 

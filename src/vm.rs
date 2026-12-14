@@ -24,6 +24,7 @@ use std::path::{Path, PathBuf};
 use nixvm::Arch;
 use nixvm::azusa::{self, Azusa};
 use nixvm::fs::{FsToolMount, MountFs, Overlay, Passthrough, TmpFs};
+use nixvm::oci::Platform;
 use nixvm::sandbox::{Capture, Network, Sandbox, SandboxBuilder};
 
 use crate::bootstrap::DistroRoot;
@@ -99,38 +100,115 @@ pub struct Vm {
     gid: u32,
 }
 
-/// What a build for an Azusa arch runs on: the guest CPU nixvm emulates and
-/// the package platform `/pkg/main` (and the root) is made of.
+/// Target ABI and the guest providing the initial build tools. A bootstrap
+/// target does not need to exist in the Azusa package index.
 #[derive(Debug, Clone, Copy)]
 pub struct Target {
-    pub cpu: Arch,
+    pub name: &'static str,
     pub platform: &'static str,
+    pub cpu: Arch,
+    pub chost: &'static str,
+    pub bits: u32,
+    pub libsuffix: &'static str,
+    pub kernel_arch: &'static str,
+    pub loader: &'static str,
+    pub(crate) aliases: &'static [&'static str],
+    pub(crate) distro: Platform,
+    pub(crate) bootstrap_only: bool,
+    pub(crate) personality: Option<&'static str>,
+}
+
+pub(crate) const TARGETS: &[Target] = &[
+    Target {
+        name: "amd64",
+        aliases: &["x86_64"],
+        platform: "linux.amd64",
+        cpu: Arch::X86_64,
+        distro: Platform::Amd64,
+        chost: "x86_64-pc-linux-gnu",
+        bits: 64,
+        libsuffix: "64",
+        kernel_arch: "x86",
+        loader: "ld-linux-x86-64.so.2",
+        bootstrap_only: false,
+        personality: None,
+    },
+    Target {
+        name: "arm64",
+        aliases: &["aarch64"],
+        platform: "linux.arm64",
+        cpu: Arch::Aarch64,
+        distro: Platform::Arm64,
+        chost: "aarch64-unknown-linux-gnu",
+        bits: 64,
+        libsuffix: "",
+        kernel_arch: "arm64",
+        loader: "ld-linux-aarch64.so.1",
+        bootstrap_only: false,
+        personality: None,
+    },
+    Target {
+        name: "386",
+        aliases: &["x86", "i386", "i686"],
+        platform: "linux.386",
+        cpu: Arch::X86_64,
+        // nixvm runs i386 executables but its OCI puller requires an
+        // amd64 base. Stage 1 uses that base's multilib compiler.
+        distro: Platform::Amd64,
+        chost: "i686-pc-linux-gnu",
+        bits: 32,
+        libsuffix: "",
+        kernel_arch: "x86",
+        loader: "ld-linux.so.2",
+        bootstrap_only: false,
+        personality: Some("i686"),
+    },
+    Target {
+        name: "arm",
+        aliases: &["armhf", "armv7", "armv7l", "armv8l"],
+        platform: "linux.arm",
+        cpu: Arch::Aarch64,
+        distro: Platform::ArmV7,
+        chost: "armv7a-unknown-linux-gnueabihf",
+        bits: 32,
+        libsuffix: "",
+        kernel_arch: "arm",
+        loader: "ld-linux-armhf.so.3",
+        bootstrap_only: true,
+        personality: Some("linux32"),
+    },
+    Target {
+        name: "armv6",
+        aliases: &["armv6l"],
+        platform: "linux.armv6",
+        cpu: Arch::Aarch64,
+        distro: Platform::ArmV6,
+        chost: "armv6-unknown-linux-gnueabi",
+        bits: 32,
+        libsuffix: "",
+        kernel_arch: "arm",
+        loader: "ld-linux.so.3",
+        bootstrap_only: true,
+        personality: Some("linux32"),
+    },
+];
+
+fn platform_target(platform: &str) -> Option<&'static Target> {
+    TARGETS.iter().find(|t| t.platform == platform)
 }
 
 /// Normalize a target or Rust host architecture name to the Azusa spelling.
 pub fn canonical_arch(name: &str) -> Result<&'static str, String> {
-    match name {
-        "amd64" | "x86_64" => Ok("amd64"),
-        "arm64" | "aarch64" => Ok("arm64"),
-        "386" | "x86" | "i386" | "i686" => Ok("386"),
-        "arm" => Ok("arm"),
-        _ => Err(format!("unsupported arch: {name}")),
-    }
+    Ok(arch_of(name)?.name)
 }
 
-/// The target of an Azusa arch name. The 32-bit targets use a compatible
-/// 64-bit guest CPU, x86-64 for i386 and AArch64 for ARMv7.
+/// Look up a target by its package name or an alias.
 pub fn arch_of(name: &str) -> Result<Target, String> {
-    let (cpu, platform) = match canonical_arch(name)? {
-        "amd64" => (Arch::X86_64, "linux.amd64"),
-        "arm64" => (Arch::Aarch64, "linux.arm64"),
-        "386" => (Arch::X86_64, "linux.386"),
-        // 32-bit ARM programs on an aarch64 guest; no Azusa packages yet,
-        // so only in bootstrap mode
-        "arm" => (Arch::Aarch64, "linux.arm"),
-        _ => return Err(format!("unsupported arch: {name}")),
-    };
-    Ok(Target { cpu, platform })
+    TARGETS
+        .iter()
+        .copied()
+        .find(|t| t.name == name || t.aliases.contains(&name))
+        .ok_or_else(|| format!("unsupported arch: {name}"))
 }
 
 /// The host's architecture, as Azusa names it.
@@ -188,7 +266,8 @@ pub fn open_db_with(
     // (which nixvm's options don't take, nor the host's /pkg/main has):
     // the index opened as open_with does, run on `target.cpu`.
     let mut cfg = apkg::Config::new(azusa::DATABASE, cache);
-    cfg.archos = apkg::ArchOs::parse(target.platform).expect("a valid platform");
+    cfg.archos = apkg::ArchOs::parse(target.platform)
+        .ok_or_else(|| format!("{} has no Azusa platform, use bootstrap", target.name))?;
     cfg.offline = offline;
     cfg.unsigned = unsigned.map(Path::to_path_buf);
     let db = apkg::Db::open(cfg).map_err(err)?;
@@ -260,7 +339,8 @@ impl Vm {
             )?;
         }
         if let Root::Unsigned { unsigned, .. } = &root {
-            crate::unsigned::assemble(&image, unsigned)?;
+            let needs_setarch = platform_target(platform).is_some_and(|t| t.personality.is_some());
+            crate::unsigned::assemble(&image, unsigned, needs_setarch)?;
         }
         Ok(Self {
             root,
@@ -400,8 +480,11 @@ impl Vm {
             let lower = OwnerMap::new(Passthrough::read_only(&m.host), uid, gid);
             let fs: Box<dyn MountFs> = if m.scratch {
                 let mut upper = TmpFs::new();
-                if self.platform == "linux.arm" && m.guest == crate::build::GUEST_RECIPES {
-                    arm_recipe_overlay(&m.host, &mut upper)
+                if m.guest == crate::build::GUEST_RECIPES
+                    && let Some(target) = platform_target(self.platform)
+                    && target.distro.is_arm32()
+                {
+                    arm_recipe_overlay(&m.host, &mut upper, target)
                         .map_err(|e| format!("preparing common/arch.sh for arm: {e}"))?;
                 }
                 Box::new(Overlay::new(Box::new(lower), Box::new(upper)))
@@ -418,20 +501,13 @@ impl Vm {
 
     /// PID 1's argv: nixvm's, for a root of `self.platform`'s packages.
     fn pid1(&self, mut argv: Vec<String>) -> Vec<String> {
-        let az = match &self.root {
-            Root::Azusa(az) => az,
-            Root::Unsigned { .. } => return argv,
-            Root::Distro { root, .. } => {
-                if root.linux32 {
-                    argv.splice(0..0, ["/usr/bin/setarch".to_string(), "linux32".into()]);
-                }
-                return argv;
-            }
-        };
-        if self.platform == "linux.386" {
-            // An i686 machine to uname -m, config.guess and common/arch.sh.
-            argv.splice(0..0, ["/usr/bin/setarch".to_string(), "i686".into()]);
+        if let Some(personality) = platform_target(self.platform).and_then(|t| t.personality) {
+            // Keep uname -m, config.guess and common/arch.sh on the 32-bit ABI.
+            argv.splice(0..0, ["/usr/bin/setarch".to_string(), personality.into()]);
         }
+        let Root::Azusa(az) = &self.root else {
+            return argv;
+        };
         let mut pid1 = az.pid1(argv);
         let native = azusa::platform(az.arch());
         if self.platform != native {
@@ -509,13 +585,13 @@ impl Vm {
 // Legacy common/init.sh sources common/arch.sh before any recipe hooks.
 // Add the linux32 uname case just before the legacy rejection, so existing
 // patterns keep their precedence. Only the guest's scratch copy is changed.
-fn arm_recipe_overlay(repo: &Path, upper: &mut TmpFs) -> std::io::Result<()> {
+fn arm_recipe_overlay(repo: &Path, upper: &mut TmpFs, target: &Target) -> std::io::Result<()> {
     const HELPER: &str = "common/arch.sh";
     let path = repo.join(HELPER);
     if !path.is_file() {
         return Ok(());
     }
-    if let Some(script) = arm_arch_script(&std::fs::read_to_string(path)?) {
+    if let Some(script) = arm_arch_script(&std::fs::read_to_string(path)?, target) {
         upper.mkdir("common", 0o755)?;
         upper.create(HELPER, 0o755)?;
         if upper.write_at(HELPER, 0, script.as_bytes())? != script.len() {
@@ -525,26 +601,33 @@ fn arm_recipe_overlay(repo: &Path, upper: &mut TmpFs) -> std::io::Result<()> {
     Ok(())
 }
 
-fn arm_arch_script(source: &str) -> Option<String> {
+fn arm_arch_script(source: &str, target: &Target) -> Option<String> {
     const ARCH_DEFAULT: &str = "\t*)\n\t\techo \"Unsupported arch: $ARCH\"";
     const CHOST_DEFAULT: &str = "\t\t*)\n\t\t\techo \"Unsupported arch: $1\"";
-    const TRIPLE: &str = "armv7a-unknown-linux-gnueabihf";
+    let (name, triple) = (target.name, target.chost);
+    let pattern = if name == "armv6" {
+        "armv6|armv6l|armv8l"
+    } else {
+        "arm|armv7l|armv8l"
+    };
     if !source.contains(ARCH_DEFAULT)
         || source.contains("armv8l")
-        || source.lines().any(|line| line.trim() == "ARCH=arm")
+        || source
+            .lines()
+            .any(|line| line.trim() == format!("ARCH={name}"))
     {
         return None;
     }
     let source = source.replacen(
         ARCH_DEFAULT,
         &format!(
-            "\tarm|armv7l|armv8l) ARCH=arm; BITS=32; LIB_SUFFIX=; CHOST={TRIPLE} ;;\n{ARCH_DEFAULT}"
+            "\t{pattern}) ARCH={name}; BITS=32; LIB_SUFFIX=; CHOST={triple} ;;\n{ARCH_DEFAULT}"
         ),
         1,
     );
     Some(source.replacen(
         CHOST_DEFAULT,
-        &format!("\t\tarm|armv7l|armv8l) echo {TRIPLE}; return ;;\n{CHOST_DEFAULT}"),
+        &format!("\t\t{pattern}) echo {triple}; return ;;\n{CHOST_DEFAULT}"),
         1,
     ))
 }
@@ -608,9 +691,12 @@ chost_for_arch() {
 	esac
 }
 "#;
-        let patched = arm_arch_script(legacy).unwrap();
-        assert!(arm_arch_script(&patched).is_none());
-        assert!(arm_arch_script("custom helper").is_none());
+        let v6 = arm_arch_script(legacy, &arch_of("armv6").unwrap()).unwrap();
+        assert!(v6.contains("ARCH=armv6; BITS=32; LIB_SUFFIX=; CHOST=armv6-unknown-linux-gnueabi"));
+        let target = arch_of("arm").unwrap();
+        let patched = arm_arch_script(legacy, &target).unwrap();
+        assert!(arm_arch_script(&patched, &target).is_none());
+        assert!(arm_arch_script("custom helper", &target).is_none());
         let output = std::process::Command::new("bash")
             .args([
                 "-c",
