@@ -18,6 +18,8 @@ struct Cli {
 enum Cmd {
     /// Update (git pull) the recipes repository.
     Update,
+    /// Build an independent amd64 base system from source in three stages.
+    Bootstrap(BootstrapOpts),
     /// Build a package by category/name or unambiguous name.
     Build {
         package: String,
@@ -55,6 +57,98 @@ enum Cmd {
     Migrate(ConvertOpts),
     /// List newer upstream versions via Repology. Filter by category/, category/name or name.
     Outdated { filters: Vec<String> },
+}
+
+#[derive(Args)]
+struct BootstrapOpts {
+    /// Use an alternative self-contained stage manifest.
+    #[arg(long, value_name = "FILE")]
+    manifest: Option<PathBuf>,
+    /// Target architecture of the self-hosted system.
+    #[arg(long, default_value = "amd64")]
+    arch: String,
+    /// Initial distribution image for stage 1 (default Debian).
+    #[arg(long)]
+    image: Option<String>,
+    /// Also start stage 1 from an existing unsigned toolchain, without an image.
+    #[arg(long, requires = "unsigned", conflicts_with = "image")]
+    unsigned_root: bool,
+    /// Seed stage 1 with an unsigned package or directory. Repeatable.
+    #[arg(long, value_name = "PATH")]
+    unsigned: Vec<PathBuf>,
+    /// Directory for stage1, stage2, stage3 and the checkpoint file.
+    #[arg(long, default_value = "bootstrap-out")]
+    out_dir: PathBuf,
+    /// Read pinned source archives directly from this directory.
+    #[arg(long)]
+    distfiles: Option<PathBuf>,
+    /// Verify and continue an existing run.
+    #[arg(long, conflicts_with = "fetch_only")]
+    resume: bool,
+    /// Stop after stage N.
+    #[arg(long, default_value_t = 3, value_parser = clap::value_parser!(u8).range(1..=3))]
+    through: u8,
+    /// Print the build order without starting a VM or fetching anything.
+    #[arg(long, conflicts_with = "fetch_only")]
+    dry_run: bool,
+    /// Fetch or verify all pinned sources without starting a VM.
+    #[arg(long)]
+    fetch_only: bool,
+    /// Require cached sources and a cached initial seed.
+    #[arg(long)]
+    offline: bool,
+    /// CPUs per guest.
+    #[arg(short, long)]
+    jobs: Option<usize>,
+    /// Memory ceiling in GiB per guest.
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..=(u64::MAX >> 30)))]
+    mem: Option<u64>,
+    /// Directory for sparse build disks.
+    #[arg(long)]
+    build_dir: Option<PathBuf>,
+    /// Maximum sparse build disk in GiB (default 128).
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..16384))]
+    disk_size: Option<u64>,
+    /// Keep each build's disk after it finishes.
+    #[arg(long)]
+    keep: bool,
+}
+
+impl BootstrapOpts {
+    fn run(self) -> Result<i32, String> {
+        use apkg_build::stages::{BASE, Manifest};
+        let manifest = if let Some(path) = self.manifest {
+            Manifest::parse(
+                &std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?,
+            )?
+        } else {
+            Manifest::parse(BASE)?
+        };
+        let mut s = Settings::new(&self.arch);
+        s.bootstrap = self.image;
+        s.unsigned_root = self.unsigned_root;
+        s.unsigned = self.unsigned;
+        s.distfiles = self.distfiles;
+        s.jobs = self.jobs;
+        s.mem_gb = self.mem;
+        s.out_dir = self.out_dir;
+        s.offline = self.offline;
+        s.keep = self.keep;
+        if let Some(path) = self.build_dir {
+            s.build_root = path;
+        }
+        if let Some(gib) = self.disk_size {
+            s.disk_size = gib << 30;
+        }
+        if self.dry_run {
+            println!("{}", manifest.plan(&s, self.through)?);
+        } else if self.fetch_only {
+            manifest.fetch(&s)?;
+        } else {
+            manifest.run(&s, self.through, self.resume)?;
+        }
+        Ok(0)
+    }
 }
 
 #[derive(Args)]
@@ -151,6 +245,9 @@ struct BuildOpts {
     /// Extra distribution package to install with the bootstrap tools. Repeatable.
     #[arg(long, value_name = "NAME", requires = "bootstrap")]
     bootstrap_pkg: Vec<String>,
+    /// Use only the supplied unsigned packages as the entire guest root.
+    #[arg(long, requires = "unsigned", conflicts_with = "bootstrap")]
+    unsigned_root: bool,
     /// Unsigned .squashfs file or directory of packages to overlay in /pkg/main. Repeatable.
     #[arg(long, value_name = "PATH")]
     unsigned: Vec<PathBuf>,
@@ -174,6 +271,7 @@ impl BuildOpts {
         s.mem_gb = self.mem;
         s.debug = self.debug;
         s.unsigned.clone_from(&self.unsigned);
+        s.unsigned_root = self.unsigned_root;
         s.bootstrap_packages.clone_from(&self.bootstrap_pkg);
         s
     }
@@ -206,6 +304,20 @@ fn run_conversion(repo: &Path, opts: ConvertOpts, migrate: bool) -> Result<(), S
 }
 
 fn run(cmd: Cmd) -> Result<i32, String> {
+    if let Cmd::Bootstrap(opts) = cmd {
+        return opts.run();
+    }
+    if let Cmd::Shell {
+        package: None,
+        opts,
+    } = &cmd
+        && opts.unsigned_root
+    {
+        let settings = opts.settings();
+        let repo = settings.cache_dir.join("empty-recipes");
+        std::fs::create_dir_all(&repo).map_err(|e| format!("{}: {e}", repo.display()))?;
+        return apkg_build::shell(&repo, None, &settings);
+    }
     let local_only = match &cmd {
         Cmd::Build { opts, .. } | Cmd::Shell { opts, .. } => opts.offline,
         Cmd::Check(_) | Cmd::Plan(_) => true,
@@ -214,6 +326,7 @@ fn run(cmd: Cmd) -> Result<i32, String> {
     };
     let repo = repo::ensure_with_offline(local_only)?;
     match cmd {
+        Cmd::Bootstrap(_) => unreachable!(),
         Cmd::Update => repo::update()?,
         Cmd::Build {
             package,

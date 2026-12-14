@@ -48,6 +48,8 @@ pub mod repology;
 mod script;
 mod shconv;
 mod sources;
+pub mod stages;
+mod unsigned;
 pub mod vm;
 
 use std::path::{Path, PathBuf};

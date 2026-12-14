@@ -1,0 +1,379 @@
+# Every stage builds this list in order. All tools used after stage 1
+# must be included here, down to the shell and archive commands.
+epoch = 1767225600
+# Boot each completed generation alone, even when stopping after stage 1.
+verify = '''
+set -e
+cd /tmp
+for tool in bash env mkdir cp tar gzip xz awk grep sed find diff make m4 bison flex \
+            file python3 perl as ld gcc g++ patchelf mksquashfs; do
+    command -v "$tool" >/dev/null || { echo "missing tool: $tool" >&2; exit 1; }
+done
+test -e /lib64/libgcc_s.so.1 || test -e /lib/libgcc_s.so.1
+getconf GNU_LIBC_VERSION
+make --version
+python3 -c 'import sys, zlib; print(sys.version, zlib.ZLIB_VERSION)'
+perl -e 'print "$^V\n"'
+printf '%s\n' '#include <zlib.h>' '#include <stdio.h>' 'int main(void) { puts(zlibVersion()); }' > hello.c
+cc -I/pkg/main/sys-libs.zlib.dev/include hello.c -L/pkg/main/sys-libs.zlib.libs/lib64 -lz -o hello
+./hello
+printf '%s\n' '#include <iostream>' 'int main() { std::cout << "C++ OK" << std::endl; }' > hello.cc
+g++ hello.cc -o hello-cxx
+./hello-cxx
+patchelf --print-interpreter hello
+mksquashfs hello hello.squashfs -noappend -processors 1
+'''
+
+[[package]]
+name = "sys-libs/zlib"
+version = "1.3.1"
+source = "https://zlib.net/fossils/zlib-1.3.1.tar.gz"
+size = 1512791
+sha256 = "9a93b2b7dfdac77ceba5a558a580e74667dd6fede4585b91eefb60f03b72df23"
+outputs = ["core", "dev", "libs"]
+script = '''
+./configure --prefix="$core" --libdir="$libs/lib64" --includedir="$dev/include"
+build_install
+'''
+
+[[package]]
+name = "sys-kernel/linux"
+version = "6.12"
+source = "https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.12.tar.xz"
+size = 147906904
+sha256 = "b1a2562be56e42afb3f8489d4c2a7ac472ac23098f1ef1c1e40da601f54625eb"
+outputs = ["dev"]
+script = '''
+make -j"$NPROC" ARCH=x86 headers
+find usr/include -type f ! -name '*.h' -delete
+mkdir -p "$D$dev"
+cp -a usr/include "$D$dev/"
+'''
+
+[[package]]
+name = "sys-libs/glibc"
+version = "2.41"
+source = "https://ftp.gnu.org/gnu/glibc/glibc-2.41.tar.xz"
+size = 19344868
+sha256 = "a5a26b22f545d6b7d7b3dd828e11e428f24f4fac43c934fb071b6a7d0828e901"
+outputs = ["core", "dev", "libs"]
+script = '''
+headers=/pkg/main/sys-kernel.linux.dev/include
+export CFLAGS="-O2 -g0"
+cd "$T"
+"$S/configure" --prefix="$core" --build="$CHOST" --libdir="$libs/lib64" \
+    --includedir="$dev/include" --sysconfdir=/etc --with-headers="$headers" \
+    --disable-werror --disable-nscd --without-selinux libc_cv_slibdir="$libs/lib64"
+build_install
+test -x "$D$core/sbin/ldconfig"
+test -e "$D$libs/lib64/ld-linux-x86-64.so.2"
+# GCC uses the development package as its sysroot.
+ln -s . "$D$dev/usr"
+ln -s "$libs/lib64" "$D$dev/lib64"
+ln -s lib64 "$D$dev/lib"
+ln -s /pkg "$D$dev/pkg"
+for dir in "$headers"/*; do
+    dest="$D$dev/include/${dir##*/}"
+    if [[ ! -e $dest ]]; then ln -s "$dir" "$dest"; fi
+done
+'''
+
+[[package]]
+name = "dev-libs/gmp"
+version = "6.3.0"
+source = "https://ftp.gnu.org/gnu/gmp/gmp-6.3.0.tar.xz"
+size = 2094196
+sha256 = "a3c2b80201b89e68616f4ad30bc66aee4927c3ce50e33929ca819d5c43538898"
+outputs = ["core"]
+script = '''
+gnu --disable-shared --enable-static --with-pic --disable-assembly
+'''
+
+[[package]]
+name = "dev-libs/mpfr"
+version = "4.2.2"
+source = "https://ftp.gnu.org/gnu/mpfr/mpfr-4.2.2.tar.xz"
+size = 1505596
+sha256 = "b67ba0383ef7e8a8563734e2e889ef5ec3c3b898a01d00fa0a6869ad81c6ce01"
+outputs = ["core"]
+script = '''
+gnu --disable-shared --enable-static --with-pic --with-gmp="$gmp"
+'''
+
+[[package]]
+name = "dev-libs/mpc"
+version = "1.3.1"
+source = "https://ftp.gnu.org/gnu/mpc/mpc-1.3.1.tar.gz"
+size = 773573
+sha256 = "ab642492f5cf882b74aa0cb730cd410a81edcdbec895183ce930e706c1c759b8"
+outputs = ["core"]
+script = '''
+gnu --disable-shared --enable-static --with-pic --with-gmp="$gmp" --with-mpfr="$mpfr"
+'''
+
+[[package]]
+name = "sys-devel/binutils"
+version = "2.45"
+source = "https://ftp.gnu.org/gnu/binutils/binutils-2.45.tar.xz"
+size = 27868232
+sha256 = "c50c0e7f9cb188980e2cc97e4537626b1672441815587f1eab69d2a1bfbef5d2"
+outputs = ["core"]
+script = '''
+gnu --target="$CHOST" --with-sysroot=/ --disable-gprofng --disable-sim \
+    --disable-werror --without-zstd --without-debuginfod --disable-multilib \
+    --disable-shared --enable-plugins
+cd "$D$core/bin"
+for tool in ar as ld nm objcopy objdump ranlib readelf size strings strip; do
+    ln -sf "$tool" "$CHOST-$tool"
+done
+'''
+
+[[package]]
+name = "sys-devel/gcc"
+version = "14.3.0"
+source = "https://ftp.gnu.org/gnu/gcc/gcc-14.3.0/gcc-14.3.0.tar.xz"
+size = 95212220
+sha256 = "e0dc77297625631ac8e50fa92fffefe899a4eb702592da5c32ef04e2293aca3a"
+outputs = ["core"]
+script = '''
+# One compiler pass per generation. All target headers, start files and
+# linker scripts come from the matching glibc and kernel header packages.
+binutils=/pkg/main/sys-devel.binutils.core/bin
+cd "$T"
+export CFLAGS="-O2 -g0" CXXFLAGS="-O2 -g0"
+"$S/configure" --prefix="$core" --build="$CHOST" --host="$CHOST" --target="$CHOST" \
+    --with-as="$binutils/as" --with-ld="$binutils/ld" --with-sysroot="$glibc" \
+    --with-gmp="$gmp" --with-mpfr="$mpfr" --with-mpc="$mpc" \
+    --enable-languages=c,c++ --disable-bootstrap --disable-multilib \
+    --disable-nls --disable-libsanitizer --disable-libquadmath --disable-libgomp \
+    --disable-libssp --disable-libstdcxx-pch --disable-libcc1 --disable-analyzer \
+    --disable-werror --without-zstd --without-isl
+build_install
+cd "$D$core/bin"
+ln -sf gcc cc
+ln -sf g++ c++
+ln -sf gcc "$CHOST-gcc"
+ln -sf g++ "$CHOST-g++"
+'''
+
+[[package]]
+name = "app-shells/bash"
+version = "5.3"
+source = "https://ftp.gnu.org/gnu/bash/bash-5.3.tar.gz"
+size = 11355854
+sha256 = "0d5cd86965f869a26cf64f4b71be7b96f90a3ba8b3d74e27e8e9d9d5550f31ba"
+outputs = ["core"]
+script = '''
+gnu --without-bash-malloc --disable-readline --disable-history
+'''
+
+[[package]]
+name = "sys-apps/coreutils"
+version = "9.7"
+source = "https://ftp.gnu.org/gnu/coreutils/coreutils-9.7.tar.xz"
+size = 6158960
+sha256 = "e8bb26ad0293f9b5a1fc43fb42ba970e312c66ce92c1b0b16713d7500db251bf"
+outputs = ["core"]
+script = '''
+export FORCE_UNSAFE_CONFIGURE=1
+gnu --without-selinux --without-gmp --disable-acl --disable-xattr --disable-libcap
+'''
+
+[[package]]
+name = "sys-apps/diffutils"
+version = "3.12"
+source = "https://ftp.gnu.org/gnu/diffutils/diffutils-3.12.tar.xz"
+size = 1938800
+sha256 = "7c8b7f9fc8609141fdea9cece85249d308624391ff61dedaf528fcb337727dfd"
+outputs = ["core"]
+script = '''
+gnu
+'''
+
+[[package]]
+name = "sys-apps/findutils"
+version = "4.10.0"
+source = "https://ftp.gnu.org/gnu/findutils/findutils-4.10.0.tar.xz"
+size = 2240712
+sha256 = "1387e0b67ff247d2abde998f90dfbf70c1491391a59ddfecb8ae698789f0a4f5"
+outputs = ["core"]
+script = '''
+gnu --without-selinux
+'''
+
+[[package]]
+name = "sys-apps/sed"
+version = "4.9"
+source = "https://ftp.gnu.org/gnu/sed/sed-4.9.tar.xz"
+size = 1397092
+sha256 = "6e226b732e1cd739464ad6862bd1a1aba42d7982922da7a53519631d24975181"
+outputs = ["core"]
+script = '''
+gnu --without-selinux --disable-acl
+'''
+
+[[package]]
+name = "sys-apps/grep"
+version = "3.12"
+source = "https://ftp.gnu.org/gnu/grep/grep-3.12.tar.xz"
+size = 1918448
+sha256 = "2649b27c0e90e632eadcd757be06c6e9a4f48d941de51e7c0f83ff76408a07b9"
+outputs = ["core"]
+script = '''
+gnu --disable-perl-regexp
+'''
+
+[[package]]
+name = "sys-apps/gawk"
+version = "5.3.2"
+source = "https://ftp.gnu.org/gnu/gawk/gawk-5.3.2.tar.xz"
+size = 3749260
+sha256 = "f8c3486509de705192138b00ef2c00bbbdd0e84c30d5c07d23fc73a9dc4cc9cc"
+outputs = ["core"]
+script = '''
+gnu --disable-mpfr --without-readline
+ln -sf gawk "$D$core/bin/awk"
+'''
+
+[[package]]
+name = "app-arch/tar"
+version = "1.35"
+source = "https://ftp.gnu.org/gnu/tar/tar-1.35.tar.xz"
+size = 2317208
+sha256 = "4d62ff37342ec7aed748535323930c7cf94acf71c3591882b26a7ea50f3edc16"
+outputs = ["core"]
+script = '''
+export FORCE_UNSAFE_CONFIGURE=1
+gnu --without-selinux --disable-acl --disable-xattr
+'''
+
+[[package]]
+name = "app-arch/gzip"
+version = "1.14"
+source = "https://ftp.gnu.org/gnu/gzip/gzip-1.14.tar.xz"
+size = 885748
+sha256 = "01a7b881bd220bfdf615f97b8718f80bdfd3f6add385b993dcf6efd14e8c0ac6"
+outputs = ["core"]
+script = '''
+gnu
+'''
+
+[[package]]
+name = "app-arch/xz-utils"
+version = "5.8.1"
+source = "https://github.com/tukaani-project/xz/releases/download/v5.8.1/xz-5.8.1.tar.gz"
+size = 2587189
+sha256 = "507825b599356c10dca1cd720c9d0d0c9d5400b9de300af00e4d1ea150795543"
+outputs = ["core"]
+script = '''
+gnu --disable-shared --enable-static --disable-doc
+'''
+
+[[package]]
+name = "sys-devel/make"
+version = "4.4.1"
+source = "https://ftp.gnu.org/gnu/make/make-4.4.1.tar.gz"
+size = 2348200
+sha256 = "dd16fb1d67bfab79a72f5e8390735c49e3e8e70b4945a15ab1f81ddb78658fb3"
+outputs = ["core"]
+script = '''
+gnu --without-guile
+'''
+
+[[package]]
+name = "sys-devel/m4"
+version = "1.4.19"
+source = "https://ftp.gnu.org/gnu/m4/m4-1.4.19.tar.xz"
+size = 1654908
+sha256 = "63aede5c6d33b6d9b13511cd0be2cac046f2e70fd0a07aa9573a04a82783af96"
+outputs = ["core"]
+script = '''
+gnu
+'''
+
+[[package]]
+name = "sys-devel/bison"
+version = "3.8.2"
+source = "https://ftp.gnu.org/gnu/bison/bison-3.8.2.tar.xz"
+size = 2817324
+sha256 = "9bba0214ccf7f1079c5d59210045227bcf619519840ebfa80cd3849cff5a5bf2"
+outputs = ["core"]
+script = '''
+gnu
+'''
+
+[[package]]
+name = "sys-devel/flex"
+version = "2.6.4"
+source = "https://github.com/westes/flex/releases/download/v2.6.4/flex-2.6.4.tar.gz"
+size = 1419096
+sha256 = "e87aae032bf07c26f85ac0ed3250998c37621d95f8bd748b31f15b33c45ee995"
+outputs = ["core"]
+script = '''
+gnu --disable-shared
+'''
+
+[[package]]
+name = "sys-apps/file"
+version = "5.46"
+source = "https://astron.com/pub/file/file-5.46.tar.gz"
+size = 1312892
+sha256 = "c9cc77c7c560c543135edc555af609d5619dbef011997e988ce40a3d75d86088"
+outputs = ["core"]
+script = '''
+gnu --disable-shared --disable-zlib --disable-bzlib --disable-xzlib --disable-zstdlib --disable-lzlib
+'''
+
+[[package]]
+name = "dev-lang/perl"
+version = "5.40.2"
+source = "https://www.cpan.org/src/5.0/perl-5.40.2.tar.xz"
+size = 13923524
+sha256 = "0551c717458e703ef7972307ab19385edfa231198d88998df74e12226abf563b"
+outputs = ["core"]
+script = '''
+sh Configure -des -Dprefix="$core" -Dman1dir=none -Dman3dir=none \
+    -Uuseshrplib -Dlibs='-lm -ldl -lpthread -lc' -Uusequadmath -Ud_crypt
+make -j"$NPROC"
+make DESTDIR="$D" install
+'''
+
+[[package]]
+name = "dev-lang/python"
+version = "3.12.8"
+source = "https://www.python.org/ftp/python/3.12.8/Python-3.12.8.tar.xz"
+size = 20489808
+sha256 = "c909157bb25ec114e5869124cc2a9c4a4d4c1e957ca4ff553f1edc692101154e"
+outputs = ["core"]
+script = '''
+export CPPFLAGS="-I$zdev/include" LDFLAGS="-L$zlibs/lib64"
+./configure --prefix="$core" --without-ensurepip --disable-test-modules
+make -j"$NPROC"
+make -j"$NPROC" DESTDIR="$D" install
+'''
+
+[[package]]
+name = "dev-util/patchelf"
+version = "0.18.0"
+source = "https://github.com/NixOS/patchelf/archive/0.18.0.tar.gz -> patchelf-0.18.0.tar.gz"
+size = 331312
+sha256 = "1451d01ee3a21100340aed867d0b799f46f0b1749680028d38c3f5d0128fb8a7"
+outputs = ["core"]
+script = '''
+mkdir -p "$D$core/bin"
+g++ -O2 -std=c++17 src/patchelf.cc -o "$D$core/bin/patchelf"
+'''
+
+[[package]]
+name = "sys-fs/squashfs-tools"
+version = "4.7.5"
+source = "https://github.com/plougher/squashfs-tools/archive/4.7.5.tar.gz -> squashfs-tools-4.7.5.tar.gz"
+size = 412571
+sha256 = "547b7b7f4d2e44bf91b6fc554664850c69563701deab9fd9cd7e21f694c88ea6"
+outputs = ["core"]
+script = '''
+export CPATH="$zdev/include" LIBRARY_PATH="$zlibs/lib64"
+make -C squashfs-tools -j"$NPROC" mksquashfs GZIP_SUPPORT=1 \
+    XZ_SUPPORT=0 LZ4_SUPPORT=0 LZO_SUPPORT=0 ZSTD_SUPPORT=0
+install -Dm755 squashfs-tools/mksquashfs "$D$core/bin/mksquashfs"
+'''

@@ -22,6 +22,9 @@ fn script_env(pkg: &Package, script: &Script, settings: &Settings, ncpus: usize)
         format!("NPROC={ncpus}"),
         format!("SOURCE_DATE_EPOCH={}", pkg.epoch_of(&script.path)),
     ];
+    if settings.unsigned_root {
+        env.push("LD_LIBRARY_PATH=/lib64:/lib".into());
+    }
     if let Ok(t) = std::env::var("TERM") {
         env.push(format!("TERM={t}"));
     }

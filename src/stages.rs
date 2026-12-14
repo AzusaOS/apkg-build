@@ -1,0 +1,525 @@
+//! A self-contained three-stage build. No recipes checkout or Azusa database
+//! is used. Only stage 1 may use the distribution toolchain.
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::build::{BuildEnv, Settings, split_source};
+use crate::recipe::{BuildConfig, FileInfo, Instructions, Metadata, Package, write_atomic};
+use crate::{bootstrap, info, sources, vm::Output};
+
+/// The source pins, build order and shell commands shipped with the binary.
+pub const BASE: &str = include_str!("../bootstrap/base.toml");
+const INIT: &str = include_str!("../bootstrap/init.sh");
+
+/// Inputs for a staged build. Set the output workspace in [`Settings::out_dir`].
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Manifest {
+    epoch: u64,
+    #[serde(default)]
+    verify: String,
+    package: Vec<Entry>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Entry {
+    name: String,
+    version: String,
+    #[serde(default)]
+    source: Option<String>,
+    #[serde(default)]
+    size: Option<u64>,
+    #[serde(default)]
+    sha256: Option<String>,
+    outputs: Vec<String>,
+    script: String,
+}
+
+impl Entry {
+    fn key(&self) -> Result<String, String> {
+        serde_json::to_vec(self)
+            .map(digest)
+            .map_err(|e| e.to_string())
+    }
+
+    fn instructions(&self) -> Instructions {
+        Instructions {
+            version: self.version.clone(),
+            engine: "none".into(),
+            outputs: self.outputs.clone(),
+            source: self.source.iter().cloned().collect(),
+            script: vec![self.script.clone()],
+            // The bootstrap scripts install into the final package locations.
+            options: vec!["no_organize".into()],
+            ..Instructions::default()
+        }
+    }
+
+    fn metadata(&self) -> Result<Metadata, String> {
+        let mut m = Metadata::default();
+        match (&self.source, self.size, &self.sha256) {
+            (None, None, None) => {}
+            (Some(source), Some(size), Some(hash)) => {
+                let (url, file) = split_source(source);
+                if !url.starts_with("https://")
+                    || file.is_empty()
+                    || file.contains('/')
+                    || matches!(file.as_str(), "." | "..")
+                    || source.contains('$')
+                {
+                    return Err(format!(
+                        "{}: expected a literal HTTPS source and filename",
+                        self.name
+                    ));
+                }
+                rsurl::Request::new("GET", &url).map_err(|e| format!("{url}: {e}"))?;
+                let info = FileInfo {
+                    size,
+                    hashes: BTreeMap::from([("sha256".to_owned(), hash.clone())]),
+                    added: None,
+                };
+                sources::require_hash(&file, Some(&info))?;
+                m.files.insert(file, info);
+            }
+            _ => {
+                return Err(format!(
+                    "{}: source, size and sha256 must be supplied together",
+                    self.name
+                ));
+            }
+        }
+        Ok(m)
+    }
+}
+
+#[derive(Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct State {
+    identity: String,
+    completed: Vec<Completed>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Completed {
+    stage: u8,
+    package: String,
+    recipe: String,
+    files: BTreeMap<String, String>,
+}
+
+fn digest(bytes: impl AsRef<[u8]>) -> String {
+    hex::encode(Sha256::digest(bytes))
+}
+
+fn file_digest(path: &Path) -> Result<String, String> {
+    let mut h = Sha256::new();
+    let mut f = fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    io::copy(&mut f, &mut h).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(hex::encode(h.finalize()))
+}
+
+fn write(path: &Path, data: &[u8]) -> Result<(), String> {
+    write_atomic(path, data).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+fn mkdir(path: &Path) -> Result<(), String> {
+    fs::create_dir_all(path).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+fn component(s: &str) -> bool {
+    !s.is_empty()
+        && !s.starts_with('.')
+        && s.bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"-._+".contains(&c))
+}
+
+fn package_id(path: &Path) -> Option<String> {
+    let [id, _] = bootstrap::aliases(path.file_stem()?.to_str()?)?;
+    Some(id)
+}
+
+impl Manifest {
+    /// Parse and validate the complete build order before making any changes.
+    pub fn parse(text: &str) -> Result<Self, String> {
+        let manifest: Self =
+            toml::from_str(text).map_err(|e| format!("bootstrap manifest: {e}"))?;
+        if manifest.package.is_empty() {
+            return Err("empty bootstrap package list".into());
+        }
+        let mut seen = BTreeSet::new();
+        for p in &manifest.package {
+            if !p
+                .name
+                .split_once('/')
+                .is_some_and(|(c, n)| component(c) && component(n))
+                || !component(&p.version)
+                || p.script.trim().is_empty()
+            {
+                return Err(format!(
+                    "invalid bootstrap package, version or script: {}",
+                    p.name
+                ));
+            }
+            if !seen.insert(p.name.replace('/', ".")) {
+                return Err(format!("duplicate bootstrap package: {}", p.name));
+            }
+            p.instructions().validate_outputs(true)?;
+            p.metadata()?;
+        }
+        Ok(manifest)
+    }
+
+    fn validate(&self, settings: &Settings, through: u8) -> Result<(), String> {
+        if !(1..=3).contains(&through) {
+            return Err("choose a final stage from 1 to 3".into());
+        }
+        if crate::vm::canonical_arch(&settings.arch)? != "amd64" {
+            return Err("the self-hosted bootstrap currently supports --arch amd64".into());
+        }
+        if settings.unsigned_root {
+            settings.target()?;
+        }
+        if settings.prefer_script || settings.upload_sources || settings.allow_empty {
+            return Err("the staged builder controls the root, sources and outputs".into());
+        }
+        Ok(())
+    }
+
+    fn seed(settings: &Settings) -> String {
+        if settings.unsigned_root {
+            "unsigned packages only".into()
+        } else {
+            bootstrap::image_ref(settings.bootstrap.as_deref().unwrap_or("debian"))
+        }
+    }
+
+    /// Preview all jobs without fetching, writing files or starting a guest.
+    pub fn plan(&self, settings: &Settings, through: u8) -> Result<String, String> {
+        self.validate(settings, through)?;
+        let seed = Self::seed(settings);
+        let mut lines = vec![format!(
+            "amd64, {} packages per stage, output {}",
+            self.package.len(),
+            settings.out_dir.display()
+        )];
+        for stage in 1..=through {
+            let root = if stage == 1 {
+                seed.clone()
+            } else {
+                format!("stage{} unsigned packages only", stage - 1)
+            };
+            lines.push(format!("stage{stage}  {root}"));
+            for pkg in &self.package {
+                lines.push(format!(
+                    "  {} {}  [{}]",
+                    pkg.name,
+                    pkg.version,
+                    pkg.outputs.join(", ")
+                ));
+            }
+        }
+        Ok(lines.join("\n"))
+    }
+
+    /// Warm the source cache or verify the supplied offline distfiles.
+    pub fn fetch(&self, settings: &Settings) -> Result<(), String> {
+        self.validate(settings, 1)?;
+        let mut s = settings.clone();
+        s.stage = Some((1, self.epoch));
+        s.strict = true;
+        for p in &self.package {
+            if let Some(source) = &p.source {
+                let (url, name) = split_source(source);
+                let pkg = Package {
+                    full_name: p.name.clone(),
+                    dir: PathBuf::new(),
+                };
+                info!("Checking {name}");
+                sources::Cache {
+                    pkg: &pkg,
+                    settings: &s,
+                    refresh: false,
+                }
+                .obtain(&url, &name, p.metadata()?.files.get(&name))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Run every package once per stage, checking completed jobs on resume.
+    /// A new run requires an empty output directory. Each stage after the
+    /// first sees a frozen copy of the preceding stage's package list.
+    pub fn run(&self, settings: &Settings, through: u8, resume: bool) -> Result<(), String> {
+        self.validate(settings, through)?;
+        let root = &settings.out_dir;
+        mkdir(root)?;
+        let lock = fs::File::open(root).map_err(|e| e.to_string())?;
+        lock.try_lock()
+            .map_err(|e| format!("cannot lock bootstrap {}: {e}", root.display()))?;
+        let path = root.join("bootstrap.json");
+        let seeds = settings.unsigned_images("linux.amd64")?;
+        let seed_hashes = seeds
+            .iter()
+            .map(|p| Ok((p.file_name(), file_digest(p)?)))
+            .collect::<Result<Vec<_>, String>>()?;
+        let seed = Self::seed(settings);
+        let identity = digest(
+            serde_json::to_vec(&(
+                "amd64-v1",
+                self.epoch,
+                INIT,
+                &seed,
+                &settings.bootstrap_packages,
+                seed_hashes,
+            ))
+            .map_err(|e| e.to_string())?,
+        );
+        let mut state = self.open_state(root, &path, identity, resume)?;
+        let repo = root.join(".recipes");
+        mkdir(&repo.join("common"))?;
+        write(&repo.join("common/init.sh"), INIT.as_bytes())?;
+        let mut previous = seeds;
+        let mut index = 0;
+        for stage in 1..=through {
+            let dir = root.join(format!("stage{stage}"));
+            mkdir(&dir)?;
+            let mut produced = Vec::<PathBuf>::new();
+            for p in &self.package {
+                let files = if let Some(done) = state.completed.get(index) {
+                    info!("stage{stage} {}: verifying checkpoint", p.name);
+                    done.verify(p, &dir)?
+                } else {
+                    info!(
+                        "stage{stage} [{}/{}] {} {}",
+                        index % self.package.len() + 1,
+                        self.package.len(),
+                        p.name,
+                        p.version
+                    );
+                    let mut s = settings.clone();
+                    s.stage = Some((stage, self.epoch));
+                    s.unsigned_root = settings.unsigned_root || stage != 1;
+                    s.bootstrap = (!s.unsigned_root).then(|| seed.clone());
+                    s.unsigned.clone_from(&previous);
+                    if stage == 1 {
+                        // A seed may itself be an earlier bootstrap. Replace
+                        // its outputs as their fresh versions become available.
+                        let rebuilt: BTreeSet<_> =
+                            produced.iter().filter_map(|p| package_id(p)).collect();
+                        s.unsigned
+                            .retain(|p| !package_id(p).is_some_and(|id| rebuilt.contains(&id)));
+                        s.unsigned.extend(produced.iter().cloned());
+                    } else {
+                        s.bootstrap_packages.clear();
+                        s.offline = true;
+                    }
+                    s.out_dir = dir.clone();
+                    s.strict = true;
+                    s.version = Some(p.version.clone());
+                    let files = self
+                        .build_one(&repo, p, &s)
+                        .map_err(|e| format!("stage{stage} {}: {e}", p.name))?;
+                    let hashes = files
+                        .iter()
+                        .map(|f| {
+                            Ok((
+                                f.file_name().unwrap().to_string_lossy().into_owned(),
+                                file_digest(f)?,
+                            ))
+                        })
+                        .collect::<Result<_, String>>()?;
+                    state.completed.push(Completed {
+                        stage,
+                        package: p.name.clone(),
+                        recipe: p.key()?,
+                        files: hashes,
+                    });
+                    state.save(&path)?;
+                    files
+                };
+                produced.extend(files);
+                index += 1;
+            }
+            self.check_stage(settings, &repo, stage, &dir, &produced)?;
+            info!(
+                "stage{stage} complete: {} unsigned packages in {}",
+                produced.len(),
+                dir.display()
+            );
+            previous = produced;
+        }
+        Ok(())
+    }
+
+    fn open_state(
+        &self,
+        root: &Path,
+        path: &Path,
+        identity: String,
+        resume: bool,
+    ) -> Result<State, String> {
+        let state = if resume {
+            let data = fs::read(path).map_err(|e| format!("resume {}: {e}", path.display()))?;
+            let state: State = serde_json::from_slice(&data)
+                .map_err(|e| format!("invalid bootstrap state: {e}"))?;
+            if state.identity != identity {
+                return Err(
+                    "bootstrap seed, helper or epoch changed, use a fresh output directory".into(),
+                );
+            }
+            state
+        } else {
+            if fs::read_dir(root)
+                .map_err(|e| e.to_string())?
+                .next()
+                .is_some()
+            {
+                return Err(format!(
+                    "{} is not empty, use --resume or choose another output directory",
+                    root.display()
+                ));
+            }
+            let state = State {
+                identity,
+                completed: Vec::new(),
+            };
+            state.save(path)?;
+            state
+        };
+        // Validate the entire recorded prefix, even if --through selects
+        // fewer stages than a previous invocation. A truncated manifest must
+        // not silently redefine the boundary between stages.
+        for (i, done) in state.completed.iter().enumerate() {
+            let p = &self.package[i % self.package.len()];
+            let stage = i / self.package.len() + 1;
+            if stage > 3
+                || usize::from(done.stage) != stage
+                || done.package != p.name
+                || done.recipe != p.key()?
+            {
+                return Err(format!(
+                    "stage{stage} {}: completed recipe or order changed, use a new output directory",
+                    p.name
+                ));
+            }
+        }
+        Ok(state)
+    }
+
+    fn check_stage(
+        &self,
+        settings: &Settings,
+        repo: &Path,
+        stage: u8,
+        dir: &Path,
+        produced: &[PathBuf],
+    ) -> Result<(), String> {
+        for entry in fs::read_dir(dir).map_err(|e| e.to_string())? {
+            let file = entry.map_err(|e| e.to_string())?.path();
+            if file.extension().is_some_and(|e| e == "squashfs") && !produced.contains(&file) {
+                return Err(format!(
+                    "untracked package in stage{stage}: {}",
+                    file.display()
+                ));
+            }
+        }
+        if !self.verify.is_empty() {
+            let mut s = settings.clone();
+            s.stage = Some((stage, self.epoch));
+            s.unsigned_root = true;
+            s.bootstrap = None;
+            s.bootstrap_packages.clear();
+            s.unsigned = produced.to_vec();
+            s.offline = true;
+            s.out_dir = dir.to_owned();
+            let vm = s
+                .vm(repo, "verify")
+                .map_err(|e| format!("stage{stage} self-host check: {e}"))?;
+            let check = vm.run(
+                "/",
+                &["/bin/bash".into(), "-ec".into(), self.verify.clone()],
+                &[
+                    "PATH=/bin:/sbin".into(),
+                    "LD_LIBRARY_PATH=/lib64:/lib".into(),
+                    format!("APKG_STAGE={stage}"),
+                    "HOME=/root".into(),
+                ],
+                Output::Inherit,
+            );
+            vm.cleanup(s.keep);
+            check.map_err(|e| format!("stage{stage} self-host check failed: {e}"))?;
+        }
+        Ok(())
+    }
+
+    fn build_one(&self, repo: &Path, p: &Entry, s: &Settings) -> Result<Vec<PathBuf>, String> {
+        let pkg = Package {
+            full_name: p.name.clone(),
+            dir: repo.join(&p.name),
+        };
+        mkdir(&pkg.dir)?;
+        let cfg = BuildConfig {
+            versions: None,
+            build: vec![p.instructions()],
+        };
+        let recipe = pkg.dir.join("build.toml");
+        write(
+            &recipe,
+            toml::to_string_pretty(&cfg)
+                .map_err(|e| e.to_string())?
+                .as_bytes(),
+        )?;
+        pkg.save_metadata(&p.metadata()?)
+            .map_err(|e| e.to_string())?;
+        BuildEnv::new(&pkg, s, repo, cfg)?.build()
+    }
+}
+
+impl State {
+    fn save(&self, path: &Path) -> Result<(), String> {
+        write(
+            path,
+            &serde_json::to_vec_pretty(self).map_err(|e| e.to_string())?,
+        )
+    }
+}
+
+impl Completed {
+    fn verify(&self, entry: &Entry, dir: &Path) -> Result<Vec<PathBuf>, String> {
+        let prefix = format!("{}.", self.package.replace('/', "."));
+        let mut missing: BTreeSet<_> = entry.outputs.iter().collect();
+        for name in self.files.keys() {
+            let Some(id) = entry.outputs.iter().find(|id| {
+                let base = format!("{prefix}{id}.{}", entry.version);
+                name.strip_suffix(".linux.amd64.squashfs")
+                    .and_then(|stem| stem.strip_prefix(&base))
+                    .is_some_and(|rest| rest.is_empty() || (*id == "mod" && rest.starts_with('.')))
+            }) else {
+                return Err(format!("invalid checkpoint filename {name}"));
+            };
+            missing.remove(id);
+        }
+        if !missing.is_empty() {
+            return Err(format!("missing checkpoint outputs for {}", self.package));
+        }
+        self.files
+            .iter()
+            .map(|(file, expected)| {
+                if !component(file) {
+                    return Err(format!("invalid checkpoint filename {file}"));
+                }
+                let path = dir.join(file);
+                if &file_digest(&path)? != expected {
+                    return Err(format!("{}: checkpoint digest mismatch", path.display()));
+                }
+                Ok(path)
+            })
+            .collect()
+    }
+}

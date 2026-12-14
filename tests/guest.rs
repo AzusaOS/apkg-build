@@ -306,3 +306,117 @@ cat /pkg/main/fixture.demo.core/version \
     );
     assert_eq!(file(&f.one("fixture/client"), "versions"), b"10\n10\n2\n");
 }
+
+#[test]
+#[ignore = "requires a cached Debian amd64 bootstrap"]
+fn three_stages_without_a_database() {
+    use apkg_build::stages::Manifest;
+    // Stand in for the compiler build with a minimal runtime copied once from
+    // the seed. Both recipes can observe which generation is actually mounted.
+    let text = r#"
+epoch = 1700000000
+verify = '''
+test ! -e /etc/debian_version
+read -r n < /pkg/main/sys-libs.glibc.core/generation
+read -r m < /pkg/main/fixture.probe.core/generation
+test "$n" = "$APKG_STAGE" && test "$m" = "$APKG_STAGE"
+'''
+[[package]]
+name = "sys-libs/glibc"
+version = "1"
+outputs = ["core", "libs"]
+script = '''
+test "$SOURCE_DATE_EPOCH" = 1700000000
+mkdir -p "$D$core" "$D$libs"
+if [[ -e /etc/debian_version ]]; then
+    test "$APKG_STAGE" = 1
+    mkdir -p "$D$core/bin" "$D$core/sbin" "$D$libs/lib64"
+    cp -L /sbin/ldconfig "$D$core/sbin/"
+    cp -L "$(gcc -print-file-name=libgcc_s.so.1)" "$D$libs/lib64/"
+    for name in bash env mksquashfs mkdir cp; do
+        path=$(command -v "$name")
+        cp -L "$path" "$D$core/bin/$name"
+        for file in $(ldd "$path" | awk '{for(i=1;i<=NF;i++) if ($i ~ /^\//) print $i}'); do
+            cp -L "$file" "$D$libs/lib64/"
+        done
+    done
+else
+    test ! -e /etc/debian_version
+    read -r n < /pkg/main/fixture.probe.core/generation
+    test "$n" = "$(((APKG_STAGE + 1) % 3 + 1))"
+    cp -a "$core/bin" "$core/sbin" "$D$core/"
+    cp -a "$libs/lib64" "$D$libs/"
+fi
+echo "$APKG_STAGE" >"$D$core/generation"
+'''
+[[package]]
+name = "fixture/probe"
+version = "1"
+outputs = ["core"]
+script = '''
+read -r n < /pkg/main/sys-libs.glibc.core/generation
+if [[ $APKG_STAGE = 1 ]]; then
+    test "$n" = 1
+else
+    test "$n" = "$((APKG_STAGE - 1))"
+    test ! -e /etc/debian_version
+fi
+mkdir -p "$D$core"
+echo "$APKG_STAGE" >"$D$core/generation"
+'''
+"#;
+    let mut f = Fixture::new("stages");
+    let manifest = Manifest::parse(text).unwrap();
+    manifest.run(&f.settings, 1, false).unwrap();
+    f.settings.cache_dir = f.root.join("no-distro");
+    assert!(
+        manifest
+            .run(&f.settings, 3, false)
+            .unwrap_err()
+            .contains("not empty")
+    );
+    let changed = Manifest::parse(&text.replace("version = \"1\"", "version = \"2\"")).unwrap();
+    assert!(
+        changed
+            .run(&f.settings, 3, true)
+            .unwrap_err()
+            .contains("recipe")
+    );
+    manifest.run(&f.settings, 3, true).unwrap();
+    for stage in 1..=3 {
+        let path = f.settings.out_dir.join(format!(
+            "stage{stage}/fixture.probe.core.1.linux.amd64.squashfs"
+        ));
+        assert_eq!(file(&path, "generation"), format!("{stage}\n").as_bytes());
+    }
+    // A later independent run can dispense with Debian entirely, including
+    // for its initial stage. Fresh stage 1 packages supersede seed copies.
+    let mut next = f.settings.clone();
+    next.unsigned_root = true;
+    next.bootstrap = None;
+    next.unsigned = vec![f.settings.out_dir.join("stage3")];
+    next.out_dir = f.root.join("another");
+    manifest.run(&next, 1, false).unwrap();
+    manifest.run(&next, 1, true).unwrap();
+    let extra = next.out_dir.join("stage1/untracked.linux.amd64.squashfs");
+    fs::write(extra, "stale").unwrap();
+    assert!(
+        manifest
+            .run(&next, 1, true)
+            .unwrap_err()
+            .contains("untracked")
+    );
+    fs::write(
+        f.settings
+            .out_dir
+            .join("stage1/fixture.probe.core.1.linux.amd64.squashfs"),
+        b"changed",
+    )
+    .unwrap();
+    assert!(
+        manifest
+            .run(&f.settings, 3, true)
+            .unwrap_err()
+            .contains("digest mismatch")
+    );
+}

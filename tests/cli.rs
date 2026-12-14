@@ -222,3 +222,118 @@ fn missing_upstream_versions_are_reported_as_unknown() {
     assert!(report.contains("upstream versions are unknown"), "{report}");
     assert!(!report.contains("All packages are up to date!"));
 }
+
+#[test]
+fn bootstrap_preview_and_validation_need_no_checkout() {
+    let f = Fixture::new();
+    let (plan, _) = f.run(
+        &["bootstrap", "--dry-run", "--offline", "--arch", "amd64"],
+        0,
+    );
+    assert!(plan.contains("stage1  docker.io/library/debian"));
+    assert!(plan.contains("stage2  stage1 unsigned packages only"));
+    assert!(plan.contains("stage3  stage2 unsigned packages only"));
+    for package in [
+        "sys-libs/zlib",
+        "sys-libs/glibc",
+        "sys-devel/gcc",
+        "sys-fs/squashfs-tools",
+    ] {
+        assert_eq!(plan.matches(package).count(), 3);
+    }
+    let (plan, _) = f.run(
+        &[
+            "bootstrap",
+            "--dry-run",
+            "--through",
+            "1",
+            "--unsigned-root",
+            "--unsigned",
+            "seed",
+        ],
+        0,
+    );
+    assert!(plan.contains("stage1  unsigned packages only"));
+    assert!(!plan.contains("stage2") && !plan.contains("debian"));
+    assert!(
+        f.run(&["bootstrap", "--dry-run", "--arch", "arm64"], 1)
+            .1
+            .contains("amd64")
+    );
+    for args in [
+        &["bootstrap", "--through", "4"][..],
+        &["bootstrap", "--unsigned-root"],
+        &[
+            "bootstrap",
+            "--image",
+            "alpine",
+            "--unsigned-root",
+            "--unsigned",
+            "dir",
+        ],
+        &["bootstrap", "--fetch-only", "--resume"],
+        &["shell", "--unsigned-root"],
+        &[
+            "build",
+            "demo/test",
+            "--unsigned-root",
+            "--unsigned",
+            "dir",
+            "--bootstrap",
+        ],
+    ] {
+        f.run(args, 2);
+    }
+    assert!(fs::read_dir(&f.0).unwrap().next().is_none());
+}
+
+#[test]
+fn bootstrap_verifies_distfiles_without_a_seed() {
+    let f = Fixture::new();
+    let manifest = f.0.join("fixture.toml");
+    let archive = f.0.join("archive");
+    let good = r#"
+epoch = 0
+[[package]]
+name = "demo/test"
+version = "1"
+source = "https://example.invalid/something -> archive"
+size = 3
+sha256 = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+outputs = ["core"]
+script = "exit 1"
+"#;
+    let args = [
+        "bootstrap",
+        "--manifest",
+        manifest.to_str().unwrap(),
+        "--fetch-only",
+        "--offline",
+        "--distfiles",
+        f.0.to_str().unwrap(),
+    ];
+    fs::write(&manifest, good).unwrap();
+    fs::write(&archive, "abc").unwrap();
+    f.run(&args, 0);
+    fs::write(&archive, "xyz").unwrap();
+    assert!(f.run(&args, 1).1.contains("sha256 mismatch"));
+    for bad in [
+        good.replace("https://", "http://"),
+        good.replace("demo/test", "demo/.."),
+        good.replace("demo/test", "demo/test/invalid"),
+        good.replace("ba7816", "bad"),
+        good.replace("size = 3", ""),
+        good.replace("outputs", "typo"),
+        good.replace(" -> archive", " -> ../archive"),
+        format!(
+            "{good}[[package]]\n{}",
+            good.split_once("[[package]]").unwrap().1
+        ),
+    ] {
+        fs::write(&manifest, bad).unwrap();
+        let (_, err) = f.run(&args, 1);
+        assert!(!err.contains("sha256 mismatch"), "{err}");
+    }
+    assert!(!f.0.join("recipes").exists());
+    assert!(!f.0.join("disks").exists());
+}

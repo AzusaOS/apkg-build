@@ -68,6 +68,11 @@ pub enum Output<'a> {
 pub enum Root {
     /// AzusaOS: `makeroot.sh` over the package tree apkg serves.
     Azusa(Azusa),
+    /// A fresh root built entirely from local package images.
+    Unsigned {
+        cpu: Arch,
+        unsigned: Vec<(String, PathBuf)>,
+    },
     /// A distribution's root with the build tools installed (bootstrap
     /// mode, see [`crate::bootstrap`]); `/pkg/main` holds only `unsigned`
     /// (`(name, squashfs file)`), mounted read-only.
@@ -241,7 +246,7 @@ impl Vm {
             .mkdir_all(&format!("{IMAGE_ROOT}/.pkg-main-rw"), 0o755)
             .map_err(err)?;
         let md = std::fs::metadata(state).map_err(|e| e.to_string())?;
-        if let Root::Distro { unsigned, .. } = &root {
+        if let Root::Distro { unsigned, .. } | Root::Unsigned { unsigned, .. } = &root {
             // Make the mount points before linking any version prefixes.
             for (name, _) in unsigned {
                 image
@@ -253,6 +258,9 @@ impl Vm {
                 IMAGE_PKG_MAIN,
                 unsigned.iter().map(|(name, _)| name.as_str()),
             )?;
+        }
+        if let Root::Unsigned { unsigned, .. } = &root {
+            crate::unsigned::assemble(&image, unsigned)?;
         }
         Ok(Self {
             root,
@@ -306,7 +314,7 @@ impl Vm {
 
     /// Make freshly loaded packages visible in preference to older mounts.
     pub(crate) fn register_archives(&mut self, names: &[String]) -> Result<(), String> {
-        if let Root::Distro { unsigned, .. } = &mut self.root {
+        if let Root::Distro { unsigned, .. } | Root::Unsigned { unsigned, .. } = &mut self.root {
             unsigned.retain(|(name, _)| !names.contains(name));
         }
         crate::bootstrap::link_packages(
@@ -355,28 +363,31 @@ impl Vm {
                             as Box<dyn MountFs>
                     });
             }
-            Root::Distro {
-                root,
-                tools,
-                unsigned,
-            } => {
+            Root::Unsigned { cpu, .. } => {
+                b = b
+                    .arch(*cpu)
+                    .env("LD_LIBRARY_PATH=/lib64:/lib")
+                    .mount("/", move || with_mount_points(Box::new(upper.clone())));
+            }
+            Root::Distro { root, tools, .. } => {
                 let lower = squashfs_mount(&root.lower)?;
                 let tools = tools.mount("/");
-                b = b
-                    .arch(root.cpu)
-                    .mount("/", move || {
-                        let base = Overlay::new(lower(), Box::new(tools.clone()));
-                        with_mount_points(Box::new(Overlay::new(
-                            Box::new(base),
-                            Box::new(upper.clone()),
-                        )))
-                    })
-                    .mount(azusa::PKG_MAIN, move || {
-                        Box::new(pkg_main.clone()) as Box<dyn MountFs>
-                    });
-                for (name, file) in unsigned {
-                    b = b.mount(format!("{}/{name}", azusa::PKG_MAIN), squashfs_mount(file)?);
-                }
+                b = b.arch(root.cpu).mount("/", move || {
+                    let base = Overlay::new(lower(), Box::new(tools.clone()));
+                    with_mount_points(Box::new(Overlay::new(
+                        Box::new(base),
+                        Box::new(upper.clone()),
+                    )))
+                });
+            }
+        }
+        if let Root::Distro { unsigned, .. } | Root::Unsigned { unsigned, .. } = &self.root {
+            let pkg_main = self.image.mount(IMAGE_PKG_MAIN);
+            b = b.mount(azusa::PKG_MAIN, move || {
+                Box::new(pkg_main.clone()) as Box<dyn MountFs>
+            });
+            for (name, file) in unsigned {
+                b = b.mount(format!("{}/{name}", azusa::PKG_MAIN), squashfs_mount(file)?);
             }
         }
         for m in &self.image_mounts {
@@ -409,6 +420,7 @@ impl Vm {
     fn pid1(&self, mut argv: Vec<String>) -> Vec<String> {
         let az = match &self.root {
             Root::Azusa(az) => az,
+            Root::Unsigned { .. } => return argv,
             Root::Distro { root, .. } => {
                 if root.linux32 {
                     argv.splice(0..0, ["/usr/bin/setarch".to_string(), "linux32".into()]);
@@ -457,6 +469,10 @@ impl Vm {
             Output::Capture(_) => b.stdout(cap.writer()),
         };
         let outcome = b.execute().map_err(|e| format!("sandbox: {e}"))?;
+        static BACKEND: std::sync::Once = std::sync::Once::new();
+        BACKEND.call_once(|| {
+            info!("Guest CPU backend: {}", outcome.backend);
+        });
         if let Output::Capture(s) = out {
             *s = cap.text();
         }

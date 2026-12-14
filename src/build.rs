@@ -69,6 +69,13 @@ pub struct Settings {
     /// AzusaOS's, without apkg (see [`crate::bootstrap`]): a registry
     /// reference, or `debian` / `alpine`.
     pub bootstrap: Option<String>,
+    /// Assemble the whole guest from the unsigned packages, with no database
+    /// or distribution root.
+    pub unsigned_root: bool,
+    /// A verified read-only source directory for a staged bootstrap.
+    pub distfiles: Option<PathBuf>,
+    /// Stage number and source epoch set by the three-stage builder. Keeps exports private.
+    pub(crate) stage: Option<(u8, u64)>,
     /// Bootstrap mode: more of the distribution's packages to install with
     /// the build tools.
     pub bootstrap_packages: Vec<String>,
@@ -172,6 +179,9 @@ impl Settings {
             debug: false,
             unsigned: Vec::new(),
             bootstrap: None,
+            unsigned_root: false,
+            distfiles: None,
+            stage: None,
             bootstrap_packages: Vec::new(),
         }
     }
@@ -181,6 +191,18 @@ impl Settings {
             return Err("strict mode requires nonempty outputs".into());
         }
         let target = crate::vm::arch_of(&self.arch)?;
+        if self.unsigned_root {
+            if self.bootstrap.is_some() || !self.bootstrap_packages.is_empty() {
+                return Err("an unsigned root cannot use a distribution image or tools".into());
+            }
+            if target.platform != "linux.amd64" {
+                return Err("unsigned roots currently support amd64".into());
+            }
+            if self.unsigned.is_empty() {
+                return Err("unsigned root requires package images".into());
+            }
+            return Ok(target);
+        }
         match (target.platform, self.bootstrap.is_some()) {
             ("linux.arm", false) => Err("arm requires --bootstrap".into()),
             ("linux.386", true) => Err("no bootstrap root for arch 386".into()),
@@ -207,21 +229,17 @@ impl Settings {
                 )?;
                 let tools = Image::open_read_only(&root.tools)
                     .map_err(|e| format!("{}: {e}", root.tools.display()))?;
-                let unsigned = self
-                    .unsigned_images(target.platform)?
-                    .into_iter()
-                    .map(|p| {
-                        let name = p.file_name().unwrap().to_string_lossy();
-                        let name = name.trim_end_matches(".squashfs").to_string();
-                        (name, p)
-                    })
-                    .collect();
+                let unsigned = self.local_packages(target.platform)?;
                 Root::Distro {
                     root,
                     tools,
                     unsigned,
                 }
             }
+            None if self.unsigned_root => Root::Unsigned {
+                cpu: target.cpu,
+                unsigned: self.local_packages(target.platform)?,
+            },
             None => {
                 let unsigned = self.link_unsigned(&run.state.join("unsigned"), target.platform)?;
                 Root::Azusa(crate::vm::open_db_with(
@@ -286,9 +304,22 @@ impl Settings {
         Ok(vm)
     }
 
+    fn local_packages(&self, platform: &str) -> Result<Vec<(String, PathBuf)>, String> {
+        self.unsigned_images(platform)?
+            .into_iter()
+            .map(|p| {
+                let name = p
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .ok_or_else(|| format!("bad package name: {}", p.display()))?;
+                Ok((name.to_string(), p))
+            })
+            .collect()
+    }
+
     /// The [`Settings::unsigned`] images for `platform`, others left out
     /// with a note.
-    fn unsigned_images(&self, platform: &str) -> Result<Vec<PathBuf>, String> {
+    pub(crate) fn unsigned_images(&self, platform: &str) -> Result<Vec<PathBuf>, String> {
         let mut images = Vec::new();
         for p in &self.unsigned {
             let p = fs::canonicalize(p).map_err(|e| format!("{}: {e}", p.display()))?;
@@ -375,7 +406,9 @@ pub(crate) fn export(
         image
             .copy_out(p, &host)
             .map_err(|e| format!("{}: {e}", host.display()))?;
-        crate::finalize::publish_unsigned(&host);
+        if settings.stage.is_none() {
+            crate::finalize::publish_unsigned(&host);
+        }
         out.push(host);
     }
     Ok(out)
@@ -475,11 +508,14 @@ impl Definition {
         let workdir = format!("{base}/work");
         let dist = format!("{base}/dist");
         let temp = format!("{base}/temp");
-        let epoch = pkg.epoch_of(&pkg.dir.join(file));
+        let epoch = settings.stage.map_or_else(
+            || pkg.epoch_of(&pkg.dir.join(file)),
+            |(_, epoch)| epoch.to_string(),
+        );
         let rel_dir = pkg.full_name.clone();
         let basedir = format!("{GUEST_RECIPES}/{rel_dir}");
 
-        let vars: HashMap<String, String> = [
+        let mut vars: HashMap<String, String> = [
             ("P", format!("{name}-{version}")),
             ("PN", name.clone()),
             ("PF", format!("{name}-{version}")),
@@ -520,6 +556,13 @@ impl Definition {
         .map(|(k, v)| (k.to_string(), v))
         .collect();
 
+        if let Some((stage, _)) = settings.stage {
+            vars.insert("APKG_STAGE".into(), stage.to_string());
+        }
+        if settings.unsigned_root {
+            vars.insert("LD_LIBRARY_PATH".into(), "/lib64:/lib".into());
+            vars.insert("LC_ALL".into(), "C".into());
+        }
         apply_conditionals(&mut i, &vars);
         if i.engine.is_empty() {
             i.engine = if i.script.is_empty() { "auto" } else { "none" }.into();

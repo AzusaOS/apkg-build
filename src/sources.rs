@@ -94,6 +94,15 @@ impl Cache<'_> {
         let index = self.index(url, name);
         let mut failures = Vec::new();
         if !self.refresh {
+            if let Some(dir) = &self.settings.distfiles {
+                let path = dir.join(name);
+                if path.is_file() {
+                    require_hash(name, known)?;
+                    let info = verify(&path, name, known)
+                        .map_err(|e| format!("{}: {e}", path.display()))?;
+                    return Ok(Source { path, info });
+                }
+            }
             let expected = known.and_then(|i| i.hashes.get("sha256")).cloned();
             let digest = expected.or_else(|| fs::read_to_string(&index).ok());
             if let Some(hex) = digest.filter(|s| valid_digest(s)) {
@@ -136,7 +145,7 @@ impl Cache<'_> {
             self.pkg.full_name,
             name.replace('+', "%2B")
         );
-        let urls = if self.refresh {
+        let urls = if self.refresh || self.settings.stage.is_some() {
             vec![url.to_string()]
         } else {
             let mut urls = vec![mirror, url.to_string()];
