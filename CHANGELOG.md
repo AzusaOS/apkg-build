@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.0](https://github.com/AzusaOS/apkg-build/compare/v0.4.0...v0.5.0) - 2026-12-14
+
+### Other
+
+- Document offline bootstrap and run the three-stage zlib smoke test in the guest suite
+- Keep bootstrap seed identities portable on fullrust and use the C locale for unsigned roots
+- Add resumable three-stage amd64 bootstrap from pinned sources and unsigned guest roots
+
 ## [0.4.0](https://github.com/AzusaOS/apkg-build/compare/v0.3.0...v0.4.0) - 2026-12-13
 
 ### Other
