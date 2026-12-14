@@ -10,17 +10,17 @@ a software CPU elsewhere. The default root comes from signed Azusa packages
 fetched on demand. No guest kernel, container runtime or root access is
 required.
 
-> **Version note** — The three-stage `bootstrap` command and `--unsigned-root`
-> are on `master` after v0.4.0. Build this checkout to use them.
+> **Version note** — Build from `master` for multi-architecture bootstrap
+> and custom ports. The standalone bootstrap in v0.5.0 targets amd64.
 
 ## Features
 
 - Build shell scripts, declarative `build.toml` recipes and legacy YAML recipes.
 - Use autoconf, CMake, Meson, Make, Python, Perl, waf or shell hooks.
 - Inspect the selected build, review conversions and verify source digests.
-- Target amd64, arm64 and 386 on AzusaOS. Bootstrap on a distribution root
-  for amd64, arm64 or 32-bit ARM.
-- [Bootstrap a complete amd64 toolchain](#three-stage-bootstrap) without an Azusa database or recipes checkout.
+- Build on AzusaOS for amd64, arm64 and 386.
+- [Bootstrap a toolchain](#three-stage-bootstrap) for those targets, 32-bit
+  ARM or a new compatible port without an Azusa database or recipes checkout.
 - Produce root-owned SquashFS packages split into core, libs, dev, doc,
   fonts and modules, using `SOURCE_DATE_EPOCH` from the selected recipe.
 
@@ -123,7 +123,8 @@ An interactive shell returns the guest's exit status.
 | Option | Description |
 |--------|-------------|
 | `-V`, `--pkg-version` | Version to build (default: the latest) |
-| `--arch` | `amd64`, `arm64`, `386`, or `arm` with `--bootstrap` (default: the host's) |
+| `--arch` | [Built-in target](#architectures), defaulting to the host architecture |
+| `--port FILE` | [New package architecture](bootstrap/README.md#defining-a-new-port) for a compatible guest ABI. Choose either `--arch` or `--port`. |
 | `--script` | Build from the `.sh` script even when there is a `build.toml` |
 | `--keep` | Keep the build's disk image afterwards, failed or not (its path is printed) |
 | `--offline` | Require local inputs and restrict the guest to loopback |
@@ -139,7 +140,7 @@ An interactive shell returns the guest's exit status.
 | `--bootstrap[=IMAGE]` | Build on a distribution's root instead of AzusaOS's, without apkg (see [Bootstrap Mode](#bootstrap-mode)); `IMAGE` is `debian` (the default), `alpine` or a registry reference |
 | `--bootstrap-pkg NAME` | Install an extra distribution package with the tools. Requires `--bootstrap` and can be repeated |
 | `--unsigned PATH` | An unsigned package (`<name>.<os>.<arch>.squashfs`) or a directory of them, served in `/pkg/main` over the repository's, to build against packages not released yet; repeatable |
-| `--unsigned-root` | Use only the packages passed with `--unsigned` for the entire amd64 guest. Incompatible with `--bootstrap`. |
+| `--unsigned-root` | Use only the packages passed with `--unsigned` for the entire guest. Incompatible with `--bootstrap`. |
 
 When running a regular build as root with an existing `/var/lib/apkg/unsigned/`, the builder
 also publishes a copy there for the local daemon. Publication is best effort.
@@ -209,15 +210,15 @@ been resolved online. Prefer a digest when repeatability matters.
 
 ## Three-stage bootstrap
 
-The experimental `bootstrap` command builds an amd64 base without an Azusa
+The experimental `bootstrap` command builds a base system without an Azusa
 database, signed packages or a recipes checkout. It uses the
 [embedded package list](bootstrap/base.toml) and emits unsigned SquashFS
 packages into a new workspace. It never publishes to the local daemon.
 
 ```bash
 cargo build --release --locked
-target/release/apkg-build bootstrap --arch amd64 --dry-run
-target/release/apkg-build bootstrap --arch amd64 -j8 --out-dir ./bootstrap-out
+target/release/apkg-build bootstrap --arch arm --dry-run
+target/release/apkg-build bootstrap --arch arm -j4 --out-dir ./bootstrap-out
 ```
 
 | Stage | Build environment |
@@ -239,9 +240,10 @@ against `bootstrap.json` and restarts the first unfinished package.
 Choose a new output directory for an independent run.
 
 ```bash
-target/release/apkg-build bootstrap --out-dir ./bootstrap-out --resume -j8
-target/release/apkg-build shell --arch amd64 --offline --unsigned-root --unsigned ./bootstrap-out/stage3
-target/release/apkg-build bootstrap --unsigned-root --unsigned ./bootstrap-out/stage3 \
+target/release/apkg-build bootstrap --arch arm --out-dir ./bootstrap-out --resume -j4
+APKG_RECIPES="$PWD/bootstrap-out/.recipes" target/release/apkg-build shell \
+    --arch arm --offline --unsigned-root --unsigned ./bootstrap-out/stage3
+target/release/apkg-build bootstrap --arch arm --unsigned-root --unsigned ./bootstrap-out/stage3 \
     --offline --distfiles ./distfiles --out-dir ./next-run -j8
 ```
 
@@ -287,10 +289,10 @@ apkg-build shell --bootstrap
   them. They're a first stage, to be rebuilt normally once the Azusa packages
   they need exist.
 
-32-bit ARM (`--arch arm`) is only available in bootstrap mode, since there are
-no Azusa arm packages yet. It runs the image's `linux/arm/v7` build as 32-bit
-programs on an aarch64 guest, under `setarch linux32`. For now, installing the
-tools layer under that emulation is very slow (KarpelesLab/nixvm#39).
+Use `--arch arm` for 32-bit ARMv7 hard float. The live arm64 package tree
+remains available through ordinary `--arch arm64` builds. The initial ARM
+distribution tool installation can be slow under emulation. A complete
+unsigned seed skips that installation. See the [bootstrap guide](bootstrap/README.md).
 
 ## build.toml Format
 
@@ -652,7 +654,7 @@ Available to `build.toml` expansion and hooks:
 | `$T` | Temporary build directory |
 | `$FILESDIR` | The package's `files/` directory |
 | `$CHOST` | Target host triplet (e.g., `x86_64-pc-linux-gnu`) |
-| `$ARCH` | Target architecture (`amd64`, `arm64`, `386` or `arm`) |
+| `$ARCH` | Canonical target name or the name declared in the port file |
 | `$OS` | `linux` |
 | `$BITS` | `64` or `32` |
 | `$LIBSUFFIX`, `$LIB_SUFFIX` | Library suffix (`64` for amd64, empty otherwise) |
@@ -705,12 +707,15 @@ refreshes package aliases before running `post_load`.
 |---|---|---|---|
 | `amd64` | `x86_64` | Yes | Yes |
 | `arm64` | `aarch64` | Yes | Yes |
-| `386` | `x86`, `i386`, `i686` | Yes | No |
-| `arm` | — | No | Linux ARMv7 |
+| `386` | `x86`, `i386`, `i686` | Yes | Debian multilib or unsigned i386 |
+| `arm` | `armhf`, `armv7`, `armv7l`, `armv8l` | No | ARMv7 hard float |
+| `armv6` | `armv6l` | No | ARMv6 soft float |
 
 The CLI uses the host architecture when recognized and defaults to amd64
 otherwise. Cross-architecture emulation can be slow. A 32-bit ARM host
-defaults to `arm` and needs `--bootstrap`.
+defaults to `arm`. For package builds without an Azusa package tree, use
+`--bootstrap` or `--unsigned-root`. The standalone `bootstrap` command
+can target every row and [new ports](bootstrap/README.md#defining-a-new-port).
 
 Scripts, imports, Git fetches, helper engines and hooks can all source
 `common/init.sh`. For 32-bit ARM, the guest overlay adds the missing
@@ -720,11 +725,10 @@ The checkout on the host stays unchanged.
 
 ### 386
 
-nixvm has no i386 guest. A 386 build runs on an x86-64 guest whose root
-and `/pkg/main` come from the `linux.386` packages: everything runs as i386
-programs through nixvm's ia32 compatibility layer. Every command runs under
-`setarch i686`, so `uname -m` says `i686`, as `common/arch.sh` and
-`config.guess` expect.
+nixvm runs i386 programs on its x86-64 guest under `setarch i686`. Azusa
+and unsigned roots use `linux.386` packages. A Debian seed uses an amd64
+tool layer with multilib GCC. The builder selects 32-bit compiler, assembler
+and linker modes for stage 1. Later generations use their own i386 tools.
 
 ## Testing
 
@@ -736,7 +740,7 @@ cargo clippy --locked --lib --no-default-features -- -D warnings
 RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps
 ```
 
-Six end-to-end tests start with a Debian amd64 guest. Warm its tools once online
+Seven end-to-end tests start with a Debian amd64 guest. Warm its tools once online
 and then run the fixtures offline. They use temporary recipes, disks and
 output directories and check the actual SquashFS contents.
 
