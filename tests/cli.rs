@@ -412,3 +412,138 @@ fn new_port_uses_its_own_namespace_without_a_database() {
         f.run(&["bootstrap", "--port", path, "--dry-run"], 2);
     }
 }
+
+#[test]
+fn freeze_replaces_all_pins_and_keeps_the_standalone_script() {
+    let f = Fixture::new();
+    let path = f.0.join("base.toml");
+    let file = path.to_str().unwrap();
+    fs::write(
+        &path,
+        r#"
+epoch = 2
+[[package]]
+name = "demo/pkg"
+outputs = ["core"]
+script = "build_without_azusa"
+"#,
+    )
+    .unwrap();
+    let recipe = r#"
+[versions]
+list = ["1.3", "1.2"]
+stable = "1.2"
+[[build]]
+version = "1.2"
+source = ["https://example.invalid/v${PV%.*}/${P}.tgz -> main.tgz", "https://example.invalid/fix"]
+script = "ordinary_build"
+[[build]]
+version = "*"
+source = ["https://example.invalid/$P.tgz -> main.tgz"]
+"#;
+    f.write("build.toml", recipe);
+    let hash = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+    f.write(
+        "metadata.toml",
+        format!(
+            r#"
+[files."main.tgz"]
+size = 3
+hashes.sha256 = "{hash}"
+[files.fix]
+size = 3
+hashes.sha256 = "{hash}"
+"#
+        ),
+    );
+    let freeze = ["bootstrap", "freeze", "--manifest", file];
+    let write = ["bootstrap", "freeze", "--manifest", file, "--output", file];
+    let check = ["bootstrap", "freeze", "--manifest", file, "--check"];
+    let snapshot = f.run(&freeze, 0).0;
+    assert!(snapshot.contains("https://example.invalid/v1/pkg-1.2.tgz -> main.tgz"));
+    assert!(snapshot.contains("[[package.extra_sources]]"));
+    assert!(snapshot.contains("build_without_azusa"));
+    assert!(!snapshot.contains("ordinary_build"));
+    assert_eq!(snapshot.matches(hash).count(), 2);
+    f.run(&write, 0);
+    assert_eq!(fs::read_to_string(&path).unwrap(), snapshot);
+    f.run(&check, 0);
+    assert_eq!(f.run(&freeze, 0).0, snapshot);
+
+    f.write("build.toml", recipe.replace("stable = \"1.2\"", ""));
+    assert!(f.run(&check, 1).1.contains("stale"));
+    assert_eq!(fs::read_to_string(&path).unwrap(), snapshot);
+    f.run(&write, 0);
+    let updated = fs::read_to_string(&path).unwrap();
+    assert!(updated.contains("pkg-1.3.tgz"));
+    assert!(!updated.contains("extra_sources"));
+
+    // An older snapshot still runs independently, including verification of patches.
+    fs::remove_dir_all(f.0.join("recipes")).unwrap();
+    fs::write(&path, snapshot).unwrap();
+    fs::write(f.0.join("main.tgz"), "abc").unwrap();
+    fs::write(f.0.join("fix"), "xyz").unwrap();
+    let fetch = [
+        "bootstrap",
+        "--manifest",
+        file,
+        "--fetch-only",
+        "--offline",
+        "--arch",
+        "arm",
+        "--distfiles",
+        f.0.to_str().unwrap(),
+    ];
+    assert!(f.run(&fetch, 1).1.contains("fix: sha256 mismatch"));
+    fs::write(f.0.join("fix"), "abc").unwrap();
+    f.run(&fetch, 0);
+    assert!(!f.0.join("recipes").exists());
+    assert!(f.run(&check, 1).1.contains("no local recipes checkout"));
+}
+
+#[test]
+fn freeze_rejects_incomplete_or_dynamic_sources_before_replacing_the_file() {
+    let f = Fixture::new();
+    let path = f.0.join("base.toml");
+    let file = path.to_str().unwrap();
+    let input = "epoch=1\n[[package]]\nname='demo/pkg'\noutputs=['core']\nscript='true'\n";
+    fs::write(&path, input).unwrap();
+    let args = ["bootstrap", "freeze", "--manifest", file, "-o", file];
+    let recipe =
+        "[versions]\nlist=['2']\n[[build]]\nversion='*'\nsource=['https://example.invalid/src']\n";
+    f.write("build.toml", recipe);
+    assert!(
+        f.run(&args, 1)
+            .1
+            .contains("missing recipe metadata for src")
+    );
+    f.write("metadata.toml", "[files.src]\nsize=3\n");
+    assert!(f.run(&args, 1).1.contains("missing SHA-256"));
+    f.write(
+        "metadata.toml",
+        "[files.src]\nsize=3\nhashes.sha256='bad'\n",
+    );
+    assert!(f.run(&args, 1).1.contains("recorded SHA-256"));
+    f.write(
+        "metadata.toml",
+        format!("[files.src]\nsize=3\nhashes.sha256='{}'\n", "f".repeat(64)),
+    );
+    for (invalid, expected) in [
+        (format!("{recipe}source_script=['false']"), "source_script"),
+        (recipe.replace("/src", "/$ARCH/src"), "unresolved variable"),
+        (
+            recipe.replace("/src", "/${PV:0:1}/src"),
+            "unsupported variable",
+        ),
+        (recipe.replace("https:", "http:"), "HTTPS"),
+        (
+            recipe.replace("/src']", "/src','https://example.invalid/another -> src']"),
+            "duplicate source",
+        ),
+    ] {
+        f.write("build.toml", invalid);
+        let err = f.run(&args, 1).1;
+        assert!(err.contains(expected), "{err}");
+    }
+    assert_eq!(fs::read_to_string(&path).unwrap(), input);
+}

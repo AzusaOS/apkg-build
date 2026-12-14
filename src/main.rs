@@ -83,10 +83,28 @@ impl Architecture {
     }
 }
 
+#[derive(Subcommand)]
+enum BootstrapAction {
+    /// Refresh the manifest's source pins from a local recipes checkout.
+    Freeze {
+        /// Local recipes checkout (defaults to APKG_RECIPES or normal discovery).
+        #[arg(long, value_name = "DIR")]
+        recipes: Option<PathBuf>,
+        /// Write atomically to a file instead of stdout.
+        #[arg(long, short, value_name = "FILE")]
+        output: Option<PathBuf>,
+        /// Fail if the input manifest differs from the regenerated snapshot.
+        #[arg(long, conflicts_with = "output")]
+        check: bool,
+    },
+}
+
 #[derive(Args)]
 struct BootstrapOpts {
+    #[command(subcommand)]
+    action: Option<BootstrapAction>,
     /// Use an alternative self-contained stage manifest.
-    #[arg(long, value_name = "FILE")]
+    #[arg(long, global = true, value_name = "FILE")]
     manifest: Option<PathBuf>,
     #[command(flatten)]
     architecture: Architecture,
@@ -140,13 +158,40 @@ struct BootstrapOpts {
 impl BootstrapOpts {
     fn run(self) -> Result<i32, String> {
         use apkg_build::stages::{BASE, Manifest};
-        let manifest = if let Some(path) = self.manifest {
-            Manifest::parse(
-                &std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?,
-            )?
-        } else {
-            Manifest::parse(BASE)?
-        };
+        let input = self
+            .manifest
+            .as_ref()
+            .map(|path| {
+                std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))
+            })
+            .transpose()?;
+        let text = input.as_deref().unwrap_or(BASE);
+        if let Some(BootstrapAction::Freeze {
+            recipes,
+            output,
+            check,
+        }) = self.action
+        {
+            let root = recipes.unwrap_or_else(repo::path);
+            if !root.is_dir() {
+                return Err(format!("no local recipes checkout at {}", root.display()));
+            }
+            let frozen = Manifest::freeze(&root, text)?;
+            if check {
+                if frozen != text {
+                    return Err(
+                        "bootstrap manifest is stale, run bootstrap freeze to refresh it".into(),
+                    );
+                }
+            } else if let Some(path) = output {
+                apkg_build::recipe::write_atomic(&path, frozen.as_bytes())
+                    .map_err(|e| format!("{}: {e}", path.display()))?;
+            } else {
+                print!("{frozen}");
+            }
+            return Ok(0);
+        }
+        let manifest = Manifest::parse(text)?;
         let mut s = self.architecture.settings();
         s.bootstrap = self.image;
         s.unsigned_root = self.unsigned_root;

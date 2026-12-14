@@ -1,5 +1,8 @@
-//! A self-contained three-stage build. No recipes checkout or Azusa database
-//! is used. Only stage 1 may use the distribution toolchain.
+//! A self-contained three-stage build. Only [freezing](Manifest::freeze)
+//! requires a recipes checkout. Builds run without an Azusa database and
+//! only stage 1 may use the distribution toolchain.
+mod freeze;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
@@ -17,7 +20,7 @@ pub const BASE: &str = include_str!("../bootstrap/base.toml");
 const INIT: &str = include_str!("../bootstrap/init.sh");
 
 /// Inputs for a staged build. Set the output workspace in [`Settings::out_dir`].
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Manifest {
     epoch: u64,
@@ -30,6 +33,7 @@ pub struct Manifest {
 #[serde(deny_unknown_fields)]
 struct Entry {
     name: String,
+    #[serde(default)]
     version: String,
     #[serde(default)]
     source: Option<String>,
@@ -39,9 +43,25 @@ struct Entry {
     sha256: Option<String>,
     outputs: Vec<String>,
     script: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    extra_sources: Vec<Pin>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Pin {
+    source: String,
+    size: u64,
+    sha256: String,
 }
 
 impl Entry {
+    fn sources(&self) -> impl Iterator<Item = &String> {
+        self.source
+            .iter()
+            .chain(self.extra_sources.iter().map(|p| &p.source))
+    }
+
     fn key(&self) -> Result<String, String> {
         serde_json::to_vec(self)
             .map(digest)
@@ -53,7 +73,7 @@ impl Entry {
             version: self.version.clone(),
             engine: "none".into(),
             outputs: self.outputs.clone(),
-            source: self.source.iter().cloned().collect(),
+            source: self.sources().cloned().collect(),
             script: vec![self.script.clone()],
             // The bootstrap scripts install into the final package locations.
             options: vec!["no_organize".into()],
@@ -63,35 +83,42 @@ impl Entry {
 
     fn metadata(&self) -> Result<Metadata, String> {
         let mut m = Metadata::default();
-        match (&self.source, self.size, &self.sha256) {
-            (None, None, None) => {}
-            (Some(source), Some(size), Some(hash)) => {
-                let (url, file) = split_source(source);
-                if !url.starts_with("https://")
-                    || file.is_empty()
-                    || file.contains('/')
-                    || matches!(file.as_str(), "." | "..")
-                    || source.contains('$')
-                {
-                    return Err(format!(
-                        "{}: expected a literal HTTPS source and filename",
-                        self.name
-                    ));
-                }
-                rsurl::Request::new("GET", &url).map_err(|e| format!("{url}: {e}"))?;
-                let info = FileInfo {
-                    size,
-                    hashes: BTreeMap::from([("sha256".to_owned(), hash.clone())]),
-                    added: None,
-                };
-                sources::require_hash(&file, Some(&info))?;
-                m.files.insert(file, info);
-            }
+        let first = match (&self.source, self.size, &self.sha256) {
+            (None, None, None) if self.extra_sources.is_empty() => return Ok(m),
+            (Some(source), Some(size), Some(hash)) => (source, size, hash),
             _ => {
                 return Err(format!(
                     "{}: source, size and sha256 must be supplied together",
                     self.name
                 ));
+            }
+        };
+        let extra = self
+            .extra_sources
+            .iter()
+            .map(|p| (&p.source, p.size, &p.sha256));
+        for (source, size, hash) in std::iter::once(first).chain(extra) {
+            let (url, file) = split_source(source);
+            if !url.starts_with("https://")
+                || file.is_empty()
+                || file.contains('/')
+                || matches!(file.as_str(), "." | "..")
+                || source.contains('$')
+            {
+                return Err(format!(
+                    "{}: expected a literal HTTPS source and filename",
+                    self.name
+                ));
+            }
+            rsurl::Request::new("GET", &url).map_err(|e| format!("{url}: {e}"))?;
+            let info = FileInfo {
+                size,
+                hashes: BTreeMap::from([("sha256".to_owned(), hash.clone())]),
+                added: None,
+            };
+            sources::require_hash(&file, Some(&info))?;
+            if m.files.insert(file.clone(), info).is_some() {
+                return Err(format!("{}: duplicate source filename {file}", self.name));
             }
         }
         Ok(m)
@@ -139,6 +166,11 @@ fn component(s: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || b"-._+".contains(&c))
 }
 
+fn valid_name(name: &str) -> bool {
+    name.split_once('/')
+        .is_some_and(|(c, n)| component(c) && component(n))
+}
+
 fn package_id(path: &Path) -> Option<String> {
     let [id, _] = bootstrap::aliases(path.file_stem()?.to_str()?)?;
     Some(id)
@@ -154,13 +186,7 @@ impl Manifest {
         }
         let mut seen = BTreeSet::new();
         for p in &manifest.package {
-            if !p
-                .name
-                .split_once('/')
-                .is_some_and(|(c, n)| component(c) && component(n))
-                || !component(&p.version)
-                || p.script.trim().is_empty()
-            {
+            if !valid_name(&p.name) || !component(&p.version) || p.script.trim().is_empty() {
                 return Err(format!(
                     "invalid bootstrap package, version or script: {}",
                     p.name
@@ -236,7 +262,8 @@ impl Manifest {
         s.stage = Some((1, self.epoch));
         s.strict = true;
         for p in &self.package {
-            if let Some(source) = &p.source {
+            let metadata = p.metadata()?;
+            for source in p.sources() {
                 let (url, name) = split_source(source);
                 let pkg = Package {
                     full_name: p.name.clone(),
@@ -248,7 +275,7 @@ impl Manifest {
                     settings: &s,
                     refresh: false,
                 }
-                .obtain(&url, &name, p.metadata()?.files.get(&name))?;
+                .obtain(&url, &name, metadata.files.get(&name))?;
             }
         }
         Ok(())
@@ -582,7 +609,7 @@ mod tests {
             package: entry.name.clone(),
             recipe: entry.key().unwrap(),
             files: BTreeMap::from([(
-                "sys-libs.zlib.core.1.3.1.linux.amd64.squashfs".into(),
+                format!("sys-libs.zlib.core.{}.linux.amd64.squashfs", entry.version),
                 String::new(),
             )]),
         };

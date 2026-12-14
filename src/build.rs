@@ -506,6 +506,23 @@ pub(crate) struct Definition {
     pub ncpus: usize,
 }
 
+/// The subset of recipe variables independent of the guest and its environment.
+pub(crate) fn version_vars(pkg: &Package, version: &str) -> HashMap<String, String> {
+    let name = pkg.name();
+    [
+        ("P", format!("{name}-{version}")),
+        ("PN", name.to_owned()),
+        ("PF", format!("{name}-{version}")),
+        ("CATEGORY", pkg.category().to_owned()),
+        ("PV", version.to_owned()),
+        ("PVR", version.to_owned()),
+        ("PKG", format!("{}.{name}", pkg.category())),
+    ]
+    .into_iter()
+    .map(|(key, value)| (key.to_owned(), value))
+    .collect()
+}
+
 impl Definition {
     pub fn new(pkg: &Package, settings: &Settings, config: BuildConfig) -> Result<Self, String> {
         let version = match &settings.version {
@@ -541,10 +558,8 @@ impl Definition {
         let arch = target.name;
         let (chost, libsuffix, bits) =
             (target.chost.as_str(), target.abi.libsuffix, target.abi.bits);
-        let name = pkg.name().to_string();
-        let category = pkg.category().to_string();
-        let pvr = version.clone();
-        let pvrf = format!("{pvr}.{os}.{arch}");
+        let name = pkg.name();
+        let pvrf = format!("{version}.{os}.{arch}");
         let base = format!("{GUEST_BUILD}/{name}-{version}");
         let workdir = format!("{base}/work");
         let dist = format!("{base}/dist");
@@ -556,16 +571,10 @@ impl Definition {
         let rel_dir = pkg.full_name.clone();
         let basedir = format!("{GUEST_RECIPES}/{rel_dir}");
 
-        let mut vars: HashMap<String, String> = [
-            ("P", format!("{name}-{version}")),
-            ("PN", name.clone()),
-            ("PF", format!("{name}-{version}")),
-            ("CATEGORY", category.clone()),
-            ("PV", version.clone()),
-            ("PVR", pvr),
+        let mut vars = version_vars(pkg, &version);
+        vars.extend([
             ("PVRF", pvrf),
             ("PVF", format!("{version}.{os}.{arch}")),
-            ("PKG", format!("{category}.{name}")),
             ("WORKDIR", workdir.clone()),
             ("D", dist),
             ("T", temp),
@@ -594,8 +603,7 @@ impl Definition {
             ("LC_ALL", settings.locale().into()),
         ]
         .into_iter()
-        .map(|(k, v)| (k.to_string(), v))
-        .collect();
+        .map(|(k, v)| (k.to_string(), v)));
 
         if let Some((stage, _)) = settings.stage {
             vars.insert("APKG_STAGE".into(), stage.to_string());

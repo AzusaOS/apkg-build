@@ -47,6 +47,15 @@ pub struct Versions {
 }
 
 impl Versions {
+    /// Use the stable release when the maintainer has specified one.
+    pub(crate) fn preferred(&self) -> Option<&str> {
+        if self.stable.is_empty() {
+            self.latest()
+        } else {
+            Some(&self.stable)
+        }
+    }
+
     /// The greatest listed version, or the stable version for recipes
     /// without a list.
     pub fn latest(&self) -> Option<&str> {
@@ -430,13 +439,9 @@ impl Package {
     pub fn current_version(&self) -> Option<String> {
         if let Ok(c) = self.read_config()
             && let Some(v) = c.versions
+            && let Some(version) = v.preferred()
         {
-            if !v.stable.is_empty() {
-                return Some(v.stable);
-            }
-            if let Some(l) = v.latest() {
-                return Some(l.to_string());
-            }
+            return Some(version.to_owned());
         }
         self.scripts()
             .last()
