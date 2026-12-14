@@ -5,10 +5,66 @@ default [manifest](base.toml) and [shell helpers](init.sh) are embedded in
 the binary. A build needs neither Git nor an Azusa package database.
 
 **Verification status** — Short three-stage tests have run on all five
-built-in targets. Tests rebuilt zlib on amd64 KVM and compiled and ran
-32-bit C programs under ARM emulation. The runtime tests use small
-preassembled unsigned seeds. The complete 28-package GCC and glibc profile
+built-in targets. Tests rebuilt zlib on amd64 KVM and 32-bit ARM under
+emulation. The runtime tests use small preassembled unsigned seeds.
+The complete 30-package GCC and glibc profile
 is experimental and has yet to finish all three passes in testing.
+
+## Refreshing from apkg-recipes
+
+The embedded [base.toml](base.toml) freezes 30 packages and 39 source files
+from [the recipes checkout](https://github.com/AzusaOS/azusa-opensource-recipes/tree/42100390a4e6281b9cbeffbea17608ae5134d5ad).
+This includes the nine patches for Bash. Updating that checkout alone leaves
+existing binaries and runs unchanged.
+
+To use a different checkout immediately, generate a separate file and pass
+it to the builder. Run these commands from the `apkg-build` project root.
+
+```bash
+cargo build --locked --release
+bin=target/release/apkg-build
+"$bin" bootstrap freeze --recipes ../apkg-recipes --output ./local.toml
+"$bin" bootstrap --manifest ./local.toml --arch arm --dry-run
+"$bin" bootstrap --manifest ./local.toml --arch arm --fetch-only
+```
+
+Without `--recipes`, the generator uses `APKG_RECIPES` or the normal
+checkout search. It reads local files only. It never pulls Git changes,
+downloads sources or executes recipe scripts. Without `--manifest`, the
+template is the binary's embedded manifest. Without `--output`, the
+generated TOML goes to stdout. Use `--check` to compare the template with
+the regenerated TOML and exit with an error if they differ.
+
+To update the embedded default, edit the package order, outputs, build
+scripts or verification in `bootstrap/base.toml` as needed. For a new entry,
+start with just `name`, `outputs` and `script`. Then refresh and review the
+snapshot before committing it.
+
+```bash
+export APKG_RECIPES="$PWD/../apkg-recipes"
+"$bin" bootstrap freeze --manifest bootstrap/base.toml --output bootstrap/base.toml
+git diff -- bootstrap/base.toml
+"$bin" bootstrap freeze --manifest bootstrap/base.toml --check
+cargo build --locked --release
+"$bin" bootstrap freeze --check
+```
+
+For each package the generator selects `versions.stable` when set, otherwise
+the greatest version in `versions.list`. It uses the first matching build
+rule in `build.toml` and takes the byte count and SHA-256 from `metadata.toml`
+by local filename. A rename such as `URL -> filename` is preserved. Source
+URLs can use package variables such as `$P`, `$PN` and `$PV`. Every recipe
+needs a static HTTPS source list. Architecture-dependent URLs, shell-only
+recipes and dynamic `source_script` entries cannot be frozen.
+
+The generator validates the entire result before replacing a file atomically.
+It rewrites TOML formatting and comments outside scripts. Keep explanatory
+comments inside the scripts or in this guide. Review changes to patches and
+build requirements when updating versions. The generator preserves the
+bootstrap scripts and ignores the regular recipe's build hooks.
+If zlib changes, copy its updated package entry into the
+[smoke fixture](../tests/fixtures/bootstrap-smoke.toml). The unit tests
+check that the smoke build uses the same recipe as the full profile.
 
 ## Choosing a target
 
@@ -184,8 +240,11 @@ Pass `--manifest FILE` to replace the embedded list. Start with a copy of
 an optional Bash `verify` script and one or more ordered `[[package]]` entries.
 Each entry has `name` in category/name form, `version`, a nonempty
 `outputs` array and a Bash `script`. Supply `source`, `size` and `sha256`
-together for one literal HTTPS archive. Use `URL -> filename` for a rename.
-Omit all three for a recipe that works entirely from the mounted packages.
+together for the primary HTTPS archive. Each additional file gets a
+`[[package.extra_sources]]` table with its own `source`, `size` and `sha256`.
+Use `URL -> filename` for a rename. Checkpoints cover all of these files.
+A hand-written manifest can omit the sources for a package that builds
+entirely from mounted packages, as in the smoke test.
 
 The script starts in the extracted source directory or an empty work
 directory. It receives the [normal build variables](../README.md#build-variables)

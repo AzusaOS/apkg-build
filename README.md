@@ -10,8 +10,8 @@ a software CPU elsewhere. The default root comes from signed Azusa packages
 fetched on demand. No guest kernel, container runtime or root access is
 required.
 
-> **Version note** — Build from `master` for multi-architecture bootstrap
-> and custom ports. The standalone bootstrap in v0.5.0 targets amd64.
+> **Version note** — Build from `master` for multi-architecture bootstrap,
+> custom ports and `bootstrap freeze`. The standalone bootstrap in v0.5.0 targets amd64.
 
 ## Features
 
@@ -85,6 +85,7 @@ all four archives are present
 
 ```bash
 apkg-build bootstrap --dry-run            # preview the standalone three-stage build
+apkg-build bootstrap freeze --check       # compare embedded pins with local recipes
 apkg-build update                         # git pull the recipes repository
 apkg-build build zlib                     # by name...
 apkg-build build sys-libs/zlib            # ...or category/name
@@ -214,6 +215,11 @@ The experimental `bootstrap` command builds a base system without an Azusa
 database, signed packages or a recipes checkout. It uses the
 [embedded package list](bootstrap/base.toml) and emits unsigned SquashFS
 packages into a new workspace. It never publishes to the local daemon.
+
+Versions, source URLs, sizes and SHA-256 checksums come from a snapshot
+of `apkg-recipes`. Use [`bootstrap freeze`](bootstrap/README.md#refreshing-from-apkg-recipes)
+to refresh it from a local checkout. A normal run always uses the snapshot
+embedded at compile time or the file selected with `--manifest`.
 
 ```bash
 cargo build --release --locked
@@ -751,8 +757,9 @@ rmdir "$recipes"
 cargo test --locked --offline --test guest -- --ignored --test-threads=1
 ```
 
-GitHub Actions runs the [guest suite](.github/workflows/guest.yml) weekly
-and rebuilds zlib in [three stages](bootstrap/README.md#short-integration-test).
+GitHub Actions runs the [guest suite](.github/workflows/guest.yml) weekly,
+rebuilds zlib in [three stages](bootstrap/README.md#short-integration-test)
+and checks the frozen manifest against the recipes repository.
 Use **Debian guest tests → Run workflow** to run it manually. The ordinary
 CI jobs cover unit tests, CLI tests, documentation, Rust 1.95 and all four
 static binary targets.

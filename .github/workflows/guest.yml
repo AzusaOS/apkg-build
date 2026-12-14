@@ -15,6 +15,26 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  pins:
+    name: Compare bootstrap sources with apkg-recipes
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7
+        with:
+          repository: AzusaOS/azusa-opensource-recipes
+          ref: master
+          path: apkg-recipes
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Show any changes to versions, URLs, sizes or digests
+        run: |
+          cargo run --locked -- bootstrap freeze --recipes apkg-recipes \
+            --manifest bootstrap/base.toml --output "$RUNNER_TEMP/frozen.toml"
+          diff -u bootstrap/base.toml "$RUNNER_TEMP/frozen.toml"
+
   guest:
     name: Offline builds (Debian amd64)
     runs-on: ubuntu-latest

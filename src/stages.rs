@@ -583,6 +583,43 @@ mod tests {
     use super::*;
 
     #[test]
+    fn smoke_test_rebuilds_the_embedded_zlib_recipe() {
+        let base = Manifest::parse(BASE).unwrap();
+        let smoke =
+            Manifest::parse(include_str!("../tests/fixtures/bootstrap-smoke.toml")).unwrap();
+        let zlib_key = |m: &Manifest| {
+            m.package
+                .iter()
+                .find(|p| p.name == "sys-libs/zlib")
+                .unwrap()
+                .key()
+                .unwrap()
+        };
+        assert_eq!(
+            zlib_key(&base),
+            zlib_key(&smoke),
+            "copy the updated zlib entry to tests/fixtures/bootstrap-smoke.toml"
+        );
+    }
+
+    #[test]
+    fn a_changed_patch_invalidates_the_completed_recipe() {
+        let mut entry = Manifest::parse(BASE).unwrap().package.remove(0);
+        entry.extra_sources = vec![Pin {
+            source: "https://example.invalid/fix.patch".into(),
+            size: 3,
+            sha256: digest("abc"),
+        }];
+        let key = entry.key().unwrap();
+        entry.extra_sources[0].sha256 = digest("xyz");
+        assert_ne!(key, entry.key().unwrap());
+        assert_eq!(
+            entry.instructions().source.len(),
+            entry.metadata().unwrap().files.len()
+        );
+    }
+
+    #[test]
     fn bootstrap_support_follows_the_guest_targets() {
         let base = Manifest::parse(BASE).unwrap();
         for target in crate::vm::TARGETS {
