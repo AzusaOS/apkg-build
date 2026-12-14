@@ -323,6 +323,13 @@ fn run_setup(root: &DistroRoot, layer: &Image, script: &str) -> Result<(), Strin
 pub const SHIM: &str = r#"set -e
 # Azusa's sh is bash, and scripts with #!/bin/sh use bash's builtins
 [ -x /bin/bash ] && ln -sf bash /bin/sh
+# Debian resets PATH in /etc/profile. Select the i386 multilib wrappers
+# for login shells as well as for the compiler aliases below.
+if [ -x /build/bin/gcc ]; then
+  export PATH=/build/bin:$PATH
+  mkdir -p /etc/profile.d
+  echo 'export PATH=/build/bin:$PATH' >/etc/profile.d/apkg-multilib.sh
+fi
 for t in gcc g++ cc c++ cpp ar as ld ld.bfd nm objcopy objdump ranlib readelf size strings strip gcc-ar gcc-nm gcc-ranlib; do
   p=$(command -v "$t" 2>/dev/null) || continue
   [ -e "/usr/bin/$C-$t" ] || ln -s "$p" "/usr/bin/$C-$t"

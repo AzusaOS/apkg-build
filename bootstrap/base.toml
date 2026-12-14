@@ -16,8 +16,8 @@ getconf GNU_LIBC_VERSION
 make --version
 python3 -c 'import sys, zlib; print(sys.version, zlib.ZLIB_VERSION)'
 perl -e 'print "$^V\n"'
-printf '%s\n' '#include <zlib.h>' '#include <stdio.h>' 'int main(void) { puts(zlibVersion()); }' > hello.c
-cc -I/pkg/main/sys-libs.zlib.dev/include hello.c -L"/pkg/main/sys-libs.zlib.libs/lib$LIBSUFFIX" -lz -o hello
+printf '%s\n' '#include <zlib.h>' '#include <stdio.h>' 'int main(void) { puts(zlibVersion()); return sizeof(void *) * 8 != TARGET_BITS; }' > hello.c
+cc -DTARGET_BITS="$BITS" -I/pkg/main/sys-libs.zlib.dev/include hello.c -L"/pkg/main/sys-libs.zlib.libs/lib$LIBSUFFIX" -lz -o hello
 ./hello
 printf '%s\n' '#include <iostream>' 'int main() { std::cout << "C++ OK" << std::endl; }' > hello.cc
 g++ hello.cc -o hello-cxx
@@ -143,12 +143,7 @@ script = '''
 binutils=/pkg/main/sys-devel.binutils.core/bin
 cd "$T"
 export CFLAGS="-O2 -g0" CXXFLAGS="-O2 -g0"
-cpu_flags=()
-case "$ARCH" in
-    arm) cpu_flags=(--with-arch=armv7-a --with-fpu=vfpv3-d16 --with-float=hard) ;;
-    armv6) cpu_flags=(--with-arch=armv6 --with-float=soft) ;;
-    386) cpu_flags=(--with-arch=i686) ;;
-esac
+read -r -a cpu_flags <<< "$BOOTSTRAP_GCC_OPTIONS"
 "$S/configure" "${cpu_flags[@]}" --prefix="$core" --build="$CHOST" --host="$CHOST" --target="$CHOST" \
     --with-as="$binutils/as" --with-ld="$binutils/ld" --with-sysroot="$glibc" \
     --with-gmp="$gmp" --with-mpfr="$mpfr" --with-mpc="$mpc" \

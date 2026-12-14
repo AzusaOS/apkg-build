@@ -112,15 +112,23 @@ pub struct Target {
     pub libsuffix: &'static str,
     pub kernel_arch: &'static str,
     pub loader: &'static str,
+    pub(crate) gcc_options: &'static [&'static str],
     pub(crate) aliases: &'static [&'static str],
     pub(crate) distro: Platform,
     pub(crate) bootstrap_only: bool,
     pub(crate) personality: Option<&'static str>,
 }
 
+impl Target {
+    pub(crate) fn cross_cpu(self) -> bool {
+        Some(self.cpu) != Arch::host_native()
+    }
+}
+
 pub(crate) const TARGETS: &[Target] = &[
     Target {
         name: "amd64",
+        gcc_options: &[],
         aliases: &["x86_64"],
         platform: "linux.amd64",
         cpu: Arch::X86_64,
@@ -135,6 +143,7 @@ pub(crate) const TARGETS: &[Target] = &[
     },
     Target {
         name: "arm64",
+        gcc_options: &[],
         aliases: &["aarch64"],
         platform: "linux.arm64",
         cpu: Arch::Aarch64,
@@ -149,6 +158,7 @@ pub(crate) const TARGETS: &[Target] = &[
     },
     Target {
         name: "386",
+        gcc_options: &["--with-arch=i686"],
         aliases: &["x86", "i386", "i686"],
         platform: "linux.386",
         cpu: Arch::X86_64,
@@ -165,6 +175,11 @@ pub(crate) const TARGETS: &[Target] = &[
     },
     Target {
         name: "arm",
+        gcc_options: &[
+            "--with-arch=armv7-a",
+            "--with-fpu=vfpv3-d16",
+            "--with-float=hard",
+        ],
         aliases: &["armhf", "armv7", "armv7l", "armv8l"],
         platform: "linux.arm",
         cpu: Arch::Aarch64,
@@ -179,6 +194,7 @@ pub(crate) const TARGETS: &[Target] = &[
     },
     Target {
         name: "armv6",
+        gcc_options: &["--with-arch=armv6", "--with-float=soft"],
         aliases: &["armv6l"],
         platform: "linux.armv6",
         cpu: Arch::Aarch64,
@@ -339,8 +355,7 @@ impl Vm {
             )?;
         }
         if let Root::Unsigned { unsigned, .. } = &root {
-            let needs_setarch = platform_target(platform).is_some_and(|t| t.personality.is_some());
-            crate::unsigned::assemble(&image, unsigned, needs_setarch)?;
+            crate::unsigned::assemble(&image, unsigned, platform_target(platform))?;
         }
         Ok(Self {
             root,

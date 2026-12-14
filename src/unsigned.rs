@@ -11,7 +11,7 @@ use crate::vm::IMAGE_ROOT;
 pub(crate) fn assemble(
     image: &Image,
     packages: &[(String, PathBuf)],
-    needs_setarch: bool,
+    target: Option<&crate::vm::Target>,
 ) -> Result<(), String> {
     let mut links = BTreeMap::new();
     let dirs = [
@@ -50,9 +50,12 @@ pub(crate) fn assemble(
             }
         }
     }
-    for tool in ["bin/env", "bin/bash", "bin/mksquashfs"]
+    let needs_setarch = target.is_some_and(|t| t.personality.is_some());
+    let guest_compressor = target.is_none_or(|t| !t.cross_cpu());
+    for tool in ["bin/env", "bin/bash"]
         .into_iter()
         .chain(needs_setarch.then_some("bin/setarch"))
+        .chain(guest_compressor.then_some("bin/mksquashfs"))
     {
         if !links.contains_key(tool) {
             return Err(format!(

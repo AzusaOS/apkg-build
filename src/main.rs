@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use apkg_build::recipe::Package;
-use apkg_build::{Settings, convert, info, inspect, repo, repology, vm};
+use apkg_build::{Port, Settings, convert, info, inspect, repo, repology, vm};
 use clap::{Args, Parser, Subcommand};
 
 #[derive(Parser)]
@@ -60,13 +60,36 @@ enum Cmd {
 }
 
 #[derive(Args)]
+struct Architecture {
+    /// Built-in target (amd64, arm64, 386, arm or armv6).
+    #[arg(long, default_value_t = vm::host_arch().to_string())]
+    arch: String,
+    /// TOML definition of a new port using a compatible guest ABI.
+    #[arg(long, value_name = "FILE", conflicts_with = "arch", value_parser = read_port)]
+    port: Option<Port>,
+}
+
+fn read_port(file: &str) -> Result<Port, String> {
+    let text = std::fs::read_to_string(file).map_err(|e| format!("{file}: {e}"))?;
+    Port::parse(&text)
+}
+
+impl Architecture {
+    fn settings(&self) -> Settings {
+        match &self.port {
+            Some(port) => Settings::for_port(port.clone()),
+            None => Settings::new(&self.arch),
+        }
+    }
+}
+
+#[derive(Args)]
 struct BootstrapOpts {
     /// Use an alternative self-contained stage manifest.
     #[arg(long, value_name = "FILE")]
     manifest: Option<PathBuf>,
-    /// Target architecture of the self-hosted system (amd64, arm64, arm, armv6 or 386).
-    #[arg(long, default_value_t = vm::host_arch().to_string())]
-    arch: String,
+    #[command(flatten)]
+    architecture: Architecture,
     /// Initial distribution image for stage 1 (default Debian).
     #[arg(long)]
     image: Option<String>,
@@ -124,7 +147,7 @@ impl BootstrapOpts {
         } else {
             Manifest::parse(BASE)?
         };
-        let mut s = Settings::new(&self.arch);
+        let mut s = self.architecture.settings();
         s.bootstrap = self.image;
         s.unsigned_root = self.unsigned_root;
         s.unsigned = self.unsigned;
@@ -170,9 +193,8 @@ struct TargetOpts {
     /// Select a package version (default: the latest).
     #[arg(short = 'V', long = "pkg-version", alias = "ver")]
     version: Option<String>,
-    /// Target architecture (amd64, arm64, 386, arm or armv6).
-    #[arg(long, default_value_t = vm::host_arch().to_string())]
-    arch: String,
+    #[command(flatten)]
+    architecture: Architecture,
     /// Guest CPUs (default: all).
     #[arg(short, long)]
     jobs: Option<usize>,
@@ -184,7 +206,7 @@ struct TargetOpts {
 
 impl TargetOpts {
     fn settings(&self) -> Settings {
-        let mut s = Settings::new(&self.arch);
+        let mut s = self.architecture.settings();
         s.version.clone_from(&self.version);
         s.jobs = self.jobs;
         s.bootstrap.clone_from(&self.bootstrap);

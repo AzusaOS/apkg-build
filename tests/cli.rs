@@ -360,3 +360,55 @@ script = "exit 1"
     assert!(!f.0.join("recipes").exists());
     assert!(!f.0.join("disks").exists());
 }
+
+#[test]
+fn new_port_uses_its_own_namespace_without_a_database() {
+    let f = Fixture::new();
+    let port = f.0.join("arm-local.toml");
+    fs::write(
+        &port,
+        "name='arm-local'\nabi='armhf'\nchost='armv7a-local-linux-gnueabihf'",
+    )
+    .unwrap();
+    let path = port.to_str().unwrap();
+    let (plan, _) = f.run(&["bootstrap", "--port", path, "--dry-run"], 0);
+    assert!(plan.starts_with("arm-local, "));
+    assert!(plan.contains("ABI arm (32 bit), compiler armv7a-local-linux-gnueabihf"));
+    assert!(!f.0.join("cache").exists());
+    f.run(
+        &["bootstrap", "--arch", "amd64", "--port", path, "--dry-run"],
+        2,
+    );
+    let out = f.0.join("workspace");
+    let wrong = f.0.join("sys-libs.glibc.core.1.linux.arm.squashfs");
+    fs::write(&wrong, "wrong arch").unwrap();
+    let (_, err) = f.run(
+        &[
+            "bootstrap",
+            "--offline",
+            "--port",
+            path,
+            "--unsigned-root",
+            "--unsigned",
+            wrong.to_str().unwrap(),
+            "--out-dir",
+            out.to_str().unwrap(),
+        ],
+        1,
+    );
+    assert!(
+        err.contains("no unsigned seed packages for linux.arm-local"),
+        "{err}"
+    );
+    assert!(!out.join("bootstrap.json").exists());
+    for bad in [
+        "name='armhf'\nabi='amd64'",
+        "name='../escape'\nabi='arm'",
+        "name='custom'\nabi='unknown'",
+        "name='custom'\nabi='arm'\nchost='bad/name'",
+        "name='custom'\nabi='arm'\ngcc_options=['--prefix=/other']",
+    ] {
+        fs::write(&port, bad).unwrap();
+        f.run(&["bootstrap", "--port", path, "--dry-run"], 2);
+    }
+}

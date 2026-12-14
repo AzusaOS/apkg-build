@@ -3,8 +3,8 @@
 //! SquashFS package.
 //!
 //! The install directory (`$D`) is in the build's image, and the file
-//! shuffling happens from here, through the image; tools (patchelf,
-//! ldconfig, objcopy, mksquashfs) run in the guest. Symlinks in `$D` point
+//! shuffling happens through the image. Tools run in the guest, except
+//! for cross-CPU bootstrap compression. Symlinks in `$D` point
 //! to `/pkg/main/…`, which is resolved inside `$D` ([`BuildEnv::resolve`]).
 
 use std::collections::VecDeque;
@@ -96,15 +96,19 @@ pub fn elf_interpreter(
 }
 
 /// Where an interpreter should point, `None` when it's fine as it is.
-fn fixed_interpreter(interp: &str) -> Option<String> {
+fn fixed_interpreter(interp: &str, port: &crate::Port) -> Option<String> {
     let (dir, loader) = interp.rsplit_once('/')?;
     let target = crate::vm::TARGETS
         .iter()
         .find(|t| t.loader == loader && dir.strip_prefix("/lib") == Some(t.libsuffix))?;
-    Some(format!(
-        "/pkg/main/sys-libs.glibc.libs.{}{interp}",
+    // Keep the selected port's package namespace when rewriting its ABI.
+    // Multilib packages may also contain a different, known loader.
+    let platform = if target.name == port.abi.name {
+        &port.platform
+    } else {
         target.platform
-    ))
+    };
+    Some(format!("/pkg/main/sys-libs.glibc.libs.{platform}{interp}"))
 }
 
 impl BuildEnv<'_> {
@@ -175,6 +179,7 @@ impl BuildEnv<'_> {
         info!("Running fixelf...");
         let img = self.img();
         let dist = self.img_path(&self.dist);
+        let port = self.settings.resolve()?;
         let mut todo = Vec::new();
         img.walk(&dist, &mut |rel, kind| {
             if kind != Kind::File {
@@ -186,7 +191,7 @@ impl BuildEnv<'_> {
             }
             match elf_interpreter(&mut |off, buf| img.read_at(&p, off, buf)) {
                 Ok(Some(interp)) => {
-                    if let Some(to) = fixed_interpreter(&interp) {
+                    if let Some(to) = fixed_interpreter(&interp, &port) {
                         todo.push((format!("{}/{rel}", self.dist), to));
                     } else if !interp.starts_with("/pkg/main/") {
                         info!("Unknown interpreter: {interp} ($D/{rel})");
@@ -590,6 +595,8 @@ impl BuildEnv<'_> {
             .map_err(|e| format!("while running ldconfig: {e}"))?;
         }
 
+        let native_packing = (self.settings.bootstrap.is_some() || self.settings.unsigned_root)
+            && self.settings.resolve()?.abi.cross_cpu();
         let mut out = Vec::new();
         for sub in subs {
             let squash = format!(
@@ -602,9 +609,12 @@ impl BuildEnv<'_> {
             }
             // files are root's as the guest sees them (see OwnerMap)
             let source = format!("{}/pkg/main/{sub}", self.dist);
-            if let Some((_, epoch)) = self.settings.stage
-                && Some(crate::vm::arch_of(&self.arch)?.cpu) != nixvm::Arch::host_native()
-            {
+            if native_packing {
+                let epoch = self
+                    .vars
+                    .get("SOURCE_DATE_EPOCH")
+                    .and_then(|value| value.parse().ok())
+                    .unwrap_or(u64::MAX);
                 info!("Packaging {sub} with fstool");
                 img.squash(&self.img_path(&source), &path, epoch)
                     .map_err(|e| format!("packing {sub}: {e}"))?;
@@ -761,7 +771,7 @@ fn package_name(sub: &str, os: &str, arch: &str) -> String {
     let mut parts = sub.rsplit('.');
     let (a, o) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
     if ["any", "linux"].contains(&o)
-        && (a == "any" || crate::vm::TARGETS.iter().any(|t| t.name == a))
+        && (a == "any" || a == arch || crate::vm::TARGETS.iter().any(|t| t.name == a))
     {
         sub.to_string()
     } else {
@@ -978,10 +988,21 @@ mod tests {
             assert_eq!(package_name(&name, "linux", target.name), name);
             let loader = format!("/lib{}/{}", target.libsuffix, target.loader);
             assert_eq!(
-                fixed_interpreter(&loader).unwrap(),
+                fixed_interpreter(&loader, &crate::Port::builtin(target.name).unwrap()).unwrap(),
                 format!("/pkg/main/sys-libs.glibc.libs.{}{loader}", target.platform)
             );
         }
+    }
+
+    #[test]
+    fn new_port_keeps_its_own_loader_and_package_suffix() {
+        let port = crate::Port::parse("name='armv7-local'\nabi='arm'").unwrap();
+        let name = "cat.foo.core.1.linux.armv7-local";
+        assert_eq!(package_name(name, "linux", &port.name), name);
+        assert_eq!(
+            fixed_interpreter("/lib/ld-linux-armhf.so.3", &port).as_deref(),
+            Some("/pkg/main/sys-libs.glibc.libs.linux.armv7-local/lib/ld-linux-armhf.so.3")
+        );
     }
 
     #[test]
@@ -1002,10 +1023,17 @@ mod tests {
 
     #[test]
     fn interpreters_to_fix() {
-        assert!(fixed_interpreter("/lib64/ld-linux-x86-64.so.2").is_some());
         assert!(
             fixed_interpreter(
-                "/pkg/main/sys-libs.glibc.libs.linux.amd64/lib64/ld-linux-x86-64.so.2"
+                "/lib64/ld-linux-x86-64.so.2",
+                &crate::Port::builtin("amd64").unwrap()
+            )
+            .is_some()
+        );
+        assert!(
+            fixed_interpreter(
+                "/pkg/main/sys-libs.glibc.libs.linux.amd64/lib64/ld-linux-x86-64.so.2",
+                &crate::Port::builtin("amd64").unwrap()
             )
             .is_none()
         );

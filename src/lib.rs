@@ -44,6 +44,7 @@ pub mod image;
 pub mod inspect;
 pub mod ownmap;
 mod plan;
+mod port;
 pub mod recipe;
 pub mod repo;
 pub mod repology;
@@ -56,8 +57,9 @@ pub mod vm;
 
 use std::path::{Path, PathBuf};
 
-use build::{BuildEnv, GUEST_BUILD, GUEST_RECIPES};
+use build::{BuildEnv, GUEST_RECIPES};
 pub use build::{Settings, refresh_hashes};
+pub use port::Port;
 use recipe::{Package, Recipe};
 
 /// Build package `name` (`category/name`, or a name found in one category)
@@ -107,11 +109,7 @@ pub fn shell(repo: &Path, name: Option<&str>, settings: &Settings) -> Result<i32
     let env = [
         "HOME=/root".to_string(),
         format!("LC_ALL={}", settings.locale()),
-        if settings.bootstrap.is_some() && settings.target()?.name == "386" {
-            format!("PATH={GUEST_BUILD}/bin:/usr/sbin:/usr/bin:/sbin:/bin")
-        } else {
-            "PATH=/usr/sbin:/usr/bin:/sbin:/bin".into()
-        },
+        "PATH=/usr/sbin:/usr/bin:/sbin:/bin".into(),
     ];
     let code = vm.interactive(&cwd, vec!["/bin/bash".into(), "-l".into()], &env);
     vm.cleanup(settings.keep);

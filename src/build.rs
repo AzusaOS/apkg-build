@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use crate::Port;
 use crate::image::Image;
 use crate::plan::{self, Layout, Step};
 use crate::recipe::{BuildConfig, Instructions, Metadata, Package};
@@ -32,6 +33,7 @@ pub const IMAGE_OUT: &str = "/out";
 pub struct Settings {
     /// Target architecture, as Azusa names it (`amd64`, `arm64`, `386`, `arm`, `armv6`).
     pub arch: String,
+    port: Option<Port>,
     /// Version to build; the latest when `None`.
     pub version: Option<String>,
     /// Build from the `.sh` script even when there is a `build.toml`.
@@ -163,6 +165,7 @@ impl Settings {
             std::env::var_os("APKG_OUT").map_or_else(|| PathBuf::from(GUEST_OUT), PathBuf::from);
         Self {
             arch: crate::vm::canonical_arch(arch).unwrap_or(arch).to_string(),
+            port: None,
             version: None,
             prefer_script: false,
             out_dir,
@@ -186,16 +189,31 @@ impl Settings {
         }
     }
 
+    /// Select a new package architecture with an explicit compatible guest ABI.
+    pub fn for_port(port: Port) -> Self {
+        let mut s = Self::new(&port.name);
+        s.port = Some(port);
+        s
+    }
+
+    pub(crate) fn resolve(&self) -> Result<Port, String> {
+        match &self.port {
+            Some(port) if port.name == self.arch => Ok(port.clone()),
+            Some(_) => Err("the selected architecture disagrees with the port".into()),
+            None => Port::builtin(&self.arch),
+        }
+    }
+
     // A minimal unsigned toolchain may have no generated locales.
     pub(crate) fn locale(&self) -> &'static str {
         if self.unsigned_root { "C" } else { "C.utf8" }
     }
 
-    pub(crate) fn target(&self) -> Result<crate::vm::Target, String> {
+    pub(crate) fn target(&self) -> Result<Port, String> {
         if self.allow_empty && self.strict {
             return Err("strict mode requires nonempty outputs".into());
         }
-        let target = crate::vm::arch_of(&self.arch)?;
+        let target = self.resolve()?;
         if self.unsigned_root {
             if self.bootstrap.is_some() || !self.bootstrap_packages.is_empty() {
                 return Err("an unsigned root cannot use a distribution image or tools".into());
@@ -206,7 +224,7 @@ impl Settings {
             return Ok(target);
         }
         if self.bootstrap.is_none() {
-            if target.bootstrap_only {
+            if self.port.is_some() || target.abi.bootstrap_only {
                 return Err(format!(
                     "{} requires --bootstrap or --unsigned-root",
                     target.name
@@ -222,20 +240,20 @@ impl Settings {
     /// The sandbox for building `pkg`, its state under the cache directory.
     pub fn vm(&self, repo: &Path, pkg_tag: &str) -> Result<Vm, String> {
         let target = self.target()?;
-        let arch = crate::vm::canonical_arch(&self.arch)?;
+        let arch = target.name.as_str();
         let mut run = RunPaths::reserve(self, pkg_tag, arch)?;
         let root = match &self.bootstrap {
             Some(image) => {
                 let root = crate::bootstrap::prepare_with_offline(
                     &crate::bootstrap::image_ref(image),
-                    arch,
+                    target.abi.name,
                     &self.bootstrap_packages,
                     &self.cache_dir,
                     self.offline,
                 )?;
                 let tools = Image::open_read_only(&root.tools)
                     .map_err(|e| format!("{}: {e}", root.tools.display()))?;
-                let unsigned = self.local_packages(target.platform)?;
+                let unsigned = self.local_packages(&target.platform)?;
                 Root::Distro {
                     root,
                     tools,
@@ -243,13 +261,13 @@ impl Settings {
                 }
             }
             None if self.unsigned_root => Root::Unsigned {
-                cpu: target.cpu,
-                unsigned: self.local_packages(target.platform)?,
+                cpu: target.abi.cpu,
+                unsigned: self.local_packages(&target.platform)?,
             },
             None => {
-                let unsigned = self.link_unsigned(&run.state.join("unsigned"), target.platform)?;
+                let unsigned = self.link_unsigned(&run.state.join("unsigned"), &target.platform)?;
                 Root::Azusa(crate::vm::open_db_with(
-                    target,
+                    target.abi,
                     self.offline,
                     unsigned.as_deref(),
                 )?)
@@ -260,8 +278,8 @@ impl Settings {
         let image = Image::create(&run.image, self.disk_size)
             .map_err(|e| format!("{}: {e}", run.image.display()))?;
         ldconfig_stub(&image)?;
-        if arch == "386" && self.bootstrap.is_some() {
-            multilib_compilers(&image, target.chost)?;
+        if target.abi.name == "386" && self.bootstrap.is_some() {
+            multilib_compilers(&image, &target.chost)?;
         }
         let image_mounts = vec![
             ImageMount {
@@ -282,7 +300,7 @@ impl Settings {
         let bootstrap = matches!(root, Root::Distro { .. });
         let mut vm = Vm::new(
             root,
-            target.platform,
+            target.abi.platform,
             &run.state,
             image,
             image_mounts,
@@ -519,9 +537,10 @@ impl Definition {
             |n| n.max(1),
         );
         let os = "linux";
-        let target = crate::vm::arch_of(&settings.arch)?;
-        let arch = target.name.to_string();
-        let (chost, libsuffix, bits) = (target.chost, target.libsuffix, target.bits);
+        let target = settings.resolve()?;
+        let arch = target.name;
+        let (chost, libsuffix, bits) =
+            (target.chost.as_str(), target.abi.libsuffix, target.abi.bits);
         let name = pkg.name().to_string();
         let category = pkg.category().to_string();
         let pvr = version.clone();
@@ -569,7 +588,7 @@ impl Definition {
             ("CHPATH", workdir),
             ("BASEDIR", basedir),
             ("ROOTDIR", GUEST_RECIPES.to_string()),
-            ("MULTILIB", if arch == "amd64" { "yes" } else { "no" }.to_string()),
+            ("MULTILIB", if target.abi.name == "amd64" { "yes" } else { "no" }.to_string()),
             ("CPPFLAGS", "-pipe -Wall".into()),
             ("CMAKE_POLICY_VERSION_MINIMUM", "3.5".into()),
             ("LC_ALL", settings.locale().into()),
@@ -580,8 +599,10 @@ impl Definition {
 
         if let Some((stage, _)) = settings.stage {
             vars.insert("APKG_STAGE".into(), stage.to_string());
-            vars.insert("KERNEL_ARCH".into(), target.kernel_arch.into());
-            vars.insert("GLIBC_LOADER".into(), target.loader.into());
+            vars.insert("BOOTSTRAP_ABI".into(), target.abi.name.into());
+            vars.insert("BOOTSTRAP_GCC_OPTIONS".into(), target.gcc_options.join(" "));
+            vars.insert("KERNEL_ARCH".into(), target.abi.kernel_arch.into());
+            vars.insert("GLIBC_LOADER".into(), target.abi.loader.into());
         }
         if settings.unsigned_root {
             vars.insert("LD_LIBRARY_PATH".into(), "/lib64:/lib".into());

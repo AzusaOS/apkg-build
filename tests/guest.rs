@@ -19,10 +19,13 @@ struct Fixture {
 
 impl Fixture {
     fn new(label: &str) -> Self {
+        Self::with_settings(label, Settings::new("amd64"))
+    }
+
+    fn with_settings(label: &str, mut settings: Settings) -> Self {
         let root = std::env::temp_dir().join(format!("apkg-guest-{label}-{}", std::process::id()));
         fs::create_dir(&root).unwrap();
         let repo = root.join("recipes");
-        let mut settings = Settings::new("amd64");
         settings.bootstrap = Some("debian".to_string());
         settings.offline = true;
         settings.jobs = Some(2);
@@ -310,13 +313,39 @@ cat /pkg/main/fixture.demo.core/version \
 #[test]
 #[ignore = "requires a cached Debian amd64 bootstrap"]
 fn three_stages_without_a_database() {
+    exercise_stages(Fixture::new("stages"), Settings::new("arm"));
+}
+
+#[test]
+#[ignore = "requires a cached Debian amd64 bootstrap"]
+fn three_stages_of_a_new_port_without_a_database() {
+    let text = r#"
+name = "x86_64_local"
+abi = "amd64"
+chost = "x86_64-local-linux-gnu"
+gcc_options = ["--with-arch=x86-64-v2"]
+"#;
+    let settings = Settings::for_port(apkg_build::Port::parse(text).unwrap());
+    let changed = text.replace("x86-64-v2", "x86-64-v3");
+    let different = Settings::for_port(apkg_build::Port::parse(&changed).unwrap());
+    exercise_stages(Fixture::with_settings("port", settings), different);
+}
+
+fn exercise_stages(mut f: Fixture, mut other: Settings) {
     use apkg_build::stages::Manifest;
+    let arch = f.settings.arch.clone();
     // Stand in for the compiler build with a minimal runtime copied once from
     // the seed. Both recipes can observe which generation is actually mounted.
     let text = r#"
 epoch = 1700000000
 verify = '''
 test ! -e /etc/debian_version
+test -x "/lib$LIBSUFFIX/$GLIBC_LOADER"
+test "$BOOTSTRAP_ABI" = amd64
+if [[ $ARCH = x86_64_local ]]; then
+    test "$CHOST" = x86_64-local-linux-gnu
+    test "$BOOTSTRAP_GCC_OPTIONS" = --with-arch=x86-64-v2
+fi
 read -r n < /pkg/main/sys-libs.glibc.core/generation
 read -r m < /pkg/main/fixture.probe.core/generation
 test "$n" = "$APKG_STAGE" && test "$m" = "$APKG_STAGE"
@@ -330,14 +359,14 @@ test "$SOURCE_DATE_EPOCH" = 1700000000
 mkdir -p "$D$core" "$D$libs"
 if [[ -e /etc/debian_version ]]; then
     test "$APKG_STAGE" = 1
-    mkdir -p "$D$core/bin" "$D$core/sbin" "$D$libs/lib64"
+    mkdir -p "$D$core/bin" "$D$core/sbin" "$D$libs/$libdir"
     cp -L /sbin/ldconfig "$D$core/sbin/"
-    cp -L "$(gcc -print-file-name=libgcc_s.so.1)" "$D$libs/lib64/"
-    for name in bash env mksquashfs mkdir cp; do
+    cp -L "$(gcc -print-file-name=libgcc_s.so.1)" "$D$libs/$libdir/"
+    for name in bash env setarch mksquashfs mkdir cp; do
         path=$(command -v "$name")
         cp -L "$path" "$D$core/bin/$name"
         for file in $(ldd "$path" | awk '{for(i=1;i<=NF;i++) if ($i ~ /^\//) print $i}'); do
-            cp -L "$file" "$D$libs/lib64/"
+            cp -L "$file" "$D$libs/$libdir/"
         done
     done
 else
@@ -345,7 +374,7 @@ else
     read -r n < /pkg/main/fixture.probe.core/generation
     test "$n" = "$(((APKG_STAGE + 1) % 3 + 1))"
     cp -a "$core/bin" "$core/sbin" "$D$core/"
-    cp -a "$libs/lib64" "$D$libs/"
+    cp -a "$libs/$libdir" "$D$libs/"
 fi
 echo "$APKG_STAGE" >"$D$core/generation"
 '''
@@ -365,7 +394,6 @@ mkdir -p "$D$core"
 echo "$APKG_STAGE" >"$D$core/generation"
 '''
 "#;
-    let mut f = Fixture::new("stages");
     let manifest = Manifest::parse(text).unwrap();
     manifest.run(&f.settings, 1, false).unwrap();
     f.settings.cache_dir = f.root.join("no-distro");
@@ -374,6 +402,14 @@ echo "$APKG_STAGE" >"$D$core/generation"
             .run(&f.settings, 3, false)
             .unwrap_err()
             .contains("not empty")
+    );
+    other.out_dir.clone_from(&f.settings.out_dir);
+    other.offline = true;
+    assert!(
+        manifest
+            .run(&other, 1, true)
+            .unwrap_err()
+            .contains("target")
     );
     let changed = Manifest::parse(&text.replace("version = \"1\"", "version = \"2\"")).unwrap();
     assert!(
@@ -385,7 +421,7 @@ echo "$APKG_STAGE" >"$D$core/generation"
     manifest.run(&f.settings, 3, true).unwrap();
     for stage in 1..=3 {
         let path = f.settings.out_dir.join(format!(
-            "stage{stage}/fixture.probe.core.1.linux.amd64.squashfs"
+            "stage{stage}/fixture.probe.core.1.linux.{arch}.squashfs"
         ));
         assert_eq!(file(&path, "generation"), format!("{stage}\n").as_bytes());
     }
@@ -398,7 +434,9 @@ echo "$APKG_STAGE" >"$D$core/generation"
     next.out_dir = f.root.join("another");
     manifest.run(&next, 1, false).unwrap();
     manifest.run(&next, 1, true).unwrap();
-    let extra = next.out_dir.join("stage1/untracked.linux.amd64.squashfs");
+    let extra = next
+        .out_dir
+        .join(format!("stage1/untracked.linux.{arch}.squashfs"));
     fs::write(extra, "stale").unwrap();
     assert!(
         manifest
@@ -409,7 +447,7 @@ echo "$APKG_STAGE" >"$D$core/generation"
     fs::write(
         f.settings
             .out_dir
-            .join("stage1/fixture.probe.core.1.linux.amd64.squashfs"),
+            .join(format!("stage1/fixture.probe.core.1.linux.{arch}.squashfs")),
         b"changed",
     )
     .unwrap();

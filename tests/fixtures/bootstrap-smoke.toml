@@ -6,10 +6,10 @@ verify = '''
 cd /tmp
 test ! -e /etc/debian_version
 test -x "/lib$LIBSUFFIX/$GLIBC_LOADER"
-printf '%s\n' '#include <zlib.h>' '#include <errno.h>' '#include <stdio.h>' 'int main(void) { puts(zlibVersion()); }' > hello.c
+printf '%s\n' '#include <zlib.h>' '#include <errno.h>' '#include <stdio.h>' 'int main(void) { puts(zlibVersion()); return sizeof(void *) * 8 != TARGET_BITS; }' > hello.c
 # Link the exact archive from this generation, even when the seed also
 # shipped a shared copy of libz for its tools.
-cc -I/pkg/main/sys-libs.zlib.dev/include hello.c "/pkg/main/sys-libs.zlib.libs/lib$LIBSUFFIX/libz.a" -o hello
+cc -DTARGET_BITS="$BITS" -I/pkg/main/sys-libs.zlib.dev/include hello.c "/pkg/main/sys-libs.zlib.libs/lib$LIBSUFFIX/libz.a" -o hello
 ./hello
 test "$(./hello)" = 1.3.1
 '''

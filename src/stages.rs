@@ -175,7 +175,7 @@ impl Manifest {
         Ok(manifest)
     }
 
-    fn validate(&self, settings: &Settings, through: u8) -> Result<crate::vm::Target, String> {
+    fn validate(&self, settings: &Settings, through: u8) -> Result<crate::Port, String> {
         if !(1..=3).contains(&through) {
             return Err("choose a final stage from 1 to 3".into());
         }
@@ -185,7 +185,7 @@ impl Manifest {
         if settings.prefer_script || settings.upload_sources || settings.allow_empty {
             return Err("the staged builder controls the root, sources and outputs".into());
         }
-        crate::vm::arch_of(&settings.arch)
+        settings.resolve()
     }
 
     fn seed(settings: &Settings) -> String {
@@ -206,6 +206,10 @@ impl Manifest {
             self.package.len(),
             settings.out_dir.display()
         )];
+        lines.push(format!(
+            "ABI {} ({} bit), compiler {}",
+            target.abi.name, target.abi.bits, target.chost
+        ));
         for stage in 1..=through {
             let root = if stage == 1 {
                 seed.clone()
@@ -261,7 +265,10 @@ impl Manifest {
         lock.try_lock()
             .map_err(|e| format!("cannot lock bootstrap {}: {e}", root.display()))?;
         let path = root.join("bootstrap.json");
-        let seeds = settings.unsigned_images(target.platform)?;
+        let seeds = settings.unsigned_images(&target.platform)?;
+        if settings.unsigned_root && seeds.is_empty() {
+            return Err(format!("no unsigned seed packages for {}", target.platform));
+        }
         let seed_hashes = seeds
             .iter()
             .map(|p| {
@@ -275,7 +282,12 @@ impl Manifest {
         let seed = Self::seed(settings);
         let identity = digest(
             serde_json::to_vec(&(
-                format!("{}-v1", target.name),
+                (
+                    &target.platform,
+                    target.abi.name,
+                    &target.chost,
+                    &target.gcc_options,
+                ),
                 self.epoch,
                 INIT,
                 &seed,
@@ -297,7 +309,7 @@ impl Manifest {
             for p in &self.package {
                 let files = if let Some(done) = state.completed.get(index) {
                     info!("stage{stage} {}: verifying checkpoint", p.name);
-                    done.verify(p, &dir, target.platform)?
+                    done.verify(p, &dir, &target.platform)?
                 } else {
                     info!(
                         "stage{stage} [{}/{}] {} {}",
@@ -455,11 +467,13 @@ impl Manifest {
                     "LD_LIBRARY_PATH=/lib64:/lib".into(),
                     format!("APKG_STAGE={stage}"),
                     format!("ARCH={}", target.name),
-                    format!("BITS={}", target.bits),
+                    format!("BOOTSTRAP_ABI={}", target.abi.name),
+                    format!("BOOTSTRAP_GCC_OPTIONS={}", target.gcc_options.join(" ")),
+                    format!("BITS={}", target.abi.bits),
                     format!("CHOST={}", target.chost),
-                    format!("LIBSUFFIX={}", target.libsuffix),
-                    format!("KERNEL_ARCH={}", target.kernel_arch),
-                    format!("GLIBC_LOADER={}", target.loader),
+                    format!("LIBSUFFIX={}", target.abi.libsuffix),
+                    format!("KERNEL_ARCH={}", target.abi.kernel_arch),
+                    format!("GLIBC_LOADER={}", target.abi.loader),
                     "HOME=/root".into(),
                 ],
                 Output::Inherit,
