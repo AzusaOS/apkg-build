@@ -458,10 +458,11 @@ source = "https://github.com/NixOS/patchelf/releases/download/0.19.3/patchelf-0.
 size = 444978
 sha256 = "20dbe23e9dbc4ad769078a867ad002c04297a069ff93c95fb72242dd55d4dd6f"
 outputs = ["core"]
-script = """
+script = '''
 mkdir -p "$D$core/bin"
-g++ -O2 -std=c++17 src/patchelf.cc -o "$D$core/bin/patchelf"
-"""
+g++ -O2 -std=c++17 "-DPACKAGE_STRING=\"$PN $PV\"" src/patchelf.cc -o "$D$core/bin/patchelf"
+test "$("$D$core/bin/patchelf" --version)" = "$PN $PV"
+'''
 
 [[package]]
 name = "sys-fs/squashfs-tools"
