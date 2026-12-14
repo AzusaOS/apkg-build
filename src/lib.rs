@@ -2,7 +2,9 @@
 //!
 //! Read a `build.toml`, a legacy YAML recipe or a shell script from
 //! [azusa-opensource-recipes]. The guest runs in [nixvm](https://docs.rs/nixvm)
-//! on the signed Azusa package tree or a [distribution root](crate::bootstrap).
+//! on the signed Azusa package tree, a [distribution root](crate::bootstrap)
+//! or an unsigned package set. [`stages::Manifest`] builds a three-stage
+//! amd64 toolchain without an external recipes repository.
 //! Each build gets its own sparse disk and exports SquashFS subpackages.
 //! The host handles downloads, recipe metadata and export.
 //!
@@ -104,7 +106,7 @@ pub fn shell(repo: &Path, name: Option<&str>, settings: &Settings) -> Result<i32
     );
     let env = [
         "HOME=/root".to_string(),
-        "LC_ALL=C.utf8".into(),
+        format!("LC_ALL={}", settings.locale()),
         "PATH=/usr/sbin:/usr/bin:/sbin:/bin".into(),
     ];
     let code = vm.interactive(&cwd, vec!["/bin/bash".into(), "-l".into()], &env);

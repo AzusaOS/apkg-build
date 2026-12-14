@@ -17,7 +17,7 @@ fn script_env(pkg: &Package, script: &Script, settings: &Settings, ncpus: usize)
     let mut env = vec![
         "HOME=/root".to_string(),
         "HOSTNAME=localhost".into(),
-        "LC_ALL=C.utf8".into(),
+        format!("LC_ALL={}", settings.locale()),
         format!("PATH={GUEST_BUILD}/bin:/usr/sbin:/usr/bin:/sbin:/bin"),
         format!("NPROC={ncpus}"),
         format!("SOURCE_DATE_EPOCH={}", pkg.epoch_of(&script.path)),

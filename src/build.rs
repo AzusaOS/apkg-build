@@ -186,6 +186,11 @@ impl Settings {
         }
     }
 
+    // A minimal unsigned toolchain may have no generated locales.
+    pub(crate) fn locale(&self) -> &'static str {
+        if self.unsigned_root { "C" } else { "C.utf8" }
+    }
+
     pub(crate) fn target(&self) -> Result<crate::vm::Target, String> {
         if self.allow_empty && self.strict {
             return Err("strict mode requires nonempty outputs".into());
@@ -550,7 +555,7 @@ impl Definition {
             ("MULTILIB", if arch == "amd64" { "yes" } else { "no" }.to_string()),
             ("CPPFLAGS", "-pipe -Wall".into()),
             ("CMAKE_POLICY_VERSION_MINIMUM", "3.5".into()),
-            ("LC_ALL", "C.utf8".into()),
+            ("LC_ALL", settings.locale().into()),
         ]
         .into_iter()
         .map(|(k, v)| (k.to_string(), v))
@@ -561,7 +566,6 @@ impl Definition {
         }
         if settings.unsigned_root {
             vars.insert("LD_LIBRARY_PATH".into(), "/lib64:/lib".into());
-            vars.insert("LC_ALL".into(), "C".into());
         }
         apply_conditionals(&mut i, &vars);
         if i.engine.is_empty() {

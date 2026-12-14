@@ -266,7 +266,13 @@ impl Manifest {
         let seeds = settings.unsigned_images("linux.amd64")?;
         let seed_hashes = seeds
             .iter()
-            .map(|p| Ok((p.file_name(), file_digest(p)?)))
+            .map(|p| {
+                let name = p
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .ok_or_else(|| format!("bad package name: {}", p.display()))?;
+                Ok((name, file_digest(p)?))
+            })
             .collect::<Result<Vec<_>, String>>()?;
         let seed = Self::seed(settings);
         let identity = digest(
