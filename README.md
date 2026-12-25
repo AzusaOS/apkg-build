@@ -147,6 +147,14 @@ When running a regular build as root with an existing `/var/lib/apkg/unsigned/`,
 also publishes a copy there for the local daemon. Publication is best effort.
 An identical source and destination file is left in place.
 
+Unsigned packages also answer apkg's queries as the repository's do: the
+paths they provide (`apkg-ctl provides lib64/libz.so.1`, `apkg-ctl ls`) list
+them, and their newest version is the current one. In the sandbox,
+`/pkg/main` is the package tree overlaid with the build's own output, which
+doesn't pass these queries on: the bare tree is also mounted at
+`/.apkg-host/main`, as the recipes' `build.sh` binds it, and their `apkg_ctl`
+helper falls back to it (`apkg-ctl -base /.apkg-host`).
+
 ## Recipe Repository
 
 The repository is used from `$APKG_RECIPES`, `~/apkg-recipes` or

@@ -54,11 +54,12 @@ dependencies = [
 
 [[package]]
 name = "apkg"
-version = "0.0.12"
+version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3301461c2e9c90f13102e1be136b5c9845fb5cf47ad9209dcd39337f0f853a9a"
+checksum = "edca35b094901de7eb079681e457b87f30bca0148d1952a56adcb38001fb2436"
 dependencies = [
  "fstool 0.5.9",
+ "oscall",
  "purecrypto",
  "rsurl",
 ]
@@ -69,7 +70,7 @@ version = "0.5.0"
 dependencies = [
  "blake2",
  "clap",
- "fstool 0.6.1",
+ "fstool 0.6.2",
  "hex",
  "nixvm",
  "rsurl",
@@ -166,12 +167,6 @@ checksum = "8f7f11958434c85b6efac08f8299dc08bd263184ce080232e2168940cda4368e"
 
 [[package]]
 name = "compcol"
-version = "0.7.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fbe9a1760292869e621e78fe025e3588acfbf29b2947758aacd2eb31cc179dd3"
-
-[[package]]
-name = "compcol"
 version = "0.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "bbbbf6bd3532a52d89b1247fce23780714c161dbd6adbaca6760517e1d61bafc"
@@ -218,17 +213,17 @@ version = "0.5.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7ab05feafa00afdf3c8d57c79b6f2b444488016e98c4f44416921fc9350c9fbc"
 dependencies = [
- "compcol 0.8.3",
+ "compcol",
  "uuid",
 ]
 
 [[package]]
 name = "fstool"
-version = "0.6.1"
+version = "0.6.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0f73ecb0ef29a69ee6c9a88a88f51ab96b73ecc2a51493e6e346d8b570ba4ea4"
+checksum = "0177dc994ea6a0adfd6feba40e8b28be1c005eb840d819dd2b9699e1c9a42445"
 dependencies = [
- "compcol 0.8.3",
+ "compcol",
  "uuid",
  "windows-sys 0.61.2",
 ]
@@ -367,17 +362,19 @@ checksum = "e7244eafd1e09e7c4e33043881997aa6ab6dffff3ed2cee3395a278980481d6e"
 
 [[package]]
 name = "nixvm"
-version = "0.0.17"
+version = "0.0.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2d635ae161e1aa3cf317dc59a3e5e390a64037c8825e9452b0e14a7ed33ba8ef"
+checksum = "3c94cfaec4108d4d067f2a2bea38513341603a54cc8447e2a6ac23b36a055a45"
 dependencies = [
  "apkg",
- "compcol 0.7.9",
- "fstool 0.6.1",
+ "compcol",
+ "fstool 0.6.2",
  "minicbor",
  "oscall",
  "purecrypto",
- "rsemu",
+ "rsemu-core",
+ "rsemu-cpu-arm",
+ "rsemu-cpu-x86",
  "rsurl",
 ]
 
@@ -389,9 +386,9 @@ checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
 
 [[package]]
 name = "oscall"
-version = "0.1.7"
+version = "0.1.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "aadbc5801a72d3f40bb239d9e26b9e501403a065a9a077f020c319ec2312f136"
+checksum = "cd4ddc0e6d152e4248bb57e87a8f0cf6dd3380e37c95f816511d4cabb8c31b8f"
 
 [[package]]
 name = "pin-project-lite"
@@ -421,7 +418,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b731129add2ff5c383543ad98bbd081c58c71df3debb0bfa3ca8e27b7ffa5102"
 dependencies = [
  "cacrt",
- "compcol 0.8.3",
+ "compcol",
 ]
 
 [[package]]
@@ -440,10 +437,59 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "985ede7b27e96936c369ba18787c9178af0ef38d130792fc88e936242a7071c4"
 
 [[package]]
-name = "rsemu"
-version = "0.0.33"
+name = "rsemu-core"
+version = "0.2.13"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5f41972ac7f97aa186be4b61b06109bd6873e5a411299fb9d7b62f1fdc30ae37"
+checksum = "0c0cdf40c160e12ecbcaa465fc212649a32c74f7811932e660bf8bd978c20cc2"
+
+[[package]]
+name = "rsemu-cpu-arm"
+version = "0.4.21"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e2cef95622acbbe419b6923c544c3f181766a3d02b7fc32de998a5bce60f31b4"
+dependencies = [
+ "rsemu-core",
+ "rsemu-float",
+ "rsemu-ir",
+ "rsemu-jit",
+]
+
+[[package]]
+name = "rsemu-cpu-x86"
+version = "0.4.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "21710a64a2933d1dceba25498ca0eabe7787e2e1f56cbb1a8b12daaee2ec8f03"
+dependencies = [
+ "rsemu-core",
+ "rsemu-float",
+ "rsemu-ir",
+ "rsemu-jit",
+]
+
+[[package]]
+name = "rsemu-float"
+version = "0.2.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a0d43d037910ae9e8d6a5beeef50ea6dc5745cd80e9dd87ba44abd3c129ac5d8"
+
+[[package]]
+name = "rsemu-ir"
+version = "0.2.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f836cd684872e853b9dabd73c5ccabdb20819f4d0f06582cd888876d40f42a48"
+dependencies = [
+ "rsemu-core",
+]
+
+[[package]]
+name = "rsemu-jit"
+version = "0.2.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "64546bc106ff1ee69db187940b63cd78c6a6e820f4bf8e2c4081035072f7b2c2"
+dependencies = [
+ "rsemu-core",
+ "rsemu-ir",
+]
 
 [[package]]
 name = "rsurl"
@@ -451,7 +497,7 @@ version = "0.1.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f2bd78855acdaca918b848ebf8fafe211f41ae3cbffbcb86fc0b26de4010e9a2"
 dependencies = [
- "compcol 0.8.3",
+ "compcol",
  "futures-channel",
  "futures-util",
  "js-sys",

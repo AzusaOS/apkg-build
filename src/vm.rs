@@ -445,18 +445,30 @@ impl Vm {
         match &self.root {
             Root::Azusa(az) => {
                 let az = az.clone();
+                let host_az = az.clone();
                 b = b
                     .arch(az.arch())
                     .mount("/", move || {
-                        with_mount_points(Box::new(Overlay::new(
+                        let mut fs = with_mount_points(Box::new(Overlay::new(
                             Box::new(TmpFs::new()),
                             Box::new(upper.clone()),
-                        )))
+                        )));
+                        for dir in [".apkg-host", APKG_HOST_MAIN.trim_start_matches('/')] {
+                            if fs.stat(dir).is_none() {
+                                let _ = fs.mkdir(dir, 0o755);
+                            }
+                        }
+                        fs
                     })
                     .mount(azusa::PKG_MAIN, move || {
                         Box::new(Overlay::new(az.pkg_fs(), Box::new(pkg_main.clone())))
                             as Box<dyn MountFs>
-                    });
+                    })
+                    // The overlay above doesn't pass apkg's ioctls through
+                    // (apkg-ctl provides, ls…): the bare tree is also here,
+                    // where the recipes' apkg_ctl falls back to, as build.sh
+                    // binds it.
+                    .mount(APKG_HOST_MAIN, move || host_az.pkg_fs());
             }
             Root::Unsigned { cpu, .. } => {
                 b = b
@@ -675,6 +687,10 @@ fn display_cmd(argv: &[String]) -> String {
 
 /// `fs` with the directories nixvm's synthetic filesystems are mounted on
 /// (as `nixvm::azusa::Root` makes them), so `makeroot.sh` leaves them alone.
+/// Where the package tree is mounted again on its own, without the build's
+/// overlay: apkg's ioctls are answered there (`apkg-ctl -base /.apkg-host`).
+const APKG_HOST_MAIN: &str = "/.apkg-host/main";
+
 pub(crate) fn with_mount_points(mut fs: Box<dyn MountFs>) -> Box<dyn MountFs> {
     for dir in ["dev", "proc", "sys", "tmp", "pkg", "pkg/main"] {
         if fs.stat(dir).is_none() {

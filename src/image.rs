@@ -23,7 +23,7 @@ use fstool::block::{BlockDevice, FileBackend};
 use fstool::fs::{
     DeviceKind, EntryKind, FileAttrs, FileMeta, FileSource, Filesystem, OpenFlags, SetAttrs, ext,
 };
-use nixvm::fs::{Attrs, DirEntry, MountFs, NodeKind, SetTime};
+use nixvm::fs::{Attrs, DirEntry, MountFs, NodeKind, SetTime, Time};
 
 /// The image's size when none is given: the file is sparse, so this is a
 /// ceiling, not what it takes on the host's disk.
@@ -802,20 +802,18 @@ impl MountFs for ImageMount {
             NodeKind::Fifo => 0o010_000,
             NodeKind::Socket => 0o140_000,
         };
-        Some(Attrs {
-            kind,
-            size: a.size,
-            mode: type_bits | u32::from(a.mode & 0o7777),
-            uid: a.uid,
-            gid: a.gid,
-            atime: i64::from(a.atime),
-            mtime: i64::from(a.mtime),
-            inode: u64::from(a.inode),
-            nlink: a.nlink,
-            rdev: u64::from(a.rdev),
-            dev: 0,
-            blocks: Some(a.blocks),
-        })
+        let mut attrs = Attrs::new(kind, type_bits | u32::from(a.mode & 0o7777));
+        attrs.size = a.size;
+        attrs.uid = a.uid;
+        attrs.gid = a.gid;
+        attrs.atime = Time::secs(i64::from(a.atime));
+        attrs.mtime = Time::secs(i64::from(a.mtime));
+        attrs.ctime = Time::secs(i64::from(a.ctime));
+        attrs.inode = u64::from(a.inode);
+        attrs.nlink = a.nlink;
+        attrs.rdev = u64::from(a.rdev);
+        attrs.blocks = Some(a.blocks);
+        Some(attrs)
     }
 
     fn read_at(&mut self, rel: &str, off: u64, buf: &mut [u8]) -> io::Result<usize> {
