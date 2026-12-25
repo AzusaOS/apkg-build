@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.0](https://github.com/AzusaOS/apkg-build/compare/v0.5.0...v0.6.0) - 2026-12-25
+
+### Other
+
+- Narrow the public API to what is documented, and guard its promises
+- Bump nixvm to 0.0.19 (apkg 0.1.2) so unsigned packages' provides are answered, and mount the bare package tree at /.apkg-host/main
+- Report and verify the frozen version in the standalone patchelf build
+- Verify bootstrap recipe drift weekly and document offline manifest refresh
+- Freeze bootstrap versions, sources and checksums from local recipes for standalone builds
+- Document unsigned ARM bootstrap, new ports and verified target coverage
+- Define compatible bootstrap ports from TOML and preserve their target across stages
+- Run three-stage bootstrap and unsigned roots on every nixvm guest ABI
+
 ## [0.5.0](https://github.com/AzusaOS/apkg-build/compare/v0.4.0...v0.5.0) - 2026-12-14
 
 ### Other
