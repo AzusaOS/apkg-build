@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use apkg_build::recipe::Package;
-use apkg_build::{Port, Settings, convert, info, inspect, repo, repology, vm};
+use apkg_build::{Port, Settings, convert, info, inspect, repo, repology};
 use clap::{Args, Parser, Subcommand};
 
 #[derive(Parser)]
@@ -62,7 +62,7 @@ enum Cmd {
 #[derive(Args)]
 struct Architecture {
     /// Built-in target (amd64, arm64, 386, arm or armv6).
-    #[arg(long, default_value_t = vm::host_arch().to_string())]
+    #[arg(long, default_value_t = apkg_build::host_arch().to_string())]
     arch: String,
     /// TOML definition of a new port using a compatible guest ABI.
     #[arg(long, value_name = "FILE", conflicts_with = "arch", value_parser = read_port)]
@@ -184,7 +184,7 @@ impl BootstrapOpts {
                     );
                 }
             } else if let Some(path) = output {
-                apkg_build::recipe::write_atomic(&path, frozen.as_bytes())
+                apkg_build::__private::write_atomic(&path, frozen.as_bytes())
                     .map_err(|e| format!("{}: {e}", path.display()))?;
             } else {
                 print!("{frozen}");
@@ -345,11 +345,10 @@ impl BuildOpts {
 }
 
 fn run_conversion(repo: &Path, opts: ConvertOpts, migrate: bool) -> Result<(), String> {
-    let options = convert::Options {
-        dry_run: opts.dry_run,
-        force: opts.force,
-        out_dir: opts.out_dir,
-    };
+    let mut options = convert::Options::default();
+    options.dry_run = opts.dry_run;
+    options.force = opts.force;
+    options.out_dir = opts.out_dir;
     if let Some(name) = opts.package {
         let pkg = Package::find(repo, &name)?;
         return if migrate {

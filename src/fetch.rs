@@ -80,14 +80,6 @@ pub(crate) fn download_to(url: &str, out: &mut File) -> Result<(), String> {
     out.sync_all().map_err(|e| format!("{url}: {e}"))
 }
 
-/// Download `url` and replace `tgt` only after the whole download succeeds.
-pub fn download(url: &str, tgt: &Path) -> Result<(), String> {
-    let (tmp, mut out) = Pending::new(tgt.parent().unwrap_or(Path::new(".")))
-        .map_err(|e| format!("{}: {e}", tgt.display()))?;
-    download_to(url, &mut out)?;
-    std::fs::rename(&tmp.0, tgt).map_err(|e| format!("{}: {e}", tgt.display()))
-}
-
 /// Where Gentoo's distfiles mirrors keep `fname` (in a directory named by
 /// the first byte of its name's BLAKE2b), as the scripts' `download` falls
 /// back to.

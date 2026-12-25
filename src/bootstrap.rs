@@ -133,20 +133,6 @@ pub struct DistroRoot {
     pub linux32: bool,
 }
 
-/// Pull `image` for `arch` (unless cached), and install the build tools
-/// in a layer of their own (unless done already), under `cache_dir`.
-///
-/// # Errors
-/// The pull or the installation failed.
-pub fn prepare(
-    image: &str,
-    arch: &str,
-    extra: &[String],
-    cache_dir: &Path,
-) -> Result<DistroRoot, String> {
-    prepare_with_offline(image, arch, extra, cache_dir, false)
-}
-
 /// Let nixvm use its digest-checked OCI cache, failing any requested network I/O.
 #[derive(Debug)]
 struct CacheOnly;

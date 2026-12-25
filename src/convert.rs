@@ -64,6 +64,7 @@ fn config_from_scripts(scripts: &[(String, String)]) -> (BuildConfig, bool) {
 
 /// Controls how [`convert_package_with`] and [`migrate_package_with`] write files.
 #[derive(Clone, Debug, Default)]
+#[non_exhaustive]
 pub struct Options {
     /// Print the proposed TOML to stdout without changing the recipes.
     pub dry_run: bool,
@@ -448,7 +449,7 @@ fn yaml_words(name: &str, value: serde_yaml::Value) -> Result<serde_yaml::Value,
 
 /// A package's `build.yaml` recipe and its downloaded files (its `files`,
 /// and `metadata.yaml`'s, which win), as `build.toml` would hold them.
-pub fn read_yaml(pkg: &Package) -> Result<(BuildConfig, Metadata), String> {
+pub(crate) fn read_yaml(pkg: &Package) -> Result<(BuildConfig, Metadata), String> {
     read_yaml_with_preview(pkg, false)
 }
 
@@ -483,7 +484,7 @@ fn read_yaml_with_preview(pkg: &Package, preview: bool) -> Result<(BuildConfig, 
 }
 
 /// `meta` as `metadata.yaml`, in the Go tool's layout (four-space indents).
-pub fn yaml_metadata(meta: &Metadata) -> Result<String, String> {
+pub(crate) fn yaml_metadata(meta: &Metadata) -> Result<String, String> {
     let text = serde_yaml::to_string(meta).map_err(|e| e.to_string())?;
     Ok(text
         .lines()

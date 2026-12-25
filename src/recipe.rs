@@ -24,11 +24,12 @@ pub const BUILD_YAML: &str = "build.yaml";
 pub const METADATA_YAML: &str = "metadata.yaml";
 
 /// Top-level directories of the recipes repo that aren't categories.
-pub const SKIP_DIRS: &[&str] = &["common", "azusa", "cross-arm64", "cross-mingw32"];
+pub(crate) const SKIP_DIRS: &[&str] = &["common", "azusa", "cross-arm64", "cross-mingw32"];
 
 /// `build.toml`.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[non_exhaustive]
 pub struct BuildConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub versions: Option<Versions>,
@@ -39,6 +40,7 @@ pub struct BuildConfig {
 /// `[versions]`: the versions that can be built.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[non_exhaustive]
 pub struct Versions {
     #[serde(default)]
     pub list: Vec<String>,
@@ -74,6 +76,7 @@ impl Versions {
 /// loaded; in the TOML they may be a list of snippets or a single string.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[non_exhaustive]
 pub struct Instructions {
     /// Glob the version must match (`*`, `1.*`).
     pub version: String,
@@ -232,6 +235,7 @@ impl BuildConfig {
 /// `metadata.toml`.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[non_exhaustive]
 pub struct Metadata {
     #[serde(default)]
     pub files: BTreeMap<String, FileInfo>,
@@ -240,6 +244,7 @@ pub struct Metadata {
 /// A downloaded file's size, hashes and when it was first seen.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[non_exhaustive]
 pub struct FileInfo {
     pub size: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -250,6 +255,7 @@ pub struct FileInfo {
 
 /// A package of the recipes repository.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct Package {
     /// `category/name`.
     pub full_name: String,
@@ -258,6 +264,7 @@ pub struct Package {
 
 /// One `{name}-{version}.sh` build script.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct Script {
     /// The version as named in the file, revision included (`1.2-r1`).
     pub version: String,
@@ -266,6 +273,7 @@ pub struct Script {
 
 /// How a package is built.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum Recipe {
     Toml(BuildConfig),
     Script(Script),
@@ -417,7 +425,7 @@ impl Package {
 
     /// Serialize writers in this package directory. Hold the returned file
     /// across the whole read/modify/write operation and drop it to unlock.
-    pub fn lock(&self) -> io::Result<fs::File> {
+    pub(crate) fn lock(&self) -> io::Result<fs::File> {
         let dir = fs::File::open(&self.dir)?;
         dir.lock()?;
         Ok(dir)
@@ -450,7 +458,7 @@ impl Package {
 
     /// `SOURCE_DATE_EPOCH` for a build from `file`: its last commit's time,
     /// else its modification time.
-    pub fn epoch_of(&self, file: &Path) -> String {
+    pub(crate) fn epoch_of(&self, file: &Path) -> String {
         let out = Command::new("git")
             .args(["log", "-1", "--pretty=%ct", "--"])
             .arg(file.strip_prefix(&self.dir).unwrap_or(file))
@@ -473,7 +481,7 @@ impl Package {
 }
 
 /// `1.2-r3` without its revision.
-pub fn strip_revision(v: &str) -> &str {
+pub(crate) fn strip_revision(v: &str) -> &str {
     crate::util::split_revision(v).0
 }
 
@@ -517,6 +525,7 @@ impl Drop for PendingWrite {
 }
 
 /// Write `data` to `path` through a unique temporary file and a rename.
+#[doc(hidden)]
 pub fn write_atomic(path: &Path, data: &[u8]) -> io::Result<()> {
     PendingWrite::new(path, data)?.commit()
 }

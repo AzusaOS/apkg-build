@@ -70,9 +70,6 @@ impl Meta {
     pub fn is_dir(&self) -> bool {
         self.kind == Kind::Dir
     }
-    pub fn is_file(&self) -> bool {
-        self.kind == Kind::File
-    }
     pub fn is_symlink(&self) -> bool {
         self.kind == Kind::Symlink
     }
@@ -398,14 +395,6 @@ impl Image {
     /// `p` isn't a symlink.
     pub fn readlink(&self, p: &str) -> io::Result<String> {
         self.lock().readlink(&norm(p))
-    }
-
-    /// Set `p`'s permission bits.
-    ///
-    /// # Errors
-    /// Nothing at `p`.
-    pub fn chmod(&self, p: &str, mode: u32) -> io::Result<()> {
-        self.lock().set_mode(&norm(p), mode)
     }
 
     /// Copy the tree at `from` to `to` (which must not exist), within the

@@ -246,11 +246,6 @@ fn host_packages(offline: bool, setting: Option<&str>) -> azusa::HostPkg {
     }
 }
 
-/// Open the AzusaOS package database for `target`.
-pub fn open_db(target: Target, offline: bool) -> Result<Azusa, String> {
-    open_db_with(target, offline, None)
-}
-
 /// [`open_db`], also serving the unsigned `<name>.<os>.<arch>.squashfs`
 /// images in directory `unsigned` as packages (over the repository's: see
 /// apkg's `Config::unsigned`).

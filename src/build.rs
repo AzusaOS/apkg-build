@@ -68,7 +68,7 @@ pub struct Settings {
     /// Scripts: `DEBUG=1`, a shell in the sandbox when the build fails.
     pub debug: bool,
     /// Bootstrap mode: build on this distribution root instead of
-    /// AzusaOS's, without apkg (see [`crate::bootstrap`]): a registry
+    /// AzusaOS's, without apkg (the README's Bootstrap Mode): a registry
     /// reference, or `debian` / `alpine`.
     pub bootstrap: Option<String>,
     /// Assemble the whole guest from the unsigned packages, with no database
@@ -238,7 +238,7 @@ impl Settings {
     }
 
     /// The sandbox for building `pkg`, its state under the cache directory.
-    pub fn vm(&self, repo: &Path, pkg_tag: &str) -> Result<Vm, String> {
+    pub(crate) fn vm(&self, repo: &Path, pkg_tag: &str) -> Result<Vm, String> {
         let target = self.target()?;
         let arch = target.name.as_str();
         let mut run = RunPaths::reserve(self, pkg_tag, arch)?;
@@ -942,11 +942,6 @@ impl<'a> BuildEnv<'a> {
         self.run_in(dir, &["/bin/bash".into(), "-c".into(), script.into()])
     }
 
-    /// Run each hook command in `dir`.
-    pub fn run_many_in(&self, dir: &str, cmds: &[String]) -> Result<(), String> {
-        cmds.iter().try_for_each(|c| self.sh_in(dir, c))
-    }
-
     /// Run a shell snippet quietly and return its stdout.
     pub fn capture(&self, dir: &str, script: &str) -> Result<String, String> {
         let mut out = String::new();
@@ -1475,12 +1470,6 @@ fn first_line(s: &str) -> String {
         0 => first.to_string(),
         n => format!("{first} …(+{n} lines)"),
     }
-}
-
-/// `prog` is in the host's PATH.
-pub fn which(prog: &str) -> bool {
-    std::env::var_os("PATH")
-        .is_some_and(|p| std::env::split_paths(&p).any(|d| d.join(prog).is_file()))
 }
 
 #[cfg(test)]

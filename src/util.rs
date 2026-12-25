@@ -5,14 +5,14 @@ use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::fs;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// `log.Printf`-style progress output on stderr, with a timestamp.
 #[macro_export]
 macro_rules! info {
     ($($arg:tt)*) => {
-        eprintln!("{} {}", $crate::util::timestamp(), format_args!($($arg)*))
+        eprintln!("{} {}", $crate::__private::timestamp(), format_args!($($arg)*))
     };
 }
 
@@ -422,25 +422,6 @@ pub fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\"'\"'"))
 }
 
-/// Files under `dir` (recursively, not following symlinks) whose base name
-/// matches one of `patterns`, as paths relative to `dir`. Only regular files.
-pub fn find_files(dir: &Path, patterns: &[&str]) -> Vec<PathBuf> {
-    let mut res = Vec::new();
-    walk(dir, &mut |p, ft| {
-        if !ft.is_file() {
-            return;
-        }
-        let base = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
-        if patterns.iter().any(|pat| glob_match(pat, base))
-            && let Ok(rel) = p.strip_prefix(dir)
-        {
-            res.push(rel.to_path_buf());
-        }
-    });
-    res.sort();
-    res
-}
-
 /// Visit every entry under `dir` (not `dir` itself), depth first, without
 /// following symlinks.
 pub fn walk(dir: &Path, f: &mut dyn FnMut(&Path, fs::FileType)) {
@@ -455,16 +436,6 @@ pub fn walk(dir: &Path, f: &mut dyn FnMut(&Path, fs::FileType)) {
             walk(&p, f);
         }
     }
-}
-
-/// `path` exists, without following a final symlink.
-pub fn lexists(path: &Path) -> bool {
-    fs::symlink_metadata(path).is_ok()
-}
-
-/// `path` is a real directory, not a symlink to one.
-pub fn is_real_dir(path: &Path) -> bool {
-    fs::symlink_metadata(path).is_ok_and(|m| m.is_dir())
 }
 
 /// Remove `path` and everything under it; missing is fine. Directories
@@ -487,18 +458,6 @@ pub fn remove_all(path: &Path) -> io::Result<()> {
             }
         }
     }
-}
-
-/// Copy `src` to `tgt`, hardlinking when both are on the same filesystem.
-pub fn clone_file(src: &Path, tgt: &Path) -> io::Result<()> {
-    if src == tgt {
-        return Ok(());
-    }
-    let _ = fs::remove_file(tgt);
-    if fs::hard_link(src, tgt).is_ok() {
-        return Ok(());
-    }
-    fs::copy(src, tgt).map(|_| ())
 }
 
 /// Strip the trailing `.os.arch` of a package version (`3.10.2.linux.amd64`).

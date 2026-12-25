@@ -2,7 +2,7 @@
 //!
 //! Read a `build.toml`, a legacy YAML recipe or a shell script from
 //! [azusa-opensource-recipes]. The guest runs in [nixvm](https://docs.rs/nixvm)
-//! on the signed Azusa package tree, a [distribution root](crate::bootstrap)
+//! on the signed Azusa package tree, a distribution root ([`Settings::bootstrap`])
 //! or an unsigned package set. [`stages::Manifest`] builds a three-stage
 //! toolchain without an external recipes repository.
 //! Each build gets its own sparse disk and exports SquashFS subpackages.
@@ -31,18 +31,37 @@
 //! versions. Progress goes to stderr via [`info!`] and build tools inherit
 //! stdout and stderr.
 //!
+//! ## Stability
+//!
+//! What is documented here is the API; the sandbox, image and nixvm plumbing
+//! behind it is not, and changes freely. Later releases may add:
+//!
+//! - fields to [`Settings`], [`convert::Options`] and the [`recipe`] types,
+//!   which are all `#[non_exhaustive]`: start from [`Settings::new`] or
+//!   `Default::default()` and set fields, rather than writing a literal;
+//! - variants to [`recipe::Recipe`] (also `#[non_exhaustive]`);
+//! - functions, methods and modules.
+//!
+//! Every public type is `Send + Sync`, and the derives each one has (`Clone`,
+//! `Debug`, `Default`, `PartialEq`/`Eq` on the recipe types) stay.
+//! Errors are `String`s describing the failure.
+//!
+//! The one public dependency is [`serde`] (re-exported): the recipe types and
+//! [`stages::Manifest`] implement `Serialize` and `Deserialize`, so a serde
+//! major release would be a major release here.
+//!
 //! [azusa-opensource-recipes]: https://github.com/AzusaOS/azusa-opensource-recipes
 
-pub mod util;
+mod util;
 
-pub mod bootstrap;
-pub mod build;
+mod bootstrap;
+mod build;
 pub mod convert;
-pub mod fetch;
+mod fetch;
 mod finalize;
-pub mod image;
+mod image;
 pub mod inspect;
-pub mod ownmap;
+mod ownmap;
 mod plan;
 mod port;
 pub mod recipe;
@@ -53,13 +72,30 @@ mod shconv;
 mod sources;
 pub mod stages;
 mod unsigned;
-pub mod vm;
+mod vm;
 
 use std::path::{Path, PathBuf};
 
 use build::{BuildEnv, GUEST_RECIPES};
 pub use build::{Settings, refresh_hashes};
 pub use port::Port;
+/// The serde the recipe types and [`stages::Manifest`] implement.
+pub use serde;
+
+/// The architecture this machine runs natively (`amd64`, `arm64`…), the
+/// default for [`Settings::new`]'s `arch`.
+#[must_use]
+pub fn host_arch() -> &'static str {
+    vm::host_arch()
+}
+
+/// Not API: what [`info!`] and the `apkg-build` binary reach, which may
+/// change in any release.
+#[doc(hidden)]
+pub mod __private {
+    pub use crate::recipe::write_atomic;
+    pub use crate::util::timestamp;
+}
 use recipe::{Package, Recipe};
 
 /// Build package `name` (`category/name`, or a name found in one category)
