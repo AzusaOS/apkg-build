@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.1](https://github.com/AzusaOS/apkg-build/compare/v0.6.0...v0.6.1) - 2026-12-27
+
+### Other
+
+- Mount the bare package tree at /pkg/.main-ro, Azusa's fallback, in place of /.apkg-host/main
+
 ## [0.6.0](https://github.com/AzusaOS/apkg-build/compare/v0.5.0...v0.6.0) - 2026-12-25
 
 ### Other
