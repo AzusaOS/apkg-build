@@ -440,7 +440,7 @@ impl Vm {
         match &self.root {
             Root::Azusa(az) => {
                 let az = az.clone();
-                let host_az = az.clone();
+                let bare = az.clone();
                 b = b
                     .arch(az.arch())
                     .mount("/", move || {
@@ -448,10 +448,8 @@ impl Vm {
                             Box::new(TmpFs::new()),
                             Box::new(upper.clone()),
                         )));
-                        for dir in [".apkg-host", APKG_HOST_MAIN.trim_start_matches('/')] {
-                            if fs.stat(dir).is_none() {
-                                let _ = fs.mkdir(dir, 0o755);
-                            }
+                        if fs.stat(PKG_MAIN_RO_DIR).is_none() {
+                            let _ = fs.mkdir(PKG_MAIN_RO_DIR, 0o755);
                         }
                         fs
                     })
@@ -460,10 +458,9 @@ impl Vm {
                             as Box<dyn MountFs>
                     })
                     // The overlay above doesn't pass apkg's ioctls through
-                    // (apkg-ctl provides, ls…): the bare tree is also here,
-                    // where the recipes' apkg_ctl falls back to, as build.sh
-                    // binds it.
-                    .mount(APKG_HOST_MAIN, move || host_az.pkg_fs());
+                    // (apkg-ctl provides, ls…): the bare tree is also at
+                    // /pkg/.main-ro, Azusa's read-only fallback.
+                    .mount(PKG_MAIN_RO, move || bare.pkg_fs());
             }
             Root::Unsigned { cpu, .. } => {
                 b = b
@@ -682,9 +679,11 @@ fn display_cmd(argv: &[String]) -> String {
 
 /// `fs` with the directories nixvm's synthetic filesystems are mounted on
 /// (as `nixvm::azusa::Root` makes them), so `makeroot.sh` leaves them alone.
-/// Where the package tree is mounted again on its own, without the build's
-/// overlay: apkg's ioctls are answered there (`apkg-ctl -base /.apkg-host`).
-const APKG_HOST_MAIN: &str = "/.apkg-host/main";
+/// The package tree on its own, without the build's overlay, where apkg's
+/// ioctls are answered: Azusa's read-only fallback for `/pkg/main`.
+const PKG_MAIN_RO: &str = "/pkg/.main-ro";
+/// [`PKG_MAIN_RO`] in the root filesystem, where it is mounted.
+const PKG_MAIN_RO_DIR: &str = "pkg/.main-ro";
 
 pub(crate) fn with_mount_points(mut fs: Box<dyn MountFs>) -> Box<dyn MountFs> {
     for dir in ["dev", "proc", "sys", "tmp", "pkg", "pkg/main"] {

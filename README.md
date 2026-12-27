@@ -151,9 +151,8 @@ Unsigned packages also answer apkg's queries as the repository's do: the
 paths they provide (`apkg-ctl provides lib64/libz.so.1`, `apkg-ctl ls`) list
 them, and their newest version is the current one. In the sandbox,
 `/pkg/main` is the package tree overlaid with the build's own output, which
-doesn't pass these queries on: the bare tree is also mounted at
-`/.apkg-host/main`, as the recipes' `build.sh` binds it, and their `apkg_ctl`
-helper falls back to it (`apkg-ctl -base /.apkg-host`).
+doesn't pass these queries on: the bare tree is also mounted read-only at
+`/pkg/.main-ro`, Azusa's fallback for them.
 
 ## Recipe Repository
 
