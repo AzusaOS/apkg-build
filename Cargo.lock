@@ -362,9 +362,9 @@ checksum = "e7244eafd1e09e7c4e33043881997aa6ab6dffff3ed2cee3395a278980481d6e"
 
 [[package]]
 name = "nixvm"
-version = "0.0.19"
+version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3c94cfaec4108d4d067f2a2bea38513341603a54cc8447e2a6ac23b36a055a45"
+checksum = "f16a647d596e5a3b40a97c1371df2c660ba62b297168f321b93f49e8fae3bdd9"
 dependencies = [
  "apkg",
  "compcol",
