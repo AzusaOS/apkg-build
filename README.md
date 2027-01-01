@@ -136,6 +136,17 @@ metadata, deferred source scripts, imports, options, outputs and patches.
 Checks continue after individual failures and return status 1 if any failed.
 The Rust API exposes the same rows through `inspect::check_many`.
 
+`plan --json PACKAGE` produces one object with the selected inputs, initial
+`variables`, filtered `instructions`, ordered engine `steps` and `finalization`.
+Each step has a `phase` and `kind`. Run steps carry a working directory
+`dir` and an `argv` array that preserves argument boundaries. Hook steps
+carry `scripts`. For `auto` and raw scripts, the engine steps are empty.
+This is also available as `inspect::preview`.
+
+```bash
+apkg-build plan --json sys-libs/zlib | jq '.steps[] | select(.kind == "run") | .argv'
+```
+
 Invalid arguments exit with status 2. A failed command exits with status 1.
 Bulk conversion reports failures even when other packages succeed. `outdated`
 reports unknown upstream versions separately and fails on query errors.

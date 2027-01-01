@@ -755,3 +755,54 @@ import = ["tool:$PV"]
     f.run(&["check", "pkg", "--all-versions", "-V", "1"], 2);
     f.run(&["check", "pkg", "--targets", "arm", "--arch", "arm64"], 2);
 }
+
+#[test]
+fn structured_plan_retains_arguments_paths_hooks_and_deferred_steps() {
+    let f = Fixture::new();
+    f.write(
+        "build.toml",
+        r#"
+[versions]
+list = ["1.10"]
+[[build]]
+version = "*"
+engine = "make"
+env = ["DEP=16"]
+import = ["sys-devel/lld:$DEP"]
+arguments = ["NAME=two words", "VERSION=$PV"]
+compile_pre = "echo compiling"
+archive_load = true
+post_load = "echo inspecting"
+"#,
+    );
+    let plan =
+        |args: &[&str]| serde_json::from_str::<serde_json::Value>(&f.run(args, 0).0).unwrap();
+    let row = plan(&["plan", "--json", "pkg", "--arch", "amd64", "-j3"]);
+    assert_eq!(row["target"], "linux.amd64");
+    assert_eq!(row["variables"]["DEP"], "16");
+    assert_eq!(row["imports"][0], "sys-devel/lld:16");
+    assert_eq!(row["steps"][0]["kind"], "hooks");
+    assert_eq!(row["steps"][0]["scripts"][0], "echo compiling");
+    assert_eq!(row["steps"][1]["dir"], row["variables"]["WORKDIR"]);
+    assert_eq!(
+        row["steps"][1]["argv"],
+        serde_json::json!(["make", "-j3", "NAME=two words", "VERSION=1.10"])
+    );
+    assert_eq!(
+        row["finalization"],
+        serde_json::json!([
+            "fixelf",
+            "organize",
+            "archive",
+            "load_archive",
+            "post_load",
+            "archive"
+        ])
+    );
+    f.write("pkg-2.sh", "exit 1");
+    let script = plan(&["plan", "--script", "--json", "pkg"]);
+    assert_eq!(script["engine"], "script");
+    assert!(script["instructions"].is_null());
+    assert_eq!(script["steps"], serde_json::json!([]));
+    assert!(!f.0.join("cache").exists());
+}

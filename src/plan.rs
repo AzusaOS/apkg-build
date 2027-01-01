@@ -14,7 +14,8 @@ pub const ENGINES: &[&str] = &[
 
 /// Command arguments are expanded after the preceding hooks have run.
 /// Each phase includes the hooks leading up to the next command.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Phase {
     Setup,
     Configure,
@@ -30,7 +31,8 @@ pub const PHASES: [Phase; 4] = [
 ];
 
 /// One thing a build does.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Step {
     /// Run a command in a directory.
     Run { dir: String, argv: Vec<String> },

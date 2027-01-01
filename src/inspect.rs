@@ -7,10 +7,10 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
 use crate::Settings;
-use crate::build::{Definition, Inputs, apply_env, split_source};
-use crate::plan::{Layout, PHASES, Step};
+use crate::build::{Definition, Inputs, apply_env};
+use crate::plan::{Layout, PHASES};
 use crate::recipe::{Package, Script};
-use crate::util::{expand, shell_quote};
+use crate::util::shell_quote;
 
 /// Validate the selected recipe and version using local files only.
 ///
@@ -51,46 +51,185 @@ fn root_name(settings: &Settings) -> &str {
     }
 }
 
-/// Check a recipe and return a human-readable preview of the selected build.
-/// Variable expansions use values known before the guest starts.
+/// A preview of the selected recipe. Hooks and extraction can change the
+/// variables and the eventual command arguments.
+#[derive(Debug, serde::Serialize)]
+#[non_exhaustive]
+pub struct Preview {
+    pub package: String,
+    pub version: String,
+    pub target: String,
+    pub root: String,
+    pub unsigned: Vec<std::path::PathBuf>,
+    pub bootstrap_packages: Vec<String>,
+    #[serde(flatten)]
+    pub selection: Selection,
+    /// The selected declarative rule after conditional filtering.
+    pub instructions: Option<crate::recipe::Instructions>,
+    pub variables: BTreeMap<String, String>,
+    /// Only the engine phases. Auto-detected engines and scripts are deferred.
+    pub steps: Vec<PlannedStep>,
+    pub finalization: Vec<&'static str>,
+}
+
+pub use crate::plan::{Phase, Step};
+
+/// One operation in the engine's execution order.
+#[derive(Debug, serde::Serialize)]
+#[non_exhaustive]
+pub struct PlannedStep {
+    pub phase: Phase,
+    #[serde(flatten)]
+    pub step: Step,
+}
+
+/// Resolve an inspectable plan without running the recipe. The CLI exposes
+/// this data as `plan --json`.
+///
+/// # Errors
+/// As for [`check`].
+pub fn preview(repo: &Path, name: &str, settings: &Settings) -> Result<Preview, String> {
+    let pkg = Package::find(repo, name)?;
+    let target = settings.target()?;
+    let mut steps = Vec::new();
+    let mut finalization = Vec::new();
+    let (version, selection, instructions, variables) =
+        if !settings.prefer_script && pkg.has_config() {
+            let def = Inputs::read(&pkg)?.resolve(&pkg, settings, false)?;
+            let (src, vars) = initial_variables(&def);
+            let mut current = vars.clone();
+            let i = &def.i;
+            if i.engine != "auto" {
+                for phase in PHASES {
+                    let layout = Layout {
+                        i,
+                        vars: &current,
+                        prefix: format!("/pkg/main/{}", def.vars["PKG"]),
+                        pvrf: &def.vars["PVRF"],
+                        src: &src,
+                        temp: &def.vars["T"],
+                        dist: &def.vars["D"],
+                        base: &def.base,
+                        chost: &def.vars["CHOST"],
+                        libsuffix: &def.vars["LIBSUFFIX"],
+                        ncpus: def.ncpus,
+                    };
+                    for step in layout.phase(&i.engine, phase)? {
+                        if let Step::Set { key, value } = &step {
+                            current.insert(key.clone(), value.clone());
+                        }
+                        steps.push(PlannedStep { phase, step });
+                    }
+                }
+            }
+            if i.engine == "auto" {
+                finalization.push("deferred");
+            } else if i.engine != "python" {
+                if !i.has_option("no_fixelf") {
+                    finalization.push("fixelf");
+                }
+                if !i.has_option("no_organize") {
+                    finalization.push("organize");
+                }
+            }
+            finalization.push("archive");
+            if i.archive_load && !i.post_load.is_empty() {
+                finalization.extend(["load_archive", "post_load", "archive"]);
+            }
+            (
+                def.vars["PV"].clone(),
+                Selection::from_definition(&pkg, &def),
+                Some(def.i),
+                vars.into_iter().collect(),
+            )
+        } else {
+            let script = pkg.select_script(settings.version.as_deref(), settings.prefer_script)?;
+            check_script(&script, settings)?;
+            let vars = BTreeMap::from([("SOURCE_DATE_EPOCH".into(), pkg.epoch_of(&script.path))]);
+            (
+                script.version.clone(),
+                Selection::script(&script),
+                None,
+                vars,
+            )
+        };
+    Ok(Preview {
+        package: pkg.full_name,
+        version,
+        target: target.platform,
+        root: root_name(settings).into(),
+        unsigned: settings.unsigned.clone(),
+        bootstrap_packages: settings.bootstrap_packages.clone(),
+        selection,
+        instructions,
+        variables,
+        steps,
+        finalization,
+    })
+}
+
+fn initial_variables(def: &Definition) -> (String, HashMap<String, String>) {
+    let i = &def.i;
+    let mut vars = def.vars.clone();
+    apply_env(&mut vars, &i.env);
+    let known_dir = i.source_script.is_empty()
+        && def
+            .sources
+            .iter()
+            .all(|(_, file)| file.is_some() && i.has_option("no_extract"));
+    // Extraction can change S. Display its name in commands while unknown.
+    let src = vars
+        .get("S")
+        .filter(|s| !s.is_empty())
+        .cloned()
+        .unwrap_or_else(|| {
+            if known_dir {
+                def.vars["WORKDIR"].clone()
+            } else {
+                "${S}".into()
+            }
+        });
+    vars.clone_from(&def.vars);
+    vars.insert("S".into(), src.clone());
+    apply_env(&mut vars, &i.env);
+    let dir = vars
+        .get("S")
+        .filter(|s| !s.is_empty())
+        .cloned()
+        .unwrap_or(src);
+    (dir, vars)
+}
+
+/// Check a recipe and return a human-readable build preview.
 ///
 /// # Errors
 /// As for [`check`].
 pub fn plan(repo: &Path, name: &str, settings: &Settings) -> Result<String, String> {
-    let pkg = Package::find(repo, name)?;
-    let target = settings.target()?;
+    let plan = preview(repo, name, settings)?;
     let mut lines = vec![
-        format!("Package  {}", pkg.full_name),
-        format!("Target   {}", target.platform),
-        format!("Root     {}", root_name(settings)),
+        format!("Package  {}", plan.package),
+        format!("Target   {}", plan.target),
+        format!("Root     {}", plan.root),
     ];
-    for path in &settings.unsigned {
+    for path in &plan.unsigned {
         lines.push(format!("Unsigned {}", path.display()));
     }
-    for tool in &settings.bootstrap_packages {
+    for tool in &plan.bootstrap_packages {
         lines.push(format!("Extra tool  {tool}"));
     }
-    if !settings.prefer_script && pkg.has_config() {
-        let def = Inputs::read(&pkg)?.resolve(&pkg, settings, false)?;
+    let file = plan.selection.recipe.display();
+    let Some(i) = &plan.instructions else {
+        lines.push(format!("Version  {}", plan.version));
+        lines.push(format!("Script   {file}"));
         lines.push(format!(
-            "Version  {} (rule {})",
-            def.vars["PV"], def.i.version
+            "SOURCE_DATE_EPOCH={}",
+            plan.variables["SOURCE_DATE_EPOCH"]
         ));
-        lines.push(format!("Recipe   {}", pkg.dir.join(def.file).display()));
-        describe(&def, &mut lines)?;
-    } else {
-        let script = pkg.select_script(settings.version.as_deref(), settings.prefer_script)?;
-        check_script(&script, settings)?;
-        lines.push(format!("Version  {}", script.version));
-        lines.push(format!("Script   {}", script.path.display()));
-        lines.push(format!("SOURCE_DATE_EPOCH={}", pkg.epoch_of(&script.path)));
         lines.push("The script determines sources and commands at build time.".into());
-    }
-    Ok(lines.join("\n"))
-}
-
-fn describe(def: &Definition, lines: &mut Vec<String>) -> Result<(), String> {
-    let i = &def.i;
+        return Ok(lines.join("\n"));
+    };
+    lines.push(format!("Version  {} (rule {})", plan.version, i.version));
+    lines.push(format!("Recipe   {file}"));
     lines.push(format!("Engine   {}", i.engine));
     if !i.outputs.is_empty() {
         lines.push(format!("Outputs  {}", i.outputs.join(" ")));
@@ -98,20 +237,16 @@ fn describe(def: &Definition, lines: &mut Vec<String>) -> Result<(), String> {
     if !i.options.is_empty() {
         lines.push(format!("Options  {}", i.options.join(" ")));
     }
-    let mut vars = def.vars.clone();
-    apply_env(&mut vars, &i.env);
-    let mut known_dir = i.source_script.is_empty();
-    for source in &i.source {
-        let source = expand(source, &vars);
-        known_dir &= i.has_option("no_extract") && !source.starts_with("git+");
+    for entry in &plan.selection.sources {
+        let source = &entry.source;
         let note = if source.starts_with("git+") {
             "git checkout".to_string()
         } else if source == "pypi" || source.starts_with("pypi:") {
             "PyPI source distribution".into()
         } else {
-            let (_, name) = split_source(&source);
-            match def.meta.files.get(&name) {
-                Some(f) => format!("{name}, {} bytes, {} hashes", f.size, f.hashes.len()),
+            let name = entry.file.as_deref().unwrap_or_default();
+            match entry.size {
+                Some(size) => format!("{name}, {size} bytes, {} hashes", entry.hashes.len()),
                 None => format!("{name}, no metadata"),
             }
         };
@@ -129,44 +264,12 @@ fn describe(def: &Definition, lines: &mut Vec<String>) -> Result<(), String> {
     for dep in &i.import {
         lines.push(format!("Import   {dep}"));
     }
-
-    // S normally comes from extraction. Keep its name visible in commands
-    // instead of pretending to know the layout of an unexamined archive.
-    let src = vars
-        .get("S")
-        .filter(|s| !s.is_empty())
-        .cloned()
-        .unwrap_or_else(|| {
-            if known_dir {
-                def.vars["WORKDIR"].clone()
-            } else {
-                "${S}".to_string()
-            }
-        });
-    vars.clone_from(&def.vars);
-    vars.insert("S".into(), src.clone());
-    apply_env(&mut vars, &i.env);
     lines
         .push("\nInitial variables (extraction, imports and hook exports can change these)".into());
-    for (k, value) in vars.iter().collect::<BTreeMap<_, _>>() {
+    for (k, value) in &plan.variables {
         lines.push(format!("  {k}={}", shell_quote(value)));
     }
 
-    let dir = vars
-        .get("S")
-        .filter(|s| !s.is_empty())
-        .cloned()
-        .unwrap_or(src);
-    describe_steps(def, &dir, vars, lines)
-}
-
-fn describe_steps(
-    def: &Definition,
-    src: &str,
-    mut vars: HashMap<String, String>,
-    lines: &mut Vec<String>,
-) -> Result<(), String> {
-    let i = &def.i;
     lines.push("\nBuild steps using initial values".into());
     for (field, values) in [
         ("arguments", &i.arguments),
@@ -194,65 +297,42 @@ fn describe_steps(
                 lines.push(format!("  {field}  {script}"));
             }
         }
-    } else {
-        for phase in PHASES {
-            let layout = Layout {
-                i,
-                vars: &vars,
-                prefix: format!("/pkg/main/{}", def.vars["PKG"]),
-                pvrf: &def.vars["PVRF"],
-                src,
-                temp: &def.vars["T"],
-                dist: &def.vars["D"],
-                base: &def.base,
-                chost: &def.vars["CHOST"],
-                libsuffix: &def.vars["LIBSUFFIX"],
-                ncpus: def.ncpus,
-            };
-            for step in layout.phase(&i.engine, phase)? {
-                match step {
-                    Step::Run { dir, argv } => {
-                        let cmd = argv
-                            .iter()
-                            .map(|a| shell_quote(a))
-                            .collect::<Vec<_>>()
-                            .join(" ");
-                        lines.push(format!("  [{dir}] {cmd}"));
-                    }
-                    Step::Hooks { dir, scripts } => {
-                        for script in scripts {
-                            lines.push(format!("  [{dir}] hook  {script}"));
-                        }
-                    }
-                    Step::Set { key, value } => {
-                        lines.push(format!("  set {key}={value}"));
-                        vars.insert(key, value);
-                    }
-                    Step::Write { path, .. } => lines.push(format!("  write {path}")),
-                    Step::Gnuconfig => lines.push("  Update config.sub and config.guess".into()),
+    }
+    for PlannedStep { step, .. } in plan.steps {
+        match step {
+            Step::Run { dir, argv } => {
+                let cmd = argv
+                    .iter()
+                    .map(|a| shell_quote(a))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                lines.push(format!("  [{dir}] {cmd}"));
+            }
+            Step::Hooks { dir, scripts } => {
+                for script in scripts {
+                    lines.push(format!("  [{dir}] hook  {script}"));
                 }
             }
+            Step::Set { key, value } => {
+                lines.push(format!("  set {key}={value}"));
+            }
+            Step::Write { path, .. } => lines.push(format!("  write {path}")),
+            Step::Gnuconfig => lines.push("  Update config.sub and config.guess".into()),
         }
     }
-    if i.engine == "auto" {
-        lines.push("  Finalization depends on the detected engine.".into());
-    } else if i.engine != "python" {
-        if !i.has_option("no_fixelf") {
-            lines.push("  fixelf".into());
-        }
-        if !i.has_option("no_organize") {
-            lines.push("  organize".into());
+    for step in plan.finalization {
+        match step {
+            "deferred" => lines.push("  Finalization depends on the detected engine.".into()),
+            "load_archive" => lines.push("  load archive".into()),
+            "post_load" => {
+                for hook in &i.post_load {
+                    lines.push(format!("  post_load  {hook}"));
+                }
+            }
+            step => lines.push(format!("  {step}")),
         }
     }
-    lines.push("  archive".into());
-    if i.archive_load && !i.post_load.is_empty() {
-        lines.push("  load archive".into());
-        for hook in &i.post_load {
-            lines.push(format!("  post_load  {hook}"));
-        }
-        lines.push("  archive".into());
-    }
-    Ok(())
+    Ok(lines.join("\n"))
 }
 
 #[cfg(test)]

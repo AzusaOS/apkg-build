@@ -40,6 +40,9 @@ enum Cmd {
     /// Show selected rules, variables, sources and commands without running them.
     Plan {
         package: String,
+        /// Print a structured plan with argument arrays and initial variables.
+        #[arg(long)]
+        json: bool,
         #[command(flatten)]
         opts: InspectOpts,
     },
@@ -511,8 +514,20 @@ fn run(cmd: Cmd) -> Result<i32, String> {
             }
         }
         Cmd::Check(opts) => opts.run(&repo)?,
-        Cmd::Plan { package, opts } => {
-            println!("{}", inspect::plan(&repo, &package, &opts.settings())?)
+        Cmd::Plan {
+            package,
+            opts,
+            json,
+        } => {
+            let settings = opts.settings();
+            if json {
+                let preview = inspect::preview(&repo, &package, &settings)?;
+                serde_json::to_writer_pretty(std::io::stdout().lock(), &preview)
+                    .map_err(|e| e.to_string())?;
+                println!();
+            } else {
+                println!("{}", inspect::plan(&repo, &package, &settings)?)
+            }
         }
         Cmd::RefreshHashes { package, target } => {
             apkg_build::refresh_hashes(&repo, &package, &target.settings())?;
