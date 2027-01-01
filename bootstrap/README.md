@@ -93,8 +93,10 @@ For each package the generator selects `versions.stable` when set, otherwise
 the greatest version in `versions.list`. It uses the first matching build
 rule in `build.toml` and takes the byte count and SHA-256 from `metadata.toml`
 by local filename. A rename such as `URL -> filename` is preserved. Source
-URLs can use package variables such as `$P`, `$PN` and `$PV`. Every recipe
-needs a static HTTPS source list. Architecture-dependent URLs, shell-only
+URLs can use package variables such as `$P`, `$PN` and `$PV`, including
+literal version slices. For example, `${PV:0:4}` selects `2019` from
+`20190410`. Each recipe needs a static HTTPS source list.
+Architecture-dependent URLs, shell-only
 recipes and dynamic `source_script` entries cannot be frozen.
 
 The generator validates the entire result before replacing a file atomically.

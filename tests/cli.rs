@@ -810,7 +810,7 @@ list = ["1.3", "1.2"]
 stable = "1.2"
 [[build]]
 version = "1.2"
-source = ["https://example.invalid/v${PV%.*}/${P}.tgz -> main.tgz", "https://example.invalid/fix"]
+source = ["https://example.invalid/v${PV%.*}/${P}.tgz -> main.tgz", "https://example.invalid/${PV:0:1}/${#PV}/fix"]
 script = "ordinary_build"
 [[build]]
 version = "*"
@@ -836,6 +836,7 @@ hashes.sha256 = "{hash}"
     let check = ["bootstrap", "freeze", "--manifest", file, "--check"];
     let snapshot = f.run(&freeze, 0).0;
     assert!(snapshot.contains("https://example.invalid/v1/pkg-1.2.tgz -> main.tgz"));
+    assert!(snapshot.contains("https://example.invalid/1/3/fix"));
     assert!(snapshot.contains("[[package.extra_sources]]"));
     assert!(snapshot.contains("build_without_azusa"));
     assert!(!snapshot.contains("ordinary_build"));
@@ -924,8 +925,12 @@ fn freeze_rejects_incomplete_or_dynamic_sources_before_replacing_the_file() {
         (format!("{recipe}source_script=['false']"), "source_script"),
         (recipe.replace("/src", "/$ARCH/src"), "unresolved variable"),
         (
-            recipe.replace("/src", "/${PV:0:1}/src"),
-            "unsupported variable",
+            recipe.replace("/src", "/${PV:0:limit}/src"),
+            "unsupported parameter",
+        ),
+        (
+            recipe.replace("/src", "/${#ARCH}/src"),
+            "unresolved variable",
         ),
         (recipe.replace("https:", "http:"), "HTTPS"),
         (

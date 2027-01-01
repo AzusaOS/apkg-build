@@ -4,7 +4,7 @@ use std::path::Path;
 
 use super::{Entry, Manifest, Pin, component, split_source, valid_name};
 use crate::recipe::Package;
-use crate::util::expand;
+use crate::util::{expand, validate_expansions};
 
 impl Manifest {
     /// Resolve a bootstrap template against a local recipes checkout, without
@@ -48,22 +48,18 @@ impl Entry {
         let meta = pkg.read_metadata()?;
         let vars = crate::build::version_vars(pkg, version);
         let mut pins = rule.source.iter().map(|raw| {
+            validate_expansions(raw)?;
             // Ordinary recipe expansion maps unknown variables to an empty
             // string. A frozen URL must be independent of the build environment.
             for reference in raw.split('$').skip(1) {
-                let word = reference.strip_prefix('{').unwrap_or(reference);
+                let word = reference
+                    .strip_prefix("{#")
+                    .or_else(|| reference.strip_prefix('{'))
+                    .unwrap_or(reference);
                 let name = word
                     .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
                     .next()
                     .unwrap();
-                let op = &word[name.len()..];
-                if reference.starts_with('{')
-                    && !op.starts_with(['}', '-', '+', '%', '#', '/'])
-                    && !op.starts_with(":-")
-                    && !op.starts_with(":+")
-                {
-                    return Err(format!("unsupported variable expansion in source {raw:?}"));
-                }
                 if !vars.contains_key(name) {
                     return Err(format!("unresolved variable in source {raw:?}"));
                 }
