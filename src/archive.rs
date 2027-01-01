@@ -1,0 +1,176 @@
+//! Inspect exported SquashFS packages in place, without mounting or extracting them.
+use fstool::block::{BlockDevice, FileBackend};
+use fstool::fs::{EntryKind, squashfs::Squashfs};
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+use std::collections::{HashMap, HashSet};
+use std::io::{self, Seek};
+use std::path::{Path, PathBuf};
+
+/// A package fingerprint and optionally its directory tree.
+#[derive(Debug, Serialize)]
+#[non_exhaustive]
+pub struct Report {
+    pub path: PathBuf,
+    /// Actual file length including padding.
+    pub size: u64,
+    /// Bytes used by SquashFS.
+    pub used: u64,
+    pub compression: String,
+    pub block_size: u32,
+    pub sha256: String,
+    /// True when every regular file was read and its size checked.
+    pub verified: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub entries: Option<Vec<Entry>>,
+}
+
+/// One archive path. Hard links share an inode number and digest.
+#[derive(Debug, Serialize)]
+#[non_exhaustive]
+pub struct Entry {
+    pub path: String,
+    pub kind: &'static str,
+    pub inode: u32,
+    pub mode: u16,
+    pub uid: u32,
+    pub gid: u32,
+    pub mtime: u32,
+    pub size: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    /// Only present for regular files when verification was requested.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+}
+
+pub(crate) fn open(path: &Path) -> Result<(FileBackend, Squashfs), String> {
+    let err = |e| format!("invalid SquashFS {}: {e}", path.display());
+    let mut dev = FileBackend::open_read_only(path).map_err(err)?;
+    let fs = Squashfs::open(&mut dev).map_err(err)?;
+    let size = dev.total_size();
+    if !(96..=size).contains(&fs.total_bytes()) {
+        return Err(format!(
+            "invalid SquashFS {}: expected {} bytes, found {size}",
+            path.display(),
+            fs.total_bytes()
+        ));
+    }
+    Ok((dev, fs))
+}
+
+/// Fingerprint an archive, optionally returning the complete sorted file
+/// list and/or reading every regular file. Symlinks are never followed.
+/// Verification checks readability. Compare the reported SHA-256 against
+/// a trusted digest to establish that the bytes are the intended ones.
+///
+/// # Errors
+/// The file is inaccessible, malformed or a requested read failed.
+pub fn inspect(path: &Path, list: bool, verify: bool) -> Result<Report, String> {
+    let (mut dev, fs) = open(path)?;
+    let entries = if list || verify {
+        scan(&mut dev, &fs, list, verify).map_err(|e| format!("{}: {e}", path.display()))?
+    } else {
+        fs.list_path(&mut dev, "/")
+            .map_err(|e| format!("invalid SquashFS {}: {e}", path.display()))?;
+        None
+    };
+    let err = |e| format!("{}: {e}", path.display());
+    let mut hash = Sha256::new();
+    dev.rewind().map_err(err)?;
+    let size = io::copy(&mut dev, &mut hash).map_err(err)?;
+    if size != dev.total_size() {
+        return Err(format!("{}: archive length changed", path.display()));
+    }
+    Ok(Report {
+        path: path.to_owned(),
+        size,
+        used: fs.total_bytes(),
+        block_size: fs.block_size(),
+        compression: format!("{:?}", fs.compression()).to_ascii_lowercase(),
+        sha256: hex::encode(hash.finalize()),
+        verified: verify,
+        entries,
+    })
+}
+
+fn scan(
+    dev: &mut dyn BlockDevice,
+    fs: &Squashfs,
+    list: bool,
+    verify: bool,
+) -> Result<Option<Vec<Entry>>, String> {
+    let mut pending = vec![(String::from("/"), fs.root_ref())];
+    let mut dirs = HashSet::new();
+    let mut hashes = HashMap::new();
+    let mut entries = list.then(Vec::new);
+    while let Some((path, reference)) = pending.pop() {
+        let err = |e| format!("{path}: {e}");
+        let meta = fs.inode_meta_by_ref(dev, reference).map_err(err)?;
+        let mut target = None;
+        let mut sha256 = None;
+        let kind = match meta.kind {
+            EntryKind::Dir => {
+                if !dirs.insert(reference) {
+                    return Err(format!("{path}: repeated directory inode"));
+                }
+                for entry in fs.list_by_ref(dev, reference).map_err(err)? {
+                    let child = format!("{}/{}", path.trim_end_matches('/'), entry.name);
+                    pending.push((child, entry.inode_ref));
+                }
+                "dir"
+            }
+            EntryKind::Regular => {
+                if verify {
+                    let digest = match hashes.entry(reference) {
+                        std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                        std::collections::hash_map::Entry::Vacant(e) => {
+                            let mut file = fs
+                                .open_file_read_handle_by_ref(&mut *dev, reference)
+                                .map_err(err)?;
+                            let mut hash = Sha256::new();
+                            let size = io::copy(&mut file, &mut hash)
+                                .map_err(|e| format!("{path}: {e}"))?;
+                            if size != meta.file_size {
+                                return Err(format!(
+                                    "{path}: read {size} bytes, expected {}",
+                                    meta.file_size
+                                ));
+                            }
+                            e.insert(hex::encode(hash.finalize()))
+                        }
+                    };
+                    sha256 = list.then(|| digest.clone());
+                }
+                "file"
+            }
+            EntryKind::Symlink => {
+                target = Some(fs.read_symlink_by_ref(dev, reference).map_err(err)?);
+                "symlink"
+            }
+            EntryKind::Fifo => "fifo",
+            EntryKind::Socket => "socket",
+            EntryKind::Block => "block",
+            EntryKind::Char => "char",
+            _ => "unknown",
+        };
+        if let Some(entries) = &mut entries {
+            entries.push(Entry {
+                path,
+                kind,
+                inode: meta.inode_number,
+                mode: meta.mode & 0o7777,
+                uid: meta.uid,
+                gid: meta.gid,
+                mtime: meta.mtime,
+                size: meta.file_size,
+                target,
+                sha256,
+            });
+        }
+    }
+    if let Some(entries) = &mut entries {
+        entries.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+    }
+    Ok(entries)
+}

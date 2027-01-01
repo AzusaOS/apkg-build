@@ -82,6 +82,19 @@ impl Fixture {
 }
 
 #[test]
+fn local_archive_inspection_reports_missing_and_invalid_inputs() {
+    let f = Fixture::new();
+    let dir = f.0.to_str().unwrap();
+    let args = ["archive", dir, "--list", "--verify", "--json"];
+    assert!(f.run(&args, 1).1.contains("no .squashfs files"));
+    fs::write(f.0.join("invalid.squashfs"), "invalid").unwrap();
+    let (out, err) = f.run(&args, 1);
+    assert!(err.contains("invalid.squashfs"), "{err}");
+    assert!(out.is_empty());
+    assert!(!f.0.join("recipes").exists());
+}
+
+#[test]
 fn closed_pipes_do_not_panic_or_mask_other_output_errors() {
     let f = Fixture::new();
     f.write(

@@ -6,27 +6,12 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use fstool::block::FileBackend;
-use fstool::fs::squashfs::Squashfs;
-
 use crate::image::Image;
 use crate::{Settings, info};
 
 pub(crate) fn check_archive(path: &Path) -> Result<(), String> {
     let err = |e| format!("invalid SquashFS {}: {e}", path.display());
-    let mut dev = FileBackend::open_read_only(path).map_err(err)?;
-    let fs = Squashfs::open(&mut dev).map_err(err)?;
-    let size = path
-        .metadata()
-        .map_err(|e| format!("{}: {e}", path.display()))?
-        .len();
-    if !(96..=size).contains(&fs.total_bytes()) {
-        return Err(format!(
-            "invalid SquashFS {}: expected {} bytes, found {size}",
-            path.display(),
-            fs.total_bytes()
-        ));
-    }
+    let (mut dev, fs) = crate::archive::open(path)?;
     // Opening reads just the superblock. Exercise the directory tables too.
     fs.list_path(&mut dev, "/").map_err(err)?;
     Ok(())

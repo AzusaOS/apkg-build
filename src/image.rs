@@ -1075,6 +1075,28 @@ mod tests {
         img.mount("/tree").link("bin/tool", "other").unwrap();
         img.squash("/tree", "/out.sqfs", 1710000000).unwrap();
         img.copy_out("/out.sqfs", &out).unwrap();
+        {
+            use sha2::{Digest, Sha256};
+            let summary = crate::archive::inspect(&out, false, false).unwrap();
+            assert!(summary.entries.is_none() && !summary.verified);
+            let report = crate::archive::inspect(&out, true, true).unwrap();
+            assert_eq!(
+                report.sha256,
+                hex::encode(Sha256::digest(std::fs::read(&out).unwrap()))
+            );
+            assert_eq!(summary.sha256, report.sha256);
+            let entries = report.entries.unwrap();
+            assert_eq!(
+                entries.iter().map(|e| e.path.as_str()).collect::<Vec<_>>(),
+                ["/", "/bin", "/bin/link", "/bin/tool", "/empty", "/other"]
+            );
+            assert_eq!(entries[2].target.as_deref(), Some("tool"));
+            assert_eq!(entries[3].mode, 0o755);
+            assert_eq!(entries[3].sha256, Some(hex::encode(Sha256::digest(&data))));
+            assert_eq!(entries[3].inode, entries[5].inode);
+            assert_eq!(entries[3].sha256, entries[5].sha256);
+            assert_eq!(entries[4].size, 0);
+        }
         let mut mount = FsToolMount::open_squashfs(&out).unwrap();
         let mut bytes = vec![0; data.len()];
         for file in ["bin/tool", "other"] {
@@ -1094,6 +1116,17 @@ mod tests {
         assert_eq!(mount.readlink("bin/link").unwrap(), "tool");
         assert_eq!(mount.stat("empty").unwrap().size, 0);
         drop(mount);
+        // The first compressed data block follows the 96-byte superblock.
+        // A readable directory tree alone does not establish that files open.
+        let mut bytes = std::fs::read(&out).unwrap();
+        bytes[96..100].fill(0);
+        std::fs::write(&out, bytes).unwrap();
+        crate::archive::inspect(&out, true, false).unwrap();
+        let error = crate::archive::inspect(&out, false, true).unwrap_err();
+        assert!(
+            error.contains("/bin/tool:") || error.contains("/other:"),
+            "{error}"
+        );
         drop(img);
         std::fs::remove_file(out).unwrap();
         std::fs::remove_file(path).unwrap();

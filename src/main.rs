@@ -21,6 +21,8 @@ enum Cmd {
     Update,
     /// Build an independent base system from source in three stages.
     Bootstrap(BootstrapOpts),
+    /// Inspect SquashFS files or a package directory without a VM or checkout.
+    Archive(ArchiveOpts),
     /// Build a package by category/name or unambiguous name.
     Build {
         package: String,
@@ -205,6 +207,86 @@ struct BootstrapOpts {
     /// Keep each build's disk after it finishes.
     #[arg(long)]
     keep: bool,
+}
+
+#[derive(Args)]
+struct ArchiveOpts {
+    /// One or more files or directories of .squashfs packages.
+    #[arg(required = true, value_name = "PATH")]
+    paths: Vec<PathBuf>,
+    /// Include the sorted directory tree, permissions, sizes and link targets.
+    #[arg(long, short)]
+    list: bool,
+    /// Read each regular file and check its size. With --list, include file hashes.
+    #[arg(long)]
+    verify: bool,
+    /// Print a JSON array of archive reports.
+    #[arg(long)]
+    json: bool,
+}
+
+impl ArchiveOpts {
+    fn run(self) -> Result<i32, String> {
+        let mut paths = Vec::new();
+        for path in self.paths {
+            if path.is_dir() {
+                let err = |e| format!("{}: {e}", path.display());
+                let start = paths.len();
+                for entry in std::fs::read_dir(&path).map_err(err)? {
+                    let file = entry.map_err(err)?.path();
+                    if file.extension().is_some_and(|ext| ext == "squashfs") {
+                        paths.push(file);
+                    }
+                }
+                if paths.len() == start {
+                    return Err(format!("{}: no .squashfs files", path.display()));
+                }
+                paths[start..].sort();
+            } else {
+                paths.push(path);
+            }
+        }
+        let mut reports = Vec::new();
+        for path in paths {
+            let report = apkg_build::archive::inspect(&path, self.list, self.verify)?;
+            if self.json {
+                reports.push(report);
+                continue;
+            }
+            stdout(|out| {
+                writeln!(
+                    out,
+                    "{}  {} bytes  {}  {}",
+                    report.sha256,
+                    report.size,
+                    report.compression,
+                    report.path.display()
+                )?;
+                if let Some(entries) = report.entries {
+                    for e in entries {
+                        write!(
+                            out,
+                            "  {:7} {:04o} {}:{} {:>10} ",
+                            e.kind, e.mode, e.uid, e.gid, e.size
+                        )?;
+                        if let Some(hash) = e.sha256 {
+                            write!(out, "{hash}  ")?;
+                        }
+                        write!(out, "{}", e.path)?;
+                        if let Some(target) = e.target {
+                            write!(out, " -> {target}")?;
+                        }
+                        writeln!(out)?;
+                    }
+                }
+                Ok(())
+            })?;
+        }
+        if self.json {
+            json_stdout(&reports, false)?;
+        }
+        Ok(0)
+    }
 }
 
 impl BootstrapOpts {
@@ -567,6 +649,9 @@ fn run_conversion(repo: &Path, opts: ConvertOpts, migrate: bool) -> Result<(), S
 }
 
 fn run(cmd: Cmd) -> Result<i32, String> {
+    if let Cmd::Archive(opts) = cmd {
+        return opts.run();
+    }
     if let Cmd::Bootstrap(opts) = cmd {
         return opts.run();
     }
@@ -596,7 +681,7 @@ fn run(cmd: Cmd) -> Result<i32, String> {
     };
     let repo = repo::ensure_with_offline(local_only)?;
     match cmd {
-        Cmd::Bootstrap(_) => unreachable!(),
+        Cmd::Bootstrap(_) | Cmd::Archive(_) => unreachable!(),
         Cmd::Update => repo::update()?,
         Cmd::Build {
             package,

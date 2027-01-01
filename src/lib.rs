@@ -54,6 +54,7 @@
 
 mod util;
 
+pub mod archive;
 mod bootstrap;
 mod build;
 pub mod convert;
