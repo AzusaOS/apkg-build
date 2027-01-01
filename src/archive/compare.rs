@@ -155,7 +155,6 @@ fn check_inventory(report: &Report) -> Result<(), String> {
     if !digest(&report.sha256) || report.used < 96 || report.used > report.size {
         return Err("invalid archive digest or length".into());
     }
-    validate(entries)?;
     for e in entries {
         if !e.path.starts_with('/')
             || (e.kind == "symlink") != e.target.is_some()
@@ -178,12 +177,11 @@ fn compare_verified(
     let right = after.as_mut().and_then(|r| r.entries.take());
     let both = before.as_ref().zip(after.as_ref());
     let byte_identical = both.is_some_and(|(l, r)| l.sha256 == r.sha256);
+    for entries in [&left, &right].into_iter().flatten() {
+        validate(entries)?;
+    }
     let changes = match (left, right) {
-        (Some(left), Some(right)) => differences(&left, &right, ignore_mtime)?,
-        (Some(left), _) if byte_identical => {
-            validate(&left)?;
-            Vec::new()
-        }
+        (Some(left), Some(right)) => differences(&left, &right, ignore_mtime),
         _ => Vec::new(),
     };
     if byte_identical && !changes.is_empty() {
@@ -216,46 +214,132 @@ fn validate(entries: &[Entry]) -> Result<(), String> {
     Ok(())
 }
 
-fn differences(left: &[Entry], right: &[Entry], ignore_mtime: bool) -> Result<Vec<Change>, String> {
-    let mut paths = BTreeMap::new();
-    for (index, entries) in [left, right].into_iter().enumerate() {
-        // Sorted paths let us compare hard-link groups by their first name,
-        // without assuming inode numbers are stable between builds.
-        validate(entries)?;
-        let mut links = HashMap::new();
-        for entry in entries {
-            let path = entry.path.as_str();
-            let first = *links.entry(entry.inode).or_insert(path);
-            paths.entry(path).or_insert([None, None])[index] = Some((entry, first));
-        }
-    }
+// Sorted paths let us compare hard-link groups by their first name,
+// without assuming inode numbers are stable between builds.
+fn linked(entries: &[Entry]) -> impl Iterator<Item = (&Entry, &str)> {
+    let mut links = HashMap::with_capacity(entries.len());
+    entries.iter().map(move |entry| {
+        let first = *links.entry(entry.inode).or_insert(entry.path.as_str());
+        (entry, first)
+    })
+}
+
+fn differences(left: &[Entry], right: &[Entry], ignore_mtime: bool) -> Vec<Change> {
+    // Both verified inventories are already sorted. Merge them in one
+    // pass without allocating a second index of all paths.
+    let mut left = linked(left);
+    let mut right = linked(right);
+    let (mut l, mut r) = (left.next(), right.next());
     let mut changes = Vec::new();
-    for (path, pair) in paths {
-        let fields = match pair {
-            [None, Some(_)] => vec!["added"],
-            [Some(_), None] => vec!["removed"],
-            [Some((a, link_a)), Some((b, link_b))] => [
-                ("kind", a.kind != b.kind),
-                ("mode", a.mode != b.mode),
-                ("uid", a.uid != b.uid),
-                ("gid", a.gid != b.gid),
-                ("mtime", !ignore_mtime && a.mtime != b.mtime),
-                ("target", a.target != b.target),
-                ("hardlink", link_a != link_b),
-                ("content", a.sha256 != b.sha256),
-                ("xattrs", a.xattrs != b.xattrs),
-            ]
-            .into_iter()
-            .filter_map(|(name, changed)| changed.then_some(name))
-            .collect(),
-            [None, None] => unreachable!(),
+    while l.is_some() || r.is_some() {
+        let (entry, fields) = match (l, r) {
+            (Some((a, link_a)), Some((b, link_b))) if a.path == b.path => {
+                l = left.next();
+                r = right.next();
+                let fields = [
+                    ("kind", a.kind != b.kind),
+                    ("mode", a.mode != b.mode),
+                    ("uid", a.uid != b.uid),
+                    ("gid", a.gid != b.gid),
+                    ("mtime", !ignore_mtime && a.mtime != b.mtime),
+                    ("target", a.target != b.target),
+                    ("hardlink", link_a != link_b),
+                    ("content", a.sha256 != b.sha256),
+                    ("xattrs", a.xattrs != b.xattrs),
+                ]
+                .into_iter()
+                .filter_map(|(name, changed)| changed.then_some(name))
+                .collect();
+                (a, fields)
+            }
+            (Some((a, _)), other) if other.is_none_or(|(b, _)| a.path < b.path) => {
+                l = left.next();
+                (a, vec!["removed"])
+            }
+            (_, Some((b, _))) => {
+                r = right.next();
+                (b, vec!["added"])
+            }
+            _ => unreachable!(),
         };
         if !fields.is_empty() {
             changes.push(Change {
-                path: path.to_owned(),
+                path: entry.path.clone(),
                 fields,
             });
         }
     }
-    Ok(changes)
+    changes
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn file(path: &str, inode: u32) -> Entry {
+        Entry {
+            path: path.into(),
+            kind: "file",
+            inode,
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            mtime: 0,
+            size: 0,
+            target: None,
+            sha256: Some("0".repeat(64)),
+            xattrs: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn ordered_merge_handles_gaps_and_hardlink_leaders_on_both_sides() {
+        let a = [
+            file("/a", 1),
+            file("/c", 1),
+            file("/e", 2),
+            file("/g", 3),
+            file("/z", 4),
+        ];
+        let b = [
+            file("/b", 2),
+            file("/c", 2),
+            file("/d", 4),
+            file("/g", 5),
+            file("/i", 4),
+        ];
+        let compare = |a: &[Entry], b: &[Entry]| {
+            differences(a, b, false)
+                .into_iter()
+                .map(|c| format!("{} {}", c.path, c.fields.join(",")))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            compare(&a, &b),
+            [
+                "/a removed",
+                "/b added",
+                "/c hardlink",
+                "/d added",
+                "/e removed",
+                "/i added",
+                "/z removed",
+            ]
+        );
+        assert_eq!(
+            compare(&b, &a),
+            [
+                "/a added",
+                "/b removed",
+                "/c hardlink",
+                "/d removed",
+                "/e added",
+                "/i removed",
+                "/z added",
+            ]
+        );
+        assert!(compare(&a, &a).is_empty());
+        assert_eq!(compare(&a, &[]).len(), a.len());
+        assert_eq!(compare(&[], &b).len(), b.len());
+    }
 }
