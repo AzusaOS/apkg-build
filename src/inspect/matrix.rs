@@ -138,7 +138,11 @@ pub fn check_many(
         }
         let platform = s.target()?.platform;
         let mut s = s.clone();
-        s.jobs.get_or_insert(cpus);
+        // A cache check also uses jobs for parallel I/O. Preserve an
+        // implicit setting so it keeps the same default as a single check.
+        if !s.offline {
+            s.jobs.get_or_insert(cpus);
+        }
         matrix.push((s, platform));
     }
     let packages = if let Some(name) = name {
