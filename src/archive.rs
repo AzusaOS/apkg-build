@@ -94,6 +94,22 @@ pub fn inspect(path: &Path, list: bool, verify: bool) -> Result<Report, String> 
     })
 }
 
+/// Run [`inspect`] on a batch of files using up to `jobs` workers (1–16).
+/// Returns one result per path, including errors, in input order.
+pub fn inspect_many(
+    paths: &[PathBuf],
+    list: bool,
+    verify: bool,
+    jobs: usize,
+) -> Vec<Result<Report, String>> {
+    crate::parallel::map(
+        paths,
+        jobs,
+        |path| path.metadata().map_or(0, |m| m.len()),
+        |path| inspect(path, list, verify),
+    )
+}
+
 fn scan(
     dev: &mut dyn BlockDevice,
     fs: &Squashfs,
@@ -128,19 +144,24 @@ fn scan(
                             let mut file = fs
                                 .open_file_read_handle_by_ref(&mut *dev, reference)
                                 .map_err(err)?;
-                            let mut hash = Sha256::new();
-                            let size = io::copy(&mut file, &mut hash)
-                                .map_err(|e| format!("{path}: {e}"))?;
+                            // Always read the data, but only compute a per-file
+                            // digest when it will be included in the report.
+                            let mut hash = list.then(Sha256::new);
+                            let size = match &mut hash {
+                                Some(hash) => io::copy(&mut file, hash),
+                                None => io::copy(&mut file, &mut io::sink()),
+                            }
+                            .map_err(|e| format!("{path}: {e}"))?;
                             if size != meta.file_size {
                                 return Err(format!(
                                     "{path}: read {size} bytes, expected {}",
                                     meta.file_size
                                 ));
                             }
-                            e.insert(hex::encode(hash.finalize()))
+                            e.insert(hash.map(|hash| hex::encode(hash.finalize())))
                         }
                     };
-                    sha256 = list.then(|| digest.clone());
+                    sha256.clone_from(digest);
                 }
                 "file"
             }

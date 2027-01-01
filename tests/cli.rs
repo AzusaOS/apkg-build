@@ -91,6 +91,12 @@ fn local_archive_inspection_reports_missing_and_invalid_inputs() {
     let (out, err) = f.run(&args, 1);
     assert!(err.contains("invalid.squashfs"), "{err}");
     assert!(out.is_empty());
+    fs::write(f.0.join("a.squashfs"), "a").unwrap();
+    let (out, err) = f.run(&["archive", dir, "--verify", "-j4", "--json"], 1);
+    assert!(out.is_empty() && err.contains("a.squashfs"), "{err}");
+    for jobs in ["-j0", "-j17"] {
+        f.run(&["archive", dir, jobs], 2);
+    }
     assert!(!f.0.join("recipes").exists());
 }
 

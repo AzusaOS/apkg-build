@@ -113,5 +113,5 @@ jobs:
           target/debug/apkg-build "${args[@]}" --verify-only
           target/debug/apkg-build bootstrap --arch amd64 --manifest "$manifest" --test-root 3 \
             --unsigned "$RUNNER_TEMP/bootstrap-smoke/stage3" --disk-size 2 --jobs 2
-          target/debug/apkg-build archive "$RUNNER_TEMP/bootstrap-smoke/stage3" --verify --list --json \
+          target/debug/apkg-build archive "$RUNNER_TEMP/bootstrap-smoke/stage3" -j2 --verify --list --json \
             | jq -e 'any(.[].entries[]; .path == "/include/zlib.h" and (.sha256 | length) == 64)'

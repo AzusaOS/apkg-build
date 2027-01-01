@@ -884,7 +884,7 @@ filename order, without descending into subdirectories.
 ```bash
 apkg-build archive /tmp/apkg
 apkg-build archive --list /tmp/apkg/sys-libs.zlib.libs.1.4.linux.amd64.squashfs
-apkg-build archive --verify --list --json ./bootstrap-out/stage3 >inventory.json
+apkg-build archive --verify --list --json -j4 ./bootstrap-out/stage3 >inventory.json
 ```
 
 The summary checks the header and root and reports the archive SHA-256,
@@ -892,11 +892,14 @@ size and compression. `--list` adds the sorted paths and symlink targets.
 `--verify` reads every regular file and checks its length, reading hard
 links once. Combine both options for per-file SHA-256 digests. Compare
 the archive digest with a trusted reference to detect changes that leave
-the package readable.
+the package readable. Use `-j` to read up to 16 packages at once (default
+one). Reports stay in input order, sorted by filename within directories.
 
 `--json` emits an array. Each entry in a package's optional `entries` list
 includes an inode, numeric permission bits, uid, gid and modification time
-in Unix seconds. The Rust API is `archive::inspect(path, list, verify)`.
+in Unix seconds. Use `archive::inspect(path, list, verify)` in Rust or
+`archive::inspect_many(paths, list, verify, jobs)` to get a result for each
+file even if some fail.
 
 ## Architectures
 

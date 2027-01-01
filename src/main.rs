@@ -243,6 +243,9 @@ struct ArchiveOpts {
     /// Read each regular file and check its size. With --list, include file hashes.
     #[arg(long)]
     verify: bool,
+    /// Number of concurrent archive readers.
+    #[arg(short, long, default_value_t = 1, value_parser = clap::value_parser!(u8).range(1..=16))]
+    jobs: u8,
     /// Print a JSON array of archive reports.
     #[arg(long)]
     json: bool,
@@ -269,9 +272,15 @@ impl ArchiveOpts {
                 paths.push(path);
             }
         }
+        let jobs = usize::from(self.jobs);
+        // Bound memory for text listings. JSON is only emitted after all
+        // archives have been checked, so a failure never leaves partial JSON.
+        let batch = if self.json { paths.len().max(1) } else { jobs };
         let mut reports = Vec::new();
-        for path in paths {
-            let report = apkg_build::archive::inspect(&path, self.list, self.verify)?;
+        for report in paths.chunks(batch).flat_map(|group| {
+            apkg_build::archive::inspect_many(group, self.list, self.verify, jobs)
+        }) {
+            let report = report?;
             if self.json {
                 reports.push(report);
                 continue;

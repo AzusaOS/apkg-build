@@ -1,5 +1,4 @@
 //! Prefetch pinned archives independently while retaining manifest order.
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::{Manifest, Settings, split_source};
 use crate::recipe::{FileInfo, Package};
@@ -65,42 +64,22 @@ impl Manifest {
                 });
             }
         }
-        let workers = s.jobs.unwrap_or(1).clamp(1, 16).min(tasks.len());
+        let workers = s.jobs.unwrap_or(1).min(tasks.len());
         if workers <= 1 && !s.offline {
             return tasks.iter().map(|task| task.run(&s)).collect();
         }
-        let mut order: Vec<usize> = (0..tasks.len()).collect();
-        if workers > 1 {
-            // Overlap the largest downloads with the smaller ones.
-            order.sort_by_key(|&i| std::cmp::Reverse(tasks[i].expected.size));
-        }
-        let next = AtomicUsize::new(0);
-        let worker = || {
-            let mut done = Vec::new();
-            while let Some(&i) = order.get(next.fetch_add(1, Ordering::Relaxed)) {
-                done.push((i, tasks[i].run(&s)));
-            }
-            done
-        };
-        let mut results = std::thread::scope(|scope| {
-            // The caller also consumes work, including when a host cannot
-            // start another thread.
-            let threads: Vec<_> = (1..workers)
-                .map_while(|_| std::thread::Builder::new().spawn_scoped(scope, worker).ok())
-                .collect();
-            let mut done = worker();
-            for thread in threads {
-                done.extend(thread.join().unwrap());
-            }
-            done
-        });
-        results.sort_unstable_by_key(|(i, _)| *i);
+        let results = crate::parallel::map(
+            &tasks,
+            workers,
+            |task| task.expected.size,
+            |task| task.run(&s),
+        );
         let mut files = Vec::new();
         let mut errors = Vec::new();
-        for (i, result) in results {
+        for (task, result) in tasks.iter().zip(results) {
             match result {
                 Ok(file) => files.push(file),
-                Err(e) => errors.push(format!("{}: {e}", tasks[i].package)),
+                Err(e) => errors.push(format!("{}: {e}", task.package)),
             }
         }
         if errors.is_empty() {

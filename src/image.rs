@@ -1085,6 +1085,18 @@ mod tests {
                 hex::encode(Sha256::digest(std::fs::read(&out).unwrap()))
             );
             assert_eq!(summary.sha256, report.sha256);
+            let batch = crate::archive::inspect_many(
+                &[out.clone(), out.with_extension("missing"), out.clone()],
+                false,
+                true,
+                3,
+            );
+            assert!(batch[1].as_ref().unwrap_err().contains("missing"));
+            for index in [0, 2] {
+                let verified = batch[index].as_ref().unwrap();
+                assert!(verified.verified && verified.entries.is_none());
+                assert_eq!(verified.sha256, summary.sha256);
+            }
             let entries = report.entries.unwrap();
             assert_eq!(
                 entries.iter().map(|e| e.path.as_str()).collect::<Vec<_>>(),

@@ -65,6 +65,7 @@ mod finalize;
 mod image;
 pub mod inspect;
 mod ownmap;
+mod parallel;
 mod plan;
 mod port;
 pub mod recipe;
