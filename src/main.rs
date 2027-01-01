@@ -1,5 +1,7 @@
 //! Command line for building and maintaining AzusaOS recipes.
 
+mod watch;
+
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -224,6 +226,10 @@ struct BootstrapOpts {
     /// Show recorded package jobs in a live or stopped workspace.
     #[arg(long, group = "report", conflicts_with_all = ["resume", "verify_only", "through"])]
     status: bool,
+    /// Follow checkpoint changes until the writer stops. Poll every 5 seconds by default.
+    #[arg(long, requires = "status", num_args = 0..=1, default_missing_value = "5",
+        value_name = "SECONDS", value_parser = clap::value_parser!(u64).range(1..=3600))]
+    watch: Option<u64>,
     /// Print the plan, prepared root, status, verification or source list as JSON.
     #[arg(long, requires = "report")]
     json: bool,
@@ -519,6 +525,8 @@ impl BootstrapOpts {
                     writeln!(out, "Tools  {}", root.tools.display())
                 })?;
             }
+        } else if let Some(interval) = self.watch {
+            watch::follow(&manifest, &s.out_dir, interval, self.json)?;
         } else if self.status {
             let status = manifest.status(&s.out_dir)?;
             if self.json {

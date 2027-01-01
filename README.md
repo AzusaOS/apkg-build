@@ -385,7 +385,9 @@ Use `--through 1` or `--through 2` to stop after a stage, or `--max-builds 5`
 to pause after five new package builds. Continue an interrupted
 run with the same options and `--resume`. It verifies completed packages
 against `bootstrap.json` and restarts the first unfinished package.
-Use `bootstrap --status` (optionally `--json`) to follow jobs during a run.
+Use `bootstrap --status` for a snapshot. Add `--watch` to follow changes
+until the writer stops or `--watch 10 --json` for one JSON object per
+observed change, polling every ten seconds.
 The JSON includes package versions, build times, recipe and archive digests
 and the stages that passed the manifest's guest checks. Add `--json` to
 `--verify-only` for the same report with freshly checked archive hashes.

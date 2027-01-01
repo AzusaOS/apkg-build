@@ -49,7 +49,7 @@ impl State {
 }
 
 /// Job progress and results recorded in a trusted checkpoint.
-#[derive(Debug, Serialize)]
+#[derive(Debug, PartialEq, Eq, Serialize)]
 #[non_exhaustive]
 pub struct Status {
     pub completed_jobs: usize,
@@ -68,7 +68,7 @@ pub struct Status {
 }
 
 /// Time spent on a successful package build, excluding seed setup and stage checks.
-#[derive(Debug, Serialize)]
+#[derive(Debug, PartialEq, Eq, Serialize)]
 #[non_exhaustive]
 pub struct JobStatus {
     pub stage: u8,
@@ -84,7 +84,7 @@ pub struct JobStatus {
 }
 
 /// First job without a completed checkpoint.
-#[derive(Debug, Serialize)]
+#[derive(Debug, PartialEq, Eq, Serialize)]
 #[non_exhaustive]
 pub struct PendingJob {
     pub stage: u8,

@@ -383,6 +383,8 @@ Read progress during a build or check the files after it stops. Pass the same
 ```bash
 "$bin" bootstrap --status --out-dir ./base
 "$bin" bootstrap --status --json --out-dir ./base
+"$bin" bootstrap --status --watch --out-dir ./base
+"$bin" bootstrap --status --watch 10 --json --out-dir ./base >progress.jsonl
 "$bin" bootstrap --arch arm --verify-only --through 1 --out-dir ./base
 ```
 
@@ -391,6 +393,16 @@ holds the lock. It reports the completed and total package jobs across all
 three stages, archive count, recorded distribution image digest (if any)
 and first unfinished job. A job in progress is still unfinished. All jobs
 can be recorded before the final guest verification succeeds.
+
+Use `--status --watch` after the checkpoint appears to follow a build.
+It prints the initial snapshot, observed changes and a final snapshot when
+the workspace no longer has a writer. It exits immediately for a stopped
+workspace. The poll interval defaults to five seconds and accepts 1 to
+3600 seconds. Several saves between polls appear as one update. With
+`--json`, each line is a complete status object with an extra
+`writer_active` field from a nonblocking check of the workspace lock.
+The watcher exits successfully when the writer stops, even on a planned
+pause or build error. Check the build command's exit status for success.
 
 For a full default run, check both the job count and `guest_checks_passed`.
 This lists stages that passed the current manifest's verification script.

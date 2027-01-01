@@ -422,6 +422,10 @@ fn bootstrap_inspection_never_starts_a_run() {
     let root = f.0.join("workspace");
     f.run(&["bootstrap", "--max-builds", "0"], 2);
     f.run(&["bootstrap", "--allow-partial"], 2);
+    f.run(&["bootstrap", "--watch"], 2);
+    for interval in ["0", "3601"] {
+        f.run(&["bootstrap", "--status", "--watch", interval], 2);
+    }
     for mode in ["--status", "--verify-only", "--dry-run", "--fetch-only"] {
         f.run(&["bootstrap", mode, "--max-builds", "1"], 2);
     }
@@ -465,6 +469,58 @@ fn bootstrap_inspection_never_starts_a_run() {
             2,
         );
     }
+}
+
+#[test]
+fn bootstrap_watch_observes_the_last_save_before_the_writer_exits() {
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+
+    let f = Fixture::new();
+    let path = f.0.join("bootstrap.json");
+    fs::write(&path, r#"{"identity":"test","completed":[]}"#).unwrap();
+    let args = [
+        "bootstrap",
+        "--out-dir",
+        f.0.to_str().unwrap(),
+        "--status",
+        "--watch",
+    ];
+    let (out, _) = f.run(&args, 0);
+    assert!(out.contains("stopped  0/90 package jobs"), "{out}");
+    let writer = fs::File::open(&f.0).unwrap();
+    writer.lock().unwrap();
+    let mut child = f
+        .cli()
+        .args(args)
+        .args(["1", "--json"])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let mut next =
+        || serde_json::from_str::<serde_json::Value>(&lines.next().unwrap().unwrap()).unwrap();
+    let first = next();
+    assert_eq!(first["writer_active"], true);
+    assert_eq!(first["image_digest"], serde_json::Value::Null);
+    let tmp = f.0.join("new-state");
+    fs::write(
+        &tmp,
+        r#"{"identity":"test","completed":[],"image_digest":"pinned"}"#,
+    )
+    .unwrap();
+    fs::rename(tmp, &path).unwrap();
+    drop(writer);
+    let mut last = next();
+    if last["writer_active"] == true {
+        assert_eq!(last["image_digest"], "pinned");
+        last = next();
+    }
+    assert_eq!(last["writer_active"], false);
+    assert_eq!(last["image_digest"], "pinned");
+    assert_eq!(last["archives_verified"], false);
+    assert!(lines.next().is_none());
+    assert!(child.wait().unwrap().success());
 }
 
 #[test]
