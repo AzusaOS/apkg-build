@@ -447,7 +447,12 @@ script = '''
 # Perl 5.40 needs two locales to probe how glibc formats a mixed LC_ALL.
 # The unsigned root has only C. Provide glibc's NAME=value syntax through
 # Configure's post-probe override so locale.c can build on every pass.
-echo 'd_perl_lc_all_uses_name_value_pairs=define' > config.over
+# Configure also embeds the wall clock in config.h, Config_heavy.pl and
+# the perlbug and perlthanks tools, even with SOURCE_DATE_EPOCH set.
+cat > config.over <<'EOF'
+d_perl_lc_all_uses_name_value_pairs=define
+cf_time=$(LC_ALL=C date -u -d "@$SOURCE_DATE_EPOCH") || exit 1
+EOF
 sh Configure -des -Dprefix="$core" -Dman1dir=none -Dman3dir=none \
     -Uuseshrplib -Dlibs='-lm -ldl -lpthread -lc' -Uusequadmath -Ud_crypt
 make -j"$NPROC"
