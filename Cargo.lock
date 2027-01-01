@@ -362,9 +362,9 @@ checksum = "e7244eafd1e09e7c4e33043881997aa6ab6dffff3ed2cee3395a278980481d6e"
 
 [[package]]
 name = "nixvm"
-version = "0.1.2"
+version = "0.1.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f16a647d596e5a3b40a97c1371df2c660ba62b297168f321b93f49e8fae3bdd9"
+checksum = "9d6a2fee84603e7dd7d8f4ecb857f01c285d1551e7fe6ab0a195f9a452d2aa33"
 dependencies = [
  "apkg",
  "compcol",
@@ -438,15 +438,15 @@ checksum = "985ede7b27e96936c369ba18787c9178af0ef38d130792fc88e936242a7071c4"
 
 [[package]]
 name = "rsemu-core"
-version = "0.2.13"
+version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0c0cdf40c160e12ecbcaa465fc212649a32c74f7811932e660bf8bd978c20cc2"
+checksum = "2917c97d380c1ce68e5f6f72577c5e9d68ccbc04f9fbff18d4bf044c298f096b"
 
 [[package]]
 name = "rsemu-cpu-arm"
-version = "0.4.21"
+version = "0.4.32"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e2cef95622acbbe419b6923c544c3f181766a3d02b7fc32de998a5bce60f31b4"
+checksum = "84a9a61960bbfc4a52226d4a4673cf5a9c9e840fd2a4a93289b07d3861113af9"
 dependencies = [
  "rsemu-core",
  "rsemu-float",
@@ -456,9 +456,9 @@ dependencies = [
 
 [[package]]
 name = "rsemu-cpu-x86"
-version = "0.4.9"
+version = "0.4.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "21710a64a2933d1dceba25498ca0eabe7787e2e1f56cbb1a8b12daaee2ec8f03"
+checksum = "06e11916ab4f7006cec9203d567dc57771941a5f1588706ecd3888b71dded2c7"
 dependencies = [
  "rsemu-core",
  "rsemu-float",
@@ -468,9 +468,9 @@ dependencies = [
 
 [[package]]
 name = "rsemu-float"
-version = "0.2.4"
+version = "0.2.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a0d43d037910ae9e8d6a5beeef50ea6dc5745cd80e9dd87ba44abd3c129ac5d8"
+checksum = "a383e5c632370c1d69206a0c59e419b036a69d547b2a9a78b0bbef0c42dd55a3"
 
 [[package]]
 name = "rsemu-ir"
@@ -483,9 +483,9 @@ dependencies = [
 
 [[package]]
 name = "rsemu-jit"
-version = "0.2.6"
+version = "0.2.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "64546bc106ff1ee69db187940b63cd78c6a6e820f4bf8e2c4081035072f7b2c2"
+checksum = "e842c65fd26f9637d30f4bf6cad9e8e533848d38606e6e4a7f067ba5920dbfdc"
 dependencies = [
  "rsemu-core",
  "rsemu-ir",
