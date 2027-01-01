@@ -10,8 +10,9 @@ a software CPU elsewhere. The default root comes from signed Azusa packages
 fetched on demand. No guest kernel, container runtime or root access is
 required.
 
-> **Version note** — Build from `master` for multi-architecture bootstrap,
-> custom ports and `bootstrap freeze`. The standalone bootstrap in v0.5.0 targets amd64.
+> **Version note** — This guide follows `master`. Multi-architecture bootstrap,
+> custom ports and `bootstrap freeze` shipped in 0.6.0. Build from source for
+> features added since 0.6.3, including bulk checks, `fetch` and bootstrap status.
 
 ## Features
 
@@ -34,7 +35,7 @@ You can also point `APKG_RECIPES` at a local tree without Git. In that case
 the builder falls back to file modification times.
 
 ```bash
-v=v0.4.0  # the release to install
+v=v0.6.3  # the release to install
 curl -fL "https://github.com/AzusaOS/apkg-build/releases/download/$v/apkg-build-$v-linux-x86_64.tar.gz" | tar xz
 ./apkg-build --version
 ```
@@ -55,7 +56,7 @@ several times slower.
 Disable the default `cli` feature to use the builder without clap.
 
 ```toml
-apkg-build = { version = "0.3", default-features = false }
+apkg-build = { version = "0.6", default-features = false }
 ```
 
 ```rust
@@ -71,7 +72,9 @@ See [docs.rs](https://docs.rs/apkg-build) for the modules (recipes, the
 sandbox, conversion, Repology). On `master`, `inspect::check` and
 `inspect::plan` take the same repository, name and settings as `build_package`.
 Use `repo::ensure_with_offline(true)` when locating a checkout for an offline
-build. `Settings::offline` controls the build itself.
+build. `Settings::offline` controls the build itself. For `inspect::check`
+and `inspect::check_many`, setting it also verifies static downloads
+locally, like `check --verify-cache`.
 
 ## Releases
 
@@ -282,6 +285,15 @@ first. Run the same build with `--offline` to reuse them. The builder limits
 guest networking to loopback, skips host daemon lookups and refuses missing inputs.
 An offline shell follows the same network rules. Script downloads and Git
 checkouts that need a network connection cannot work offline.
+
+On an Azusa host, an online guest can use packages directly from the host
+daemon. This leaves the offline index cache cold. Force an online build
+through the index, then reuse the same `NIXVM_CACHE`, target and checkout.
+
+```bash
+NIXVM_HOST_PKG=0 apkg-build build --arch amd64 sys-libs/zlib
+apkg-build build --arch amd64 --offline sys-libs/zlib
+```
 
 For bootstrap, use the same image, target and list of `--bootstrap-pkg`
 values when warming the cache. A floating registry tag must previously have
@@ -873,7 +885,7 @@ cargo clippy --locked --lib --no-default-features -- -D warnings
 RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps
 ```
 
-Seven end-to-end tests start with a Debian amd64 guest. Warm its tools once online
+The end-to-end tests start with a Debian amd64 guest. Warm its tools once online
 and then run the fixtures offline. They use temporary recipes, disks and
 output directories and check the actual SquashFS contents.
 

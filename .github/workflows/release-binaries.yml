@@ -5,8 +5,8 @@ name: Release binaries
 # be run by hand to retry an upload without re-tagging.
 #
 # Assets: `apkg-build-<tag>-linux-<arch>.tar.gz` (x86_64, aarch64, i686,
-# armv7), each holding the binary, README.md and LICENSE, and `SHA256SUMS`
-# over them.
+# armv7), each holding the binary, license, guides and bootstrap inputs,
+# and `SHA256SUMS` over them.
 
 on:
   workflow_dispatch:
@@ -89,8 +89,14 @@ jobs:
 
       - name: Pack
         run: |
-          mkdir -p staging dist
+          mkdir -p staging/bootstrap staging/tests/fixtures dist
           cp target/${{ matrix.target }}/release/apkg-build README.md LICENSE staging/
+          cp bootstrap/{README.md,base.toml,init.sh} staging/bootstrap/
+          cp tests/fixtures/bootstrap-smoke.toml staging/tests/fixtures/
+          # Keep local guides usable offline and link to the matching source tag.
+          source_url="https://github.com/$GITHUB_REPOSITORY/blob/$TAG"
+          sed -i "s|](\.github/|]($source_url/.github/|g" staging/README.md
+          sed -i "s|](\.\./src/|]($source_url/src/|g" staging/bootstrap/README.md
           tar -C staging -czf "dist/apkg-build-${TAG}-linux-${{ matrix.arch }}.tar.gz" .
 
       - uses: actions/upload-artifact@v7

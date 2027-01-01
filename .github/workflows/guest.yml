@@ -60,5 +60,11 @@ jobs:
         run: |
           manifest=tests/fixtures/bootstrap-smoke.toml
           cargo run --locked --offline -- bootstrap --arch amd64 --manifest "$manifest" --fetch-only
-          cargo run --locked --offline -- bootstrap --arch amd64 --manifest "$manifest" \
-            --offline --jobs 2 --disk-size 4 --out-dir "$RUNNER_TEMP/bootstrap-smoke"
+          args=(bootstrap --arch amd64 --manifest "$manifest" --offline --jobs 2
+                --disk-size 4 --out-dir "$RUNNER_TEMP/bootstrap-smoke")
+          target/debug/apkg-build "${args[@]}" --through 1
+          target/debug/apkg-build "${args[@]}" --status --json | jq -e '.next.stage == 2'
+          target/debug/apkg-build "${args[@]}" --verify-only --through 1
+          target/debug/apkg-build "${args[@]}" --resume
+          target/debug/apkg-build "${args[@]}" --status --json | jq -e '.next == null and .completed_jobs == .total_jobs'
+          target/debug/apkg-build "${args[@]}" --verify-only
