@@ -471,6 +471,10 @@ echo "$APKG_STAGE" >"$D$core/generation"
         (2, 6, 3)
     );
     assert_eq!(status.image_digest, Some(root.manifest_digest));
+    assert_eq!(status.guest_checks_passed, Some(vec![1]));
+    assert_eq!(status.jobs.len(), 2);
+    assert_eq!(status.jobs[1].package, "fixture/probe");
+    let elapsed = status.jobs[1].elapsed_ms.unwrap();
     let pending = status.next.unwrap();
     assert_eq!(
         (pending.stage, pending.package.as_str()),
@@ -483,6 +487,29 @@ echo "$APKG_STAGE" >"$D$core/generation"
             .contains("lock")
     );
     drop(lock);
+    manifest.verify(&f.settings, 1).unwrap();
+    let failing = Manifest::parse(&text.replace("verify = '''", "verify = '''\nexit 1")).unwrap();
+    assert_eq!(
+        failing
+            .status(&f.settings.out_dir)
+            .unwrap()
+            .guest_checks_passed,
+        Some(vec![])
+    );
+    assert!(
+        failing
+            .run(&f.settings, 1, true)
+            .unwrap_err()
+            .contains("self-host check")
+    );
+    // An interrupted or failed retry must not leave a stale success marker.
+    assert_eq!(
+        manifest
+            .status(&f.settings.out_dir)
+            .unwrap()
+            .guest_checks_passed,
+        Some(vec![])
+    );
     manifest.verify(&f.settings, 1).unwrap();
     assert!(
         manifest
@@ -513,7 +540,10 @@ echo "$APKG_STAGE" >"$D$core/generation"
     );
     manifest.run(&f.settings, 3, true).unwrap();
     manifest.verify(&f.settings, 3).unwrap();
-    assert!(manifest.status(&f.settings.out_dir).unwrap().next.is_none());
+    let status = manifest.status(&f.settings.out_dir).unwrap();
+    assert!(status.next.is_none());
+    assert_eq!(status.guest_checks_passed, Some(vec![1, 2, 3]));
+    assert_eq!(status.jobs[1].elapsed_ms, Some(elapsed));
     for stage in 1..=3 {
         let path = f.settings.out_dir.join(format!(
             "stage{stage}/fixture.probe.core.1.linux.{arch}.squashfs"

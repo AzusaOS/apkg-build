@@ -1,11 +1,11 @@
 //! Read a live checkpoint, or verify a completed stage without a VM.
-use super::{Manifest, State};
+use super::{Manifest, State, digest};
 use crate::{Settings, info};
 use serde::Serialize;
 use std::fs;
 use std::path::Path;
 
-/// Recorded package jobs, independently of final guest verification.
+/// Job progress and results recorded in a trusted checkpoint.
 #[derive(Debug, Serialize)]
 #[non_exhaustive]
 pub struct Status {
@@ -14,6 +14,21 @@ pub struct Status {
     pub archives: usize,
     pub image_digest: Option<String>,
     pub next: Option<PendingJob>,
+    /// Stages that passed this manifest's guest script. Absent if it has no script.
+    pub guest_checks_passed: Option<Vec<u8>>,
+    /// Completed package jobs in build order.
+    pub jobs: Vec<JobStatus>,
+}
+
+/// Time spent on a successful package build, excluding seed setup and stage checks.
+#[derive(Debug, Serialize)]
+#[non_exhaustive]
+pub struct JobStatus {
+    pub stage: u8,
+    pub package: String,
+    /// Wall-clock time including source acquisition, packaging and output hashing.
+    /// Older checkpoints have no timing data.
+    pub elapsed_ms: Option<u64>,
 }
 
 /// First job without a completed checkpoint.
@@ -37,6 +52,25 @@ impl Manifest {
         self.check_order(&state)?;
         let completed_jobs = state.completed.len();
         let total_jobs = self.package.len() * 3;
+        let guest_checks_passed = (!self.verify.trim().is_empty()).then(|| {
+            let key = digest(&self.verify);
+            state
+                .completed
+                .chunks_exact(self.package.len())
+                .filter_map(|jobs| jobs.last())
+                .filter(|job| job.guest_check.as_ref() == Some(&key))
+                .map(|job| job.stage)
+                .collect()
+        });
+        let jobs = state
+            .completed
+            .iter()
+            .map(|job| JobStatus {
+                stage: job.stage,
+                package: job.package.clone(),
+                elapsed_ms: job.elapsed_ms,
+            })
+            .collect();
         let next = (completed_jobs < total_jobs).then(|| {
             let p = &self.package[completed_jobs % self.package.len()];
             PendingJob {
@@ -49,6 +83,8 @@ impl Manifest {
             completed_jobs,
             total_jobs,
             next,
+            guest_checks_passed,
+            jobs,
             archives: state.completed.iter().map(|p| p.files.len()).sum(),
             image_digest: state.image_digest,
         })

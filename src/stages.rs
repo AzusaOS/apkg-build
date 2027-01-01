@@ -6,12 +6,13 @@ mod freeze;
 mod preview;
 mod status;
 pub use preview::{PackagePlan, Preview, SourcePlan, StagePlan};
-pub use status::{PendingJob, Status};
+pub use status::{JobStatus, PendingJob, Status};
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -147,6 +148,12 @@ struct Completed {
     package: String,
     recipe: String,
     files: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    elapsed_ms: Option<u64>,
+    // Only the last job in a stage carries the digest of the passing script.
+    // Tying it to that job also invalidates it if the stage gets extended.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    guest_check: Option<String>,
 }
 
 fn digest(bytes: impl AsRef<[u8]>) -> String {
@@ -319,6 +326,7 @@ impl Manifest {
                     s.out_dir = dir.clone();
                     s.strict = true;
                     s.version = Some(p.version.clone());
+                    let start = Instant::now();
                     let files = self
                         .build_one(&repo, p, &s)
                         .map_err(|e| format!("stage{stage} {}: {e}", p.name))?;
@@ -336,6 +344,8 @@ impl Manifest {
                         package: p.name.clone(),
                         recipe: p.key()?,
                         files: hashes,
+                        elapsed_ms: start.elapsed().as_millis().try_into().ok(),
+                        guest_check: None,
                     });
                     state.save(&path)?;
                     files
@@ -344,7 +354,16 @@ impl Manifest {
                 index += 1;
             }
             Self::check_files(stage, &dir, &produced)?;
-            self.check_stage(settings, &repo, stage, &dir, &produced)?;
+            if !self.verify.trim().is_empty() {
+                // A retry can fail or be interrupted. Clear the old result
+                // before launching the guest, including on a partial resume.
+                if state.completed[index - 1].guest_check.take().is_some() {
+                    state.save(&path)?;
+                }
+                self.check_stage(settings, &repo, stage, &dir, &produced)?;
+                state.completed[index - 1].guest_check = Some(digest(&self.verify));
+                state.save(&path)?;
+            }
             info!(
                 "stage{stage} complete: {} unsigned packages in {}",
                 produced.len(),
@@ -496,42 +515,39 @@ impl Manifest {
         dir: &Path,
         produced: &[PathBuf],
     ) -> Result<(), String> {
-        if !self.verify.is_empty() {
-            let mut s = settings.clone();
-            s.stage = Some((stage, self.epoch));
-            s.unsigned_root = true;
-            s.bootstrap = None;
-            s.bootstrap_packages.clear();
-            s.unsigned = produced.to_vec();
-            s.offline = true;
-            s.out_dir = dir.to_owned();
-            let target = s.target()?;
-            let vm = s
-                .vm(repo, "verify")
-                .map_err(|e| format!("stage{stage} self-host check: {e}"))?;
-            let check = vm.run(
-                "/",
-                &["/bin/bash".into(), "-ec".into(), self.verify.clone()],
-                &[
-                    "PATH=/bin:/sbin".into(),
-                    "LD_LIBRARY_PATH=/lib64:/lib".into(),
-                    format!("APKG_STAGE={stage}"),
-                    format!("ARCH={}", target.name),
-                    format!("BOOTSTRAP_ABI={}", target.abi.name),
-                    format!("BOOTSTRAP_GCC_OPTIONS={}", target.gcc_options.join(" ")),
-                    format!("BITS={}", target.abi.bits),
-                    format!("CHOST={}", target.chost),
-                    format!("LIBSUFFIX={}", target.abi.libsuffix),
-                    format!("KERNEL_ARCH={}", target.abi.kernel_arch),
-                    format!("GLIBC_LOADER={}", target.abi.loader),
-                    "HOME=/root".into(),
-                ],
-                Output::Inherit,
-            );
-            vm.cleanup(s.keep);
-            check.map_err(|e| format!("stage{stage} self-host check failed: {e}"))?;
-        }
-        Ok(())
+        let mut s = settings.clone();
+        s.stage = Some((stage, self.epoch));
+        s.unsigned_root = true;
+        s.bootstrap = None;
+        s.bootstrap_packages.clear();
+        s.unsigned = produced.to_vec();
+        s.offline = true;
+        s.out_dir = dir.to_owned();
+        let target = s.target()?;
+        let vm = s
+            .vm(repo, "verify")
+            .map_err(|e| format!("stage{stage} self-host check: {e}"))?;
+        let check = vm.run(
+            "/",
+            &["/bin/bash".into(), "-ec".into(), self.verify.clone()],
+            &[
+                "PATH=/bin:/sbin".into(),
+                "LD_LIBRARY_PATH=/lib64:/lib".into(),
+                format!("APKG_STAGE={stage}"),
+                format!("ARCH={}", target.name),
+                format!("BOOTSTRAP_ABI={}", target.abi.name),
+                format!("BOOTSTRAP_GCC_OPTIONS={}", target.gcc_options.join(" ")),
+                format!("BITS={}", target.abi.bits),
+                format!("CHOST={}", target.chost),
+                format!("LIBSUFFIX={}", target.abi.libsuffix),
+                format!("KERNEL_ARCH={}", target.abi.kernel_arch),
+                format!("GLIBC_LOADER={}", target.abi.loader),
+                "HOME=/root".into(),
+            ],
+            Output::Inherit,
+        );
+        vm.cleanup(s.keep);
+        check.map_err(|e| format!("stage{stage} self-host check failed: {e}"))
     }
 
     fn build_one(&self, repo: &Path, p: &Entry, s: &Settings) -> Result<Vec<PathBuf>, String> {
@@ -718,6 +734,8 @@ mod tests {
             stage: 1,
             package: entry.name.clone(),
             recipe: entry.key().unwrap(),
+            elapsed_ms: None,
+            guest_check: None,
             files: BTreeMap::from([(
                 format!("sys-libs.zlib.core.{}.linux.amd64.squashfs", entry.version),
                 String::new(),

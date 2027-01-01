@@ -265,6 +265,25 @@ three stages, archive count, recorded distribution image digest (if any)
 and first unfinished job. A job in progress is still unfinished. All jobs
 can be recorded before the final guest verification succeeds.
 
+For a full default run, check both the job count and `guest_checks_passed`.
+This lists stages that passed the current manifest's verification script.
+A new check clears that stage's previous result before starting the guest.
+The field is `null` if the manifest has no verification script. Older
+checkpoints have no recorded passes until you rerun with `--resume`.
+Neither `--verify-only` nor `--test-root` changes a checkpoint.
+
+The JSON `jobs` array includes each successful job's wall-clock time in
+milliseconds. This covers source acquisition through output hashing,
+excluding distribution setup, failed attempts and guest verification.
+Jobs from older checkpoints have `null` timings. With `jq` installed,
+check completion and find the slowest five recorded builds as follows.
+
+```bash
+"$bin" bootstrap --status --json --out-dir ./base >progress.json
+jq -e '.completed_jobs == .total_jobs and .guest_checks_passed == [1,2,3]' progress.json
+jq '[.jobs[] | select(.elapsed_ms != null)] | sort_by(.elapsed_ms) | reverse[:5]' progress.json
+```
+
 `--verify-only` requires a stopped workspace and the original target and
 seed options, including any unsigned seed files. It checks the recorded
 build identity, recipe order, completed jobs and archive names and digests

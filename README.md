@@ -355,6 +355,8 @@ Use `--through 1` or `--through 2` to stop early. Continue an interrupted
 run with the same options and `--resume`. It verifies completed packages
 against `bootstrap.json` and restarts the first unfinished package.
 Use `bootstrap --status` (optionally `--json`) to follow jobs during a run.
+The JSON includes package build times and records which stages passed
+the manifest's guest checks.
 After the writer stops, `bootstrap --verify-only` checks the recorded
 inputs and archive hashes offline. See the [checkpoint guide](bootstrap/README.md#stopping-and-continuing)
 for how this differs from guest verification.

@@ -394,6 +394,14 @@ impl BootstrapOpts {
                     if let Some(image) = status.image_digest {
                         writeln!(out, "Stage 1 image: {image}")?;
                     }
+                    if let Some(stages) = status.guest_checks_passed {
+                        if stages.is_empty() {
+                            writeln!(out, "No passing guest checks recorded for this script")?;
+                        }
+                        for stage in stages {
+                            writeln!(out, "Stage {stage} guest verification passed")?;
+                        }
+                    }
                     if let Some(next) = status.next {
                         writeln!(
                             out,
