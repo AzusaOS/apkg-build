@@ -134,6 +134,55 @@ fn closed_pipes_do_not_panic_or_mask_other_output_errors() {
 }
 
 #[test]
+fn offline_preparation_needs_only_the_seed_cache() {
+    let f = Fixture::new();
+    let args = [
+        "bootstrap",
+        "--arch",
+        "amd64",
+        "--prepare-only",
+        "--offline",
+        "--json",
+        "--bootstrap-pkg",
+        "jq",
+    ];
+    let (out, err) = f.run(&args, 1);
+    assert!(out.is_empty() && err.contains("--offline"), "{err}");
+    for mode in [
+        "--dry-run",
+        "--status",
+        "--verify-only",
+        "--resume",
+        "--fetch-only",
+    ] {
+        f.run(&["bootstrap", "--prepare-only", mode], 2);
+    }
+    f.run(
+        &[
+            "bootstrap",
+            "--prepare-only",
+            "--unsigned-root",
+            "--unsigned",
+            "seed",
+        ],
+        2,
+    );
+    f.run(
+        &[
+            "bootstrap",
+            "--bootstrap-pkg",
+            "jq",
+            "--unsigned-root",
+            "--unsigned",
+            "seed",
+        ],
+        2,
+    );
+    assert!(!f.0.join("recipes").exists());
+    assert!(!f.0.join("disks").exists());
+}
+
+#[test]
 fn bootstrap_inspection_never_starts_a_run() {
     let f = Fixture::new();
     let root = f.0.join("workspace");

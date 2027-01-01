@@ -455,6 +455,9 @@ echo "$APKG_STAGE" >"$D$core/generation"
 '''
 "#;
     let manifest = Manifest::parse(text).unwrap();
+    let root = f.settings.prepare_bootstrap().unwrap();
+    assert!(root.root.is_file() && root.tools.is_file());
+    assert_eq!(root.target.name, arch);
     manifest.run(&f.settings, 1, false).unwrap();
     let recipes = f.settings.out_dir.join(".recipes");
     let preview = apkg_build::inspect::preview(&recipes, "fixture/probe", &f.settings).unwrap();
@@ -467,7 +470,7 @@ echo "$APKG_STAGE" >"$D$core/generation"
         (status.completed_jobs, status.total_jobs, status.archives),
         (2, 6, 3)
     );
-    assert!(status.image_digest.is_some());
+    assert_eq!(status.image_digest, Some(root.manifest_digest));
     let pending = status.next.unwrap();
     assert_eq!(
         (pending.stage, pending.package.as_str()),

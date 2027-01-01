@@ -308,6 +308,18 @@ For bootstrap, use the same image, target and list of `--bootstrap-pkg`
 values when warming the cache. A floating registry tag must previously have
 been resolved online. Prefer a digest when repeatability matters.
 
+```bash
+apkg-build bootstrap --prepare-only --arch amd64 --bootstrap-pkg jq
+apkg-build bootstrap --prepare-only --arch amd64 --bootstrap-pkg jq --offline --json
+apkg-build build --bootstrap --arch amd64 --bootstrap-pkg jq --offline sys-libs/zlib
+```
+
+`--prepare-only` prepares the distribution and tools without a recipes
+checkout. Use `--image` for the equivalent of `build --bootstrap=IMAGE`.
+Fetch recipe sources separately. The offline command checks both cached
+layers and reports the platform image digest and local paths. The Rust
+equivalent is `Settings::prepare_bootstrap()`.
+
 ## Three-stage bootstrap
 
 The experimental `bootstrap` command builds a base system without an Azusa
@@ -932,9 +944,7 @@ and then run the fixtures offline. They use temporary recipes, disks and
 output directories and check the actual SquashFS contents.
 
 ```bash
-recipes=$(mktemp -d)
-APKG_RECIPES="$recipes" cargo run --locked -- shell --bootstrap=debian --arch amd64 --disk-size 1 </dev/null
-rmdir "$recipes"
+cargo run --locked -- bootstrap --arch amd64 --prepare-only
 cargo test --locked --offline --test guest -- --ignored --test-threads=1
 ```
 

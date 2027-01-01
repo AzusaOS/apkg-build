@@ -15,10 +15,9 @@
 //! [`SHIM`]).
 
 use std::collections::BTreeMap;
-use std::io::Write as _;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 use nixvm::Arch;
 use nixvm::image::{Connector, NetStream, PullOptions, pull_image_platform};
@@ -115,6 +114,51 @@ pub fn image_ref(name: &str) -> String {
         "" | "debian" => DEBIAN.to_string(),
         "alpine" => nixvm::image::ALPINE.to_string(),
         other => other.to_string(),
+    }
+}
+
+/// Verified locations of a distribution seed and its installed tools.
+#[derive(Debug, serde::Serialize)]
+#[non_exhaustive]
+pub struct PreparedRoot {
+    pub target: crate::TargetInfo,
+    pub image: String,
+    pub manifest_digest: String,
+    pub root: PathBuf,
+    pub tools: PathBuf,
+    pub extra_packages: Vec<String>,
+}
+
+impl crate::Settings {
+    /// Prepare the distribution image and tool layer used by a bootstrap
+    /// build. Defaults to the pinned Debian image. Offline mode opens both
+    /// cached layers without starting an installation or contacting a registry.
+    ///
+    /// # Errors
+    /// Invalid target, unsigned root, failed install or unavailable layers.
+    pub fn prepare_bootstrap(&self) -> Result<PreparedRoot, String> {
+        if self.unsigned_root {
+            return Err("unsigned roots do not use a distribution seed".into());
+        }
+        let target = self.target_info()?;
+        let image = image_ref(self.bootstrap.as_deref().unwrap_or("debian"));
+        let root = prepare_with_offline(
+            &image,
+            target.abi,
+            &self.bootstrap_packages,
+            &self.cache_dir,
+            self.offline,
+        )?;
+        crate::export::check_archive(&root.lower)?;
+        Image::open_read_only(&root.tools).map_err(|e| format!("{}: {e}", root.tools.display()))?;
+        Ok(PreparedRoot {
+            target,
+            image,
+            manifest_digest: root.manifest_digest,
+            root: root.lower,
+            tools: root.tools,
+            extra_packages: self.bootstrap_packages.clone(),
+        })
     }
 }
 
@@ -222,25 +266,51 @@ pub fn prepare_with_offline(
     }
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
 
-    info!("Installing the build tools in the bootstrap root (once)...");
-    static NEXT: AtomicUsize = AtomicUsize::new(0);
-    let n = NEXT.fetch_add(1, Ordering::Relaxed);
-    let tmp = root
-        .tools
-        .with_extension(format!("tmp{}-{n}", std::process::id()));
-    let install = || {
+    install_once(&root.tools, |tmp| {
+        info!("Installing the build tools in the bootstrap root (once)...");
         let err = |e| format!("{}: {e}", tmp.display());
-        let layer = Image::create(&tmp, 32 << 30).map_err(err)?;
+        let layer = Image::create(tmp, 32 << 30).map_err(err)?;
         run_setup(&root, &layer, &install_script(&packages))?;
-        layer.flush().map_err(err)?;
-        drop(layer);
-        std::fs::rename(&tmp, &root.tools).map_err(|e| format!("{}: {e}", root.tools.display()))
-    };
-    if let Err(e) = install() {
-        let _ = std::fs::remove_file(&tmp);
+        layer.flush().map_err(err)
+    })?;
+    Ok(root)
+}
+
+// Keep the lock inode stable for other waiters. Warm cache hits bypass
+// this path entirely and distinct tool sets can be built concurrently.
+fn install_once(
+    tools: &Path,
+    install: impl FnOnce(&Path) -> Result<(), String>,
+) -> Result<(), String> {
+    let lock_path = tools.with_extension("lock");
+    let err = |e| format!("locking {}: {e}", lock_path.display());
+    let lock = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .map_err(err)?;
+    if let Err(e) = lock.try_lock() {
+        match e {
+            fs::TryLockError::WouldBlock => {
+                info!("Waiting for another process to install {}", tools.display());
+                lock.lock().map_err(err)?;
+            }
+            fs::TryLockError::Error(e) => return Err(err(e)),
+        }
+    }
+    if tools.is_file() {
+        return Ok(());
+    }
+    let tmp = tools.with_extension("installing");
+    let _ = fs::remove_file(&tmp);
+    let result = install(&tmp)
+        .and_then(|()| fs::rename(&tmp, tools).map_err(|e| format!("{}: {e}", tools.display())));
+    if let Err(e) = result {
+        let _ = fs::remove_file(&tmp);
         return Err(format!("installing the build tools: {e}"));
     }
-    Ok(root)
+    Ok(())
 }
 
 /// The shell script installing the tools, with whichever package manager
@@ -291,11 +361,11 @@ fn run_setup(root: &DistroRoot, layer: &Image, script: &str) -> Result<(), Strin
         .env("HOME=/root")
         .cwd("/")
         .command(argv)
-        .stdout(std::io::stdout())
+        // Keep progress out of machine-readable preparation reports.
+        .stdout(std::io::stderr())
         .stderr(std::io::stderr())
         .execute()
         .map_err(|e| format!("sandbox: {e}"))?;
-    let _ = std::io::stdout().flush();
     if outcome.success() {
         Ok(())
     } else {
@@ -502,6 +572,42 @@ mod tests {
             assert_eq!(img.readlink(link).unwrap(), new);
         }
         assert!(img.is_dir(exact));
+    }
+
+    #[test]
+    fn concurrent_installation_publishes_once_and_recovers_from_failure() {
+        use std::sync::{
+            Barrier,
+            atomic::{AtomicUsize, Ordering},
+        };
+        let dir = std::env::temp_dir().join(format!("apkg-tools-test-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let tools = dir.join("tools.ext4");
+        let err = install_once(&tools, |tmp| {
+            fs::write(tmp, b"partial").unwrap();
+            Err("interrupted".into())
+        })
+        .unwrap_err();
+        assert!(err.contains("interrupted"));
+        assert!(!tools.exists() && !tools.with_extension("installing").exists());
+        let count = AtomicUsize::new(0);
+        let start = Barrier::new(6);
+        std::thread::scope(|scope| {
+            for _ in 0..6 {
+                scope.spawn(|| {
+                    start.wait();
+                    install_once(&tools, |tmp| {
+                        count.fetch_add(1, Ordering::SeqCst);
+                        fs::write(tmp, b"ready").unwrap();
+                        Ok(())
+                    })
+                    .unwrap();
+                    assert_eq!(fs::read(&tools).unwrap(), b"ready");
+                });
+            }
+        });
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

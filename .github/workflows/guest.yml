@@ -47,9 +47,11 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Warm the pinned Debian bootstrap and verify guest tools
         run: |
+          cargo run --locked --bin apkg-build -- bootstrap --arch amd64 --prepare-only --json > "$RUNNER_TEMP/seed.json"
+          target/debug/apkg-build bootstrap --arch amd64 --prepare-only --offline --json | diff -u "$RUNNER_TEMP/seed.json" -
           APKG_RECIPES=$(mktemp -d)
           export APKG_RECIPES
-          cargo run --locked --bin apkg-build -- shell --arch amd64 --bootstrap=debian --jobs 2 --disk-size 1 <<'GUEST'
+          target/debug/apkg-build shell --offline --arch amd64 --bootstrap=debian --jobs 2 --disk-size 1 <<'GUEST'
           set -e
           command -v make
           command -v mksquashfs

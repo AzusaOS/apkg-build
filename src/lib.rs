@@ -79,6 +79,7 @@ mod vm;
 
 use std::path::{Path, PathBuf};
 
+pub use bootstrap::PreparedRoot;
 use build::{BuildEnv, GUEST_RECIPES};
 pub use build::{Settings, refresh_hashes};
 pub use distfiles::{Distfile, export_distfiles, fetch_sources};

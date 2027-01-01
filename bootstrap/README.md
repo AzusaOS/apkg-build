@@ -206,8 +206,17 @@ the registry. The library API is `stages::Manifest::preview`.
   separately, run the following once from this checkout.
 
   ```bash
-  APKG_RECIPES="$PWD" "$bin" shell --arch arm --bootstrap=debian </dev/null
+  "$bin" bootstrap --arch arm --prepare-only
+  "$bin" bootstrap --arch arm --prepare-only --offline --json
   ```
+
+  `--prepare-only` works without a checkout and leaves the output workspace
+  untouched. The JSON result includes the resolved image digest, target
+  description and local paths to the distribution and tools. Supply the same
+  `--image` and any repeated `--bootstrap-pkg NAME` options for preparation,
+  builds and resumes. Extra tools are only installed for stage 1. Concurrent
+  installers sharing a cache wait for the first successful installation of
+  the same layer. Different tool sets can install independently.
 
 * Each of `stage1/`, `stage2/` and `stage3/` contains a separate generation.
   The builder mounts packages under `/pkg/main`, provides version aliases

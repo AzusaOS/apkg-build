@@ -165,6 +165,9 @@ struct BootstrapOpts {
     /// Initial distribution image for stage 1 (default Debian).
     #[arg(long)]
     image: Option<String>,
+    /// Install an extra distribution package in stage 1. Repeatable.
+    #[arg(long, value_name = "NAME", conflicts_with = "unsigned_root")]
+    bootstrap_pkg: Vec<String>,
     /// Also start stage 1 from an existing unsigned toolchain, without an image.
     #[arg(long, requires = "unsigned", conflicts_with = "image")]
     unsigned_root: bool,
@@ -189,13 +192,16 @@ struct BootstrapOpts {
     /// Fetch or verify all pinned sources without starting a VM.
     #[arg(long, group = "report")]
     fetch_only: bool,
+    /// Prepare the distribution and build tools without fetching sources or building packages.
+    #[arg(long,group="report",conflicts_with_all=["unsigned","resume","verify_only","through","distfiles"])]
+    prepare_only: bool,
     /// Copy the verified downloads to DIR, preserving existing files.
     #[arg(long, requires = "fetch_only", value_name = "DIR")]
     export_dir: Option<PathBuf>,
     /// Show recorded package jobs in a live or stopped workspace.
     #[arg(long, group = "report", conflicts_with_all = ["resume", "verify_only", "through"])]
     status: bool,
-    /// Print the plan, checkpoint status or verified source list as JSON.
+    /// Print the plan, prepared root, checkpoint status or verified source list as JSON.
     #[arg(long, requires = "report")]
     json: bool,
     /// Check completed jobs and archive hashes offline, without running guest scripts.
@@ -340,6 +346,7 @@ impl BootstrapOpts {
         let manifest = Manifest::parse(text)?;
         let mut s = self.architecture.settings();
         s.bootstrap = self.image;
+        s.bootstrap_packages = self.bootstrap_pkg;
         s.unsigned_root = self.unsigned_root;
         s.unsigned = self.unsigned;
         s.distfiles = self.distfiles;
@@ -354,7 +361,18 @@ impl BootstrapOpts {
         if let Some(gib) = self.disk_size {
             s.disk_size = gib << 30;
         }
-        if self.status {
+        if self.prepare_only {
+            let root = s.prepare_bootstrap()?;
+            if self.json {
+                json_stdout(&root, true)?;
+            } else {
+                stdout(|out| {
+                    writeln!(out, "{}  {}", root.target.platform, root.manifest_digest)?;
+                    writeln!(out, "Root   {}", root.root.display())?;
+                    writeln!(out, "Tools  {}", root.tools.display())
+                })?;
+            }
+        } else if self.status {
             let status = manifest.status(&s.out_dir)?;
             if self.json {
                 json_stdout(&status, true)?;
