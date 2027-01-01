@@ -738,8 +738,12 @@ Without a declaration, normal builds discover the set. Strict mode requires
 a nonempty list, rejects unrelated staged entries, and checks the selected
 version, operating system and architecture. Files left outside `$D/pkg/main`
 after organization cause a warning, or an error in strict mode or for a job
-permitted to be empty. With `archive_load`, the builder
-refreshes package aliases before running `post_load`.
+permitted to be empty. With `archive_load` and a `post_load` hook, the builder
+mounts the first set of compressed packages read-only and refreshes package
+aliases before running the hook. Inspect them under `/pkg/main`. Write any
+changes to `$D/pkg/main`, which is archived again after the hook. The temporary
+compressed copies are removed with the guest state. Without a `post_load`
+hook the builder only archives once.
 
 ## Architectures
 

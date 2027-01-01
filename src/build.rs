@@ -1031,8 +1031,8 @@ impl<'a> BuildEnv<'a> {
         }
         let mut out = self.archive()?;
 
-        if self.i.archive_load {
-            self.load_archive()?;
+        if self.i.archive_load && !self.i.post_load.is_empty() {
+            self.vm.register_archives(&out)?;
             let post = self.i.post_load.clone();
             self.hooks(&self.src.clone(), &post)?;
             // again, with what post_load changed

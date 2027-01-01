@@ -396,31 +396,6 @@ impl Image {
     pub fn readlink(&self, p: &str) -> io::Result<String> {
         self.lock().readlink(&norm(p))
     }
-
-    /// Copy the tree at `from` to `to` (which must not exist), within the
-    /// image: symlinks as symlinks, modes kept.
-    ///
-    /// # Errors
-    /// An I/O error.
-    pub fn copy_tree(&self, from: &str, to: &str) -> io::Result<()> {
-        let (from, to) = (norm(from), norm(to));
-        let m = self.lstat(&from).ok_or_else(|| errno(ENOENT))?;
-        match m.kind {
-            Kind::Symlink => self.symlink(&self.readlink(&from)?, &to),
-            Kind::Dir => {
-                self.lock().mkdir(&to, u32::from(m.mode))?;
-                for (name, _) in self.read_dir(&from)? {
-                    self.copy_tree(&format!("{from}/{name}"), &format!("{to}/{name}"))?;
-                }
-                Ok(())
-            }
-            Kind::File => {
-                let data = self.read(&from)?;
-                self.write(&to, &data, u32::from(m.mode))
-            }
-            Kind::Other => Ok(()),
-        }
-    }
 }
 
 /// Copy into a private file beside the destination so concurrent exports
@@ -1131,7 +1106,7 @@ mod tests {
         img.write("/a/b/x", b"data", 0o600).unwrap();
         img.write("/a/b/x", b"more data", 0o600).unwrap();
         assert_eq!(img.read("/a/b/x").unwrap(), b"more data");
-        img.copy_tree("/a", "/c").unwrap();
+        img.rename("/a", "/c").unwrap();
         assert_eq!(img.read("/c/b/x").unwrap(), b"more data");
         assert_eq!(img.lstat("/c/b/x").unwrap().mode, 0o600);
         let out = path.with_extension("out");

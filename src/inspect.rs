@@ -222,7 +222,7 @@ fn describe_steps(
         }
     }
     lines.push("  archive".into());
-    if i.archive_load {
+    if i.archive_load && !i.post_load.is_empty() {
         lines.push("  load archive".into());
         for hook in &i.post_load {
             lines.push(format!("  post_load  {hook}"));

@@ -8,7 +8,7 @@
 //! * `/pkg/main` is the signed package tree (fetched on demand and cached in
 //!   `~/.nixvm/apkg`) under a writable overlay, its changes in the image too,
 //!   as the bubblewrap sandbox of `common/env.sh` sets it up — `archive_load`
-//!   installs into it;
+//!   mounts a read-only snapshot of each built archive over it;
 //! * more of the image is mounted where the build expects it (the build
 //!   directory at `/build`, the package output at `/tmp/apkg`), and host
 //!   directories read-only or as scratch (the recipes).
@@ -90,6 +90,7 @@ pub struct Vm {
     root: Root,
     platform: &'static str,
     state: PathBuf,
+    loaded: Vec<(String, PathBuf)>,
     image: Image,
     image_mounts: Vec<ImageMount>,
     mounts: Vec<HostMount>,
@@ -356,6 +357,7 @@ impl Vm {
             root,
             platform,
             state: state.to_path_buf(),
+            loaded: Vec::new(),
             image,
             image_mounts,
             mounts,
@@ -397,20 +399,34 @@ impl Vm {
         })
     }
 
-    /// The image's directory of the guest's `/pkg/main` overlay upper.
-    pub fn pkg_main_upper(&self) -> &'static str {
-        IMAGE_PKG_MAIN
-    }
-
-    /// Make freshly loaded packages visible in preference to older mounts.
-    pub(crate) fn register_archives(&mut self, names: &[String]) -> Result<(), String> {
+    /// Mount the actual compressed packages, preserving inode identity and
+    /// metadata even as post_load modifies the separate staging tree.
+    pub(crate) fn register_archives(&mut self, archives: &[String]) -> Result<(), String> {
+        for archive in archives {
+            let file = archive.rsplit('/').next().unwrap();
+            let name = file
+                .strip_suffix(".squashfs")
+                .ok_or_else(|| format!("bad archive name {file}"))?;
+            info!("Loading {name} into /pkg/main");
+            let path = self.state.join(file);
+            self.image
+                .copy_out(archive, &path)
+                .map_err(|e| format!("loading {file}: {e}"))?;
+            crate::export::check_archive(&path)?;
+            let point = format!("{IMAGE_PKG_MAIN}/{name}");
+            self.image
+                .remove_all(&point)
+                .and_then(|()| self.image.mkdir_all(&point, 0o755))
+                .map_err(|e| format!("{point}: {e}"))?;
+            self.loaded.push((name.to_owned(), path));
+        }
         if let Root::Distro { unsigned, .. } | Root::Unsigned { unsigned, .. } = &mut self.root {
-            unsigned.retain(|(name, _)| !names.contains(name));
+            unsigned.retain(|(name, _)| !self.loaded.iter().any(|(loaded, _)| name == loaded));
         }
         crate::bootstrap::link_packages(
             &self.image,
             IMAGE_PKG_MAIN,
-            names.iter().map(String::as_str),
+            self.loaded.iter().map(|(name, _)| name.as_str()),
         )
     }
 
@@ -488,6 +504,9 @@ impl Vm {
             for (name, file) in unsigned {
                 b = b.mount(format!("{}/{name}", azusa::PKG_MAIN), squashfs_mount(file)?);
             }
+        }
+        for (name, file) in &self.loaded {
+            b = b.mount(format!("{}/{name}", azusa::PKG_MAIN), squashfs_mount(file)?);
         }
         for m in &self.image_mounts {
             let fs = self.image.mount(&m.dir);

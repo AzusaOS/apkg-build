@@ -154,6 +154,10 @@ build:
     archive_load: true
     post_load: |
       cmp /pkg/main/fixture.demo.core/report /pkg/main/fixture.demo.core.linux.amd64/report
+      test /pkg/main/fixture.demo.core/report -ef /pkg/main/fixture.demo.core/hard
+      test "$(stat -c %Y /pkg/main/fixture.demo.core/report)" = 1700000001
+      test -p /pkg/main/fixture.demo.core/pipe
+      echo changed > "$D/pkg/main/$PKG.core.$PVRF/report"
       cp /pkg/main/fixture.demo.core/report "$D/pkg/main/$PKG.core.$PVRF/post"
 "#,
     );
@@ -167,10 +171,12 @@ all:
 install:
 	mkdir -p "$(DESTDIR)/pkg/main/$(PKG).core.$(PVRF)"
 	printf '%s\n' "$$(cat compiled)" "$(RESULT)" "$(SOURCE_DATE_EPOCH)" > "$(DESTDIR)/pkg/main/$(PKG).core.$(PVRF)/report"
+	cd "$(DESTDIR)/pkg/main/$(PKG).core.$(PVRF)" && ln report hard && mkfifo pipe && touch -d @1800000000 report
 "#);
     let image = f.one("fixture/demo");
-    assert_eq!(file(&image, "report"), b"42\ninstalled\n1700000001\n");
-    assert_eq!(file(&image, "post"), file(&image, "report"));
+    assert_eq!(file(&image, "post"), b"42\ninstalled\n1700000001\n");
+    assert_eq!(file(&image, "report"), b"changed\n");
+    assert_eq!(file(&image, "hard"), file(&image, "report"));
 }
 
 #[test]
