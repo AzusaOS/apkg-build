@@ -7,9 +7,9 @@ the binary. A build needs neither Git nor an Azusa package database.
 **Verification status** — Short three-stage tests have run on all five
 built-in targets. Tests rebuilt zlib on amd64 KVM and 32-bit ARM under
 emulation. The runtime tests use small preassembled unsigned seeds.
-Cold Debian installs for ARMv7 and 386 also compiled and ran a 32-bit
-C program from the warmed cache offline. The manual guest workflow
-can repeat that check with `extra_target`.
+Cold Debian installs for ARMv6, ARMv7, ARM64 and 386 compiled and ran
+C programs from the warmed caches offline. The manual guest workflow
+can repeat the compiler and ELF loader checks with `extra_target`.
 All 30 individual stage 1 recipes have built in amd64 Debian guests.
 A set of 34 unsigned packages assembled from those builds passed the
 guest checks with its own GCC 15.2, including C and C++ compilation,

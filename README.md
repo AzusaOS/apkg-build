@@ -989,9 +989,10 @@ GitHub Actions runs the [guest suite](.github/workflows/guest.yml) weekly,
 rebuilds zlib in [three stages](bootstrap/README.md#short-integration-test)
 and checks the frozen manifest against the recipes repository.
 Use **Debian guest tests → Run workflow** to run it manually. Select
-`arm` or `386` in `extra_target` to also install a fresh 32-bit Debian
-toolchain, compare the cached seed reports, and compile and execute a
-32-bit C program offline. Emulated ARM setup can take well over an hour.
+`arm`, `armv6`, `arm64` or `386` in `extra_target` to also install a fresh
+Debian toolchain, compare the cached seed reports and compile and run a
+C program offline. The test checks the target's pointer size, ELF class
+and dynamic loader. Emulated ARM setup can take well over an hour.
 The ordinary CI jobs cover unit tests, CLI tests, documentation, Rust 1.95
 and all four static binary targets.
 
