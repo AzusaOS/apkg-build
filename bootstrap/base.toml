@@ -88,6 +88,11 @@ cd "$T"
 build_install
 test -x "$D$core/sbin/ldconfig"
 test -e "$D$libs/$libdir/$GLIBC_LOADER"
+# Keep glibc's RPC database with the other development files. The cache
+# produced for DESTDIR is temporary. The builder makes a package cache.
+mkdir -p "$D$dev/etc"
+mv "$D/etc/rpc" "$D$dev/etc/"
+rm -f "$D/etc/ld.so.cache"
 # GCC uses the development package as its sysroot.
 ln -s . "$D$dev/usr"
 ln -s "$libs/$libdir" "$D$dev/$libdir"
