@@ -14,7 +14,18 @@ getconf GNU_LIBC_VERSION
 make --version
 python3 -c 'import sys, zlib; print(sys.version, zlib.ZLIB_VERSION)'
 perl -MFile::Spec -MPOSIX -MEncode -e 'print "$^V\n"'
-printf '%s\n' '#include <zlib.h>' '#include <stdio.h>' 'int main(void) { puts(zlibVersion()); return sizeof(void *) * 8 != TARGET_BITS; }' > hello.c
+# glibc's memusage.c needs the compiler's C atomics headers. A misordered
+# include path can silently select C++ headers for C and still build zlib.
+cat > hello.c <<'EOF'
+#include <stdatomic.h>
+#include <stdio.h>
+#include <zlib.h>
+int main(void) {
+    _Atomic int bits = sizeof(void *) * 8;
+    puts(zlibVersion());
+    return atomic_load_explicit(&bits, memory_order_relaxed) != TARGET_BITS;
+}
+EOF
 cc -DTARGET_BITS="$BITS" -I/pkg/main/sys-libs.zlib.dev/include hello.c -L"/pkg/main/sys-libs.zlib.libs/lib$LIBSUFFIX" -lz -o hello
 ./hello
 printf '%s\n' '#include <iostream>' 'int main() { std::cout << "C++ OK" << std::endl; }' > hello.cc

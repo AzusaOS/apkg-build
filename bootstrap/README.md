@@ -10,10 +10,10 @@ emulation. The runtime tests use small preassembled unsigned seeds.
 Cold Debian installs for ARMv7 and 386 also compiled and ran a 32-bit
 C program from the warmed cache offline. The manual guest workflow
 can repeat that check with `extra_target`.
-On amd64 the individual stage 1 recipes other than GCC have built in
-Debian guests. The assembled tools passed the guest verification script
-with a Debian GCC fixture, including C and C++ compilation, Python and
-Perl module imports and SquashFS creation.
+All 30 individual stage 1 recipes have built in amd64 Debian guests.
+A set of 34 unsigned packages assembled from those builds passed the
+guest checks with its own GCC 15.2, including C and C++ compilation,
+Python and Perl module imports and SquashFS creation.
 The complete 30-package GCC and glibc profile
 is experimental and has yet to finish all three passes in testing.
 
@@ -308,8 +308,11 @@ again from its sources. Unlisted SquashFS files in a completed stage are
 rejected. Keep the workspace private to the run.
 
 The default verification runs in the new generation alone, including when
-stopping early. It checks tools, compiles and executes a C program linked
-with zlib and a C++ program, and exercises patchelf and mksquashfs.
+stopping early. It checks tools, compiles and executes a C program using
+C11 atomics and zlib and a C++ program, and exercises patchelf and mksquashfs.
+If `memory_order_relaxed` is missing, check the C compiler's header
+search order with `gcc -H -E -x c -include stdatomic.h /dev/null`.
+The C++ compatibility header can hide the C header needed to rebuild glibc.
 Checkpoints identify the inputs used and the files actually produced. There
 is no requirement for byte-identical archives across generations.
 
