@@ -1265,7 +1265,7 @@ impl<'a> BuildEnv<'a> {
         let cache = sources::Cache {
             pkg: self.pkg,
             settings: self.settings,
-            refresh: false,
+            mode: sources::Mode::Normal,
         };
         let mut updates = Metadata::default();
         for entry in self.source_list()? {
@@ -1436,7 +1436,7 @@ pub fn refresh_hashes(repo: &Path, name: &str, settings: &Settings) -> Result<()
     let cache = sources::Cache {
         pkg: &pkg,
         settings,
-        refresh: true,
+        mode: sources::Mode::Refresh,
     };
     let mut updates = Metadata::default();
     for entry in entries {
@@ -1491,7 +1491,7 @@ impl sources::Cache<'_> {
         let first = name.chars().next().unwrap_or('_');
         let fallback = |f: &str| format!("https://pypi.org/packages/source/{first}/{name}/{f}");
         // known from metadata.toml: no need to ask
-        if !self.refresh
+        if self.mode != sources::Mode::Refresh
             && let Some(f) = pypi_filename(name, pv, meta)
         {
             return Ok((fallback(&f), f));

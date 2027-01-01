@@ -26,7 +26,12 @@ pub fn check(repo: &Path, name: &str, settings: &Settings) -> Result<(), String>
     let pkg = Package::find(repo, name)?;
     settings.target()?;
     if !settings.prefer_script && pkg.has_config() {
-        checked_definition(&pkg, settings, &Inputs::read(&pkg)?)?;
+        checked_definition(
+            &pkg,
+            settings,
+            &Inputs::read(&pkg)?,
+            &mut crate::distfiles::Checks::default(),
+        )?;
     } else {
         checked_script(
             &pkg.select_script(settings.version.as_deref(), settings.prefer_script)?,
@@ -40,11 +45,10 @@ fn checked_definition(
     pkg: &Package,
     settings: &Settings,
     inputs: &Inputs,
+    checks: &mut crate::distfiles::Checks,
 ) -> Result<Definition, String> {
     let def = inputs.resolve(pkg, settings, true)?;
-    if settings.offline {
-        crate::distfiles::obtain(pkg, settings, &def)?;
-    }
+    checks.verify(pkg, settings, &def)?;
     Ok(def)
 }
 
@@ -402,6 +406,58 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.root);
         }
+    }
+
+    #[test]
+    fn matrix_verifies_distinct_caches_and_platform_sources_separately() {
+        let mut f = Fixture::new("matrix-cache");
+        f.write(
+            "build.toml",
+            r#"
+[versions]
+list=["1"]
+[[build]]
+version="*"
+source=["https://example.invalid/$ARCH"]
+"#,
+        );
+        let hash = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        f.write("metadata.toml", &format!(
+            "[files.amd64]\nsize=3\nhashes.sha256='{hash}'\n[files.arm64]\nsize=3\nhashes.sha256='{hash}'"
+        ));
+        let data = f.write("distfiles/amd64", "abc");
+        f.settings.offline = true;
+        f.settings.distfiles = Some(data.parent().unwrap().into());
+        let mut arm = f.settings.clone();
+        arm.arch = "arm64".into();
+        let mut elsewhere = f.settings.clone();
+        elsewhere.distfiles = Some(f.root.join("empty"));
+        let mut legacy = elsewhere.clone();
+        legacy.cache_dir = f
+            .write("cache/distfiles/amd64", "abc")
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .into();
+        let matrix = [
+            f.settings.clone(),
+            arm,
+            elsewhere,
+            legacy,
+            f.settings.clone(),
+        ];
+        let run = || check_many(&f.root, Some("test/foo"), &matrix, false).unwrap();
+        let results = run();
+        assert_eq!(
+            results
+                .iter()
+                .map(|r| r.error.is_none())
+                .collect::<Vec<_>>(),
+            [true, false, false, true, true]
+        );
+        fs::write(&data, "xyz").unwrap();
+        assert!(run()[0].error.as_ref().unwrap().contains("sha256 mismatch"));
     }
 
     #[test]

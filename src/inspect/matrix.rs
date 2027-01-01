@@ -168,12 +168,15 @@ pub fn check_many(
                 Err(_) => vec![first.version.clone()],
             };
             for version in versions {
+                let mut checks = crate::distfiles::Checks::default();
                 for (settings, target) in &mut matrix {
                     settings.version.clone_from(&version);
                     let selection = inputs
                         .as_ref()
                         .map_err(Clone::clone)
-                        .and_then(|data| super::checked_definition(&pkg, settings, data))
+                        .and_then(|data| {
+                            super::checked_definition(&pkg, settings, data, &mut checks)
+                        })
                         .map(|def| Selection::from_definition(&pkg, &def));
                     record(settings, target, version.clone(), selection);
                 }

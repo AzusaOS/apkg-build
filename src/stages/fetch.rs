@@ -22,7 +22,7 @@ impl Download {
         let file = sources::Cache {
             pkg: &pkg,
             settings,
-            refresh: false,
+            mode: sources::Mode::Normal,
         }
         .obtain(&self.url, &self.name, Some(&self.expected))?;
         Ok(Distfile {

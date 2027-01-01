@@ -112,13 +112,55 @@ pub fn fetch_sources(
         ));
     }
     let def = Inputs::read(&pkg)?.resolve(&pkg, settings, true)?;
-    obtain(&pkg, settings, &def)
+    obtain(&pkg, settings, &def, sources::Mode::Normal)
 }
 
-pub(crate) fn obtain(
+#[derive(Eq, Hash, PartialEq)]
+struct CheckKey {
+    cache: PathBuf,
+    distfiles: Option<PathBuf>,
+    strict: bool,
+    upload_sources: bool,
+    sources: Vec<(String, Option<String>)>,
+}
+
+/// Reuse a local check only for the same package, version and parsed
+/// metadata. The expanded URLs and local filenames include PyPI selection.
+#[derive(Default)]
+pub(crate) struct Checks(std::collections::HashMap<CheckKey, Result<(), String>>);
+
+impl Checks {
+    pub(crate) fn verify(
+        &mut self,
+        pkg: &Package,
+        settings: &Settings,
+        def: &Definition,
+    ) -> Result<(), String> {
+        if !settings.offline {
+            return Ok(());
+        }
+        if !def.i.source_script.is_empty() {
+            return obtain(pkg, settings, def, sources::Mode::Check).map(drop);
+        }
+        let key = CheckKey {
+            cache: settings.cache_dir.clone(),
+            distfiles: settings.distfiles.clone(),
+            strict: settings.strict,
+            upload_sources: settings.upload_sources,
+            sources: def.sources.clone(),
+        };
+        self.0
+            .entry(key)
+            .or_insert_with(|| obtain(pkg, settings, def, sources::Mode::Check).map(drop))
+            .clone()
+    }
+}
+
+fn obtain(
     pkg: &Package,
     settings: &Settings,
     def: &Definition,
+    mode: sources::Mode,
 ) -> Result<Vec<Distfile>, String> {
     if !def.i.source_script.is_empty() {
         return Err("source_script needs a guest, cannot determine every download locally".into());
@@ -129,7 +171,7 @@ pub(crate) fn obtain(
     let cache = Cache {
         pkg,
         settings,
-        refresh: false,
+        mode,
     };
     let mut updates = Metadata::default();
     let mut files = Vec::with_capacity(def.sources.len());

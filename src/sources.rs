@@ -80,11 +80,20 @@ pub(crate) fn verify(
     Ok(record)
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(crate) enum Mode {
+    /// Record all supported hashes on non-strict builds and fetches.
+    Normal,
+    /// Verify recorded digests and the cache key without populating metadata.
+    Check,
+    /// Request the upstream URL, bypassing the cache and mirrors.
+    Refresh,
+}
+
 pub(crate) struct Cache<'a> {
     pub pkg: &'a Package,
     pub settings: &'a Settings,
-    /// Explicit refresh always requests the upstream URL, never a mirror.
-    pub refresh: bool,
+    pub mode: Mode,
 }
 
 fn upload_aws(path: &Path, target: &str) -> Result<(), String> {
@@ -137,7 +146,7 @@ impl Cache<'_> {
         download: impl FnMut(&str, &mut fs::File) -> Result<(), String>,
         upload: impl FnOnce(&Path, &str) -> Result<(), String>,
     ) -> Result<Source, String> {
-        if !self.settings.upload_sources || self.refresh {
+        if !self.settings.upload_sources || self.mode == Mode::Refresh {
             return self.acquire(url, name, known, download, |_| Ok(()));
         }
         if self.settings.offline {
@@ -187,8 +196,8 @@ impl Cache<'_> {
         let mut failures = Vec::new();
         // Strict mode never writes metadata. Verify every recorded digest,
         // but don't compute additional hashes that would just be discarded.
-        let populate = !self.settings.strict;
-        if !self.refresh {
+        let populate = !self.settings.strict && self.mode != Mode::Check;
+        if self.mode != Mode::Refresh {
             if let Some(dir) = &self.settings.distfiles {
                 let path = dir.join(name);
                 if path.is_file() {
@@ -240,7 +249,7 @@ impl Cache<'_> {
             self.pkg.full_name,
             name.replace('+', "%2B")
         );
-        let urls = if self.refresh || self.settings.stage.is_some() {
+        let urls = if self.mode == Mode::Refresh || self.settings.stage.is_some() {
             vec![url.to_string()]
         } else {
             let mut urls = vec![mirror, url.to_string()];
@@ -254,7 +263,11 @@ impl Cache<'_> {
                 verify(
                     &pending.0,
                     name,
-                    if self.refresh { None } else { known },
+                    if self.mode == Mode::Refresh {
+                        None
+                    } else {
+                        known
+                    },
                     populate,
                 )
             });
@@ -265,7 +278,7 @@ impl Cache<'_> {
                     continue;
                 }
             };
-            if self.refresh
+            if self.mode == Mode::Refresh
                 && let Some(old) = known
                 && old.hashes.get("sha256") == info.hashes.get("sha256")
             {
@@ -356,7 +369,7 @@ mod tests {
             Cache {
                 pkg: &self.pkg,
                 settings: &self.settings,
-                refresh: false,
+                mode: Mode::Normal,
             }
         }
     }
@@ -538,7 +551,7 @@ mod tests {
     fn refresh_uses_only_upstream_and_metadata_updates_merge() {
         let f = Fixture::new();
         let mut cache = f.cache();
-        cache.refresh = true;
+        cache.mode = Mode::Refresh;
         let mut before = Metadata::default();
         let mut next = Metadata::default();
         for name in ["first", "second", "first"] {
