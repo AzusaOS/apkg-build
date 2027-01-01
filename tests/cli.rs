@@ -1417,6 +1417,51 @@ import = ["tool:$PV"]
 }
 
 #[test]
+fn explicit_epoch_works_in_toml_and_script_plans() {
+    let f = Fixture::new();
+    f.write("pkg-1.sh", "exit 1");
+    f.write(
+        "build.toml",
+        r#"
+[versions]
+list = ["1"]
+[[build]]
+version = "*"
+engine = "make"
+source = ["https://example.invalid/test-$SOURCE_DATE_EPOCH"]
+"#,
+    );
+    for val in ["0", "1000000000", "4294967295"] {
+        let mut args = vec![
+            "plan",
+            "pkg",
+            "--arch",
+            "amd64",
+            "--json",
+            "--source-date-epoch",
+            val,
+        ];
+        for script in [false, true] {
+            if script {
+                args.push("--script");
+            }
+            let text = f.run(&args, 0).0;
+            let preview: serde_json::Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(preview["variables"]["SOURCE_DATE_EPOCH"], val);
+            if !script {
+                assert!(
+                    text.contains(&format!("https://example.invalid/test-{val}")),
+                    "{text}"
+                );
+            }
+        }
+    }
+    for val in ["-1", "4294967296", "invalid"] {
+        f.run(&["build", "pkg", "--source-date-epoch", val], 2);
+    }
+}
+
+#[test]
 fn structured_plan_retains_arguments_paths_hooks_and_deferred_steps() {
     let f = Fixture::new();
     f.write(

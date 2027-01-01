@@ -64,6 +64,9 @@ pub struct Settings {
     pub upload_sources: bool,
     /// Requested guest CPUs. See [`Self::guest_cpus`] for the effective count.
     pub jobs: Option<usize>,
+    /// Override the initial SOURCE_DATE_EPOCH in ordinary builds, plans and
+    /// shells, in Unix seconds. Staged builds use their manifest's epoch.
+    pub source_date_epoch: Option<u32>,
     /// Guest memory ceiling in GiB. Must be positive and fit in a u64 byte count.
     pub mem_gb: Option<u64>,
     /// Scripts: `DEBUG=1`, a shell in the sandbox when the build fails.
@@ -181,6 +184,7 @@ impl Settings {
             allow_empty: false,
             upload_sources: false,
             jobs: None,
+            source_date_epoch: None,
             mem_gb: None,
             debug: false,
             unsigned: Vec::new(),
@@ -596,6 +600,8 @@ impl Inputs {
         // a conditional or expansion could depend on it.
         let epoch = if let Some((_, epoch)) = settings.stage {
             Some(epoch.to_string())
+        } else if let Some(value) = settings.source_date_epoch {
+            Some(value.to_string())
         } else if check_only
             && !instruction_lists(&mut i)
                 .into_iter()

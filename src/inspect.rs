@@ -170,7 +170,10 @@ pub fn preview(repo: &Path, name: &str, settings: &Settings) -> Result<Preview, 
         } else {
             let script = pkg.select_script(settings.version.as_deref(), settings.prefer_script)?;
             check_script(&script, settings)?;
-            let vars = BTreeMap::from([("SOURCE_DATE_EPOCH".into(), pkg.epoch_of(&script.path))]);
+            let vars = BTreeMap::from([(
+                "SOURCE_DATE_EPOCH".into(),
+                crate::script::epoch(&pkg, &script, settings),
+            )]);
             (
                 script.version.clone(),
                 Selection::script(&script),

@@ -154,11 +154,14 @@ pub fn shell(repo: &Path, name: Option<&str>, settings: &Settings) -> Result<i32
         settings.arch,
         vm.image().path().display()
     );
-    let env = [
+    let mut env = vec![
         "HOME=/root".to_string(),
         format!("LC_ALL={}", settings.locale()),
         "PATH=/usr/sbin:/usr/bin:/sbin:/bin".into(),
     ];
+    if let Some(epoch) = settings.source_date_epoch {
+        env.push(format!("SOURCE_DATE_EPOCH={epoch}"));
+    }
     let code = vm.interactive(&cwd, vec!["/bin/bash".into(), "-l".into()], &env);
     vm.cleanup(settings.keep);
     code

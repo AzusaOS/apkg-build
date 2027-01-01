@@ -73,8 +73,13 @@ META
 cd - >/dev/null
 
 for pkg in dev-perl/Algorithm-Diff dev-python/six; do
-    "$bin" build --arch amd64 --strict --out-dir "$dir/out" --disk-size 4 -j4 "$@" "$pkg"
+    "$bin" build --arch amd64 --strict --source-date-epoch 1767225600 \
+        --out-dir "$dir/out" --disk-size 4 -j4 "$@" "$pkg"
 done
 packages=("$dir/out"/*.squashfs)
 test "${#packages[@]}" -eq 6
-"$bin" archive --verify "$dir/out"
+if [[ -n ${APKG_TEST_INVENTORY:-} ]]; then
+    "$bin" archive --verify --list --json "$dir/out" > "$APKG_TEST_INVENTORY"
+else
+    "$bin" archive --verify "$dir/out"
+fi

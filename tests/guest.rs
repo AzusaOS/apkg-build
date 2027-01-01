@@ -275,14 +275,15 @@ script = "mkdir -p $D/pkg/main"
 #[test]
 #[ignore = "warm Debian amd64 bootstrap, then cargo test --test guest -- --ignored"]
 fn converted_script_preserves_payload_and_conditional_flags() {
-    let f = Fixture::new("convert");
+    let mut f = Fixture::new("convert");
+    f.settings.source_date_epoch = Some(1_700_002_222);
     f.write(
         "fixture/demo/demo-1.sh",
         r#"#!/bin/bash
 source "../../common/init.sh"
 core="$D/pkg/main/fixture.demo.core.1.linux.amd64"
 mkdir -p "$core"
-echo payload > "$core/data"
+echo "payload $SOURCE_DATE_EPOCH" > "$core/data"
 echo keep > "$core/marker.la"
 if [[ $ARCH == amd64 ]]; then
     skipsymlinks
@@ -304,7 +305,7 @@ finalize
     let original = contents(&f.one("fixture/demo"));
     assert_eq!(
         original,
-        [b"payload\n".to_vec(), b"keep\n".to_vec(), vec![]]
+        [b"payload 1700002222\n".to_vec(), b"keep\n".to_vec(), vec![]]
     );
     let pkg = Package::find(&f.repo, "fixture/demo").unwrap();
     convert::convert_package(&pkg).unwrap();

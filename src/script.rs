@@ -11,6 +11,12 @@ use crate::build::{GUEST_BUILD, GUEST_OUT, GUEST_RECIPES, IMAGE_OUT, Settings};
 use crate::recipe::{Package, Script};
 use crate::{info, util};
 
+pub(crate) fn epoch(pkg: &Package, script: &Script, settings: &Settings) -> String {
+    settings
+        .source_date_epoch
+        .map_or_else(|| pkg.epoch_of(&script.path), |value| value.to_string())
+}
+
 /// The environment a script starts with (`common/env.sh`'s, plus
 /// `SOURCE_DATE_EPOCH`).
 fn script_env(pkg: &Package, script: &Script, settings: &Settings, ncpus: usize) -> Vec<String> {
@@ -20,7 +26,7 @@ fn script_env(pkg: &Package, script: &Script, settings: &Settings, ncpus: usize)
         format!("LC_ALL={}", settings.locale()),
         format!("PATH={GUEST_BUILD}/bin:/usr/sbin:/usr/bin:/sbin:/bin"),
         format!("NPROC={ncpus}"),
-        format!("SOURCE_DATE_EPOCH={}", pkg.epoch_of(&script.path)),
+        format!("SOURCE_DATE_EPOCH={}", epoch(pkg, script, settings)),
     ];
     if settings.unsigned_root {
         env.push("LD_LIBRARY_PATH=/lib64:/lib".into());

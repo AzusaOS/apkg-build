@@ -642,6 +642,9 @@ struct TargetOpts {
     version: Option<String>,
     #[command(flatten)]
     architecture: Architecture,
+    /// Override the initial SOURCE_DATE_EPOCH in Unix seconds (default from the recipe).
+    #[arg(long, value_name = "SECONDS")]
+    source_date_epoch: Option<u32>,
     /// Guest CPUs (default all). For fetch and cache checks, parallel files (default 1, maximum 16).
     #[arg(short, long)]
     jobs: Option<usize>,
@@ -664,6 +667,7 @@ impl TargetOpts {
     fn settings(&self) -> Settings {
         let mut s = self.architecture.settings();
         s.version.clone_from(&self.version);
+        s.source_date_epoch = self.source_date_epoch;
         s.jobs = self.jobs;
         s.bootstrap.clone_from(&self.bootstrap);
         s.unsigned.clone_from(&self.unsigned);

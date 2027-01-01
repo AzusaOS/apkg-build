@@ -194,6 +194,7 @@ so a standalone seed needs no checkout. Neither case clones a repository.
 | `--upload-sources` | Mirror verified fallback downloads to Azusa S3 using the host AWS CLI |
 | `-j`, `--jobs` | Guest CPUs, defaulting to host parallelism. The VM, `NPROC` and build commands use the same count between 1 and 256. |
 | `--mem` | Guest memory ceiling in GiB |
+| `--source-date-epoch SECONDS` | Set the initial `SOURCE_DATE_EPOCH` for an ordinary build, plan or shell |
 | `--debug` | Scripts: open a shell in the sandbox when the build fails (`DEBUG=1`) |
 | `--out-dir` | Where packages go (`$APKG_OUT`, default `/tmp/apkg`) |
 | `--build-dir` | Where the builds' disk images go (`$APKG_BUILD_DIR`, default `~/.cache/apkg-build/build`) |
@@ -879,7 +880,7 @@ Available to `build.toml` expansion and hooks:
 | `$LIBSUFFIX`, `$LIB_SUFFIX` | Library suffix (`64` for amd64, empty otherwise) |
 | `$NPROC` | Guest CPUs |
 | `$CPPFLAGS` | `-pipe -Wall` to start with, as scripts have it |
-| `$SOURCE_DATE_EPOCH` | Last commit time of the selected TOML, YAML or script file, falling back to its modification time |
+| `$SOURCE_DATE_EPOCH` | Explicit `--source-date-epoch`, otherwise the last commit time of the selected TOML, YAML or script file, falling back to its modification time |
 
 Imports are done by the scripts' `importpkg`: they add to `CPPFLAGS`,
 `LDFLAGS`, `CPATH`, `C_INCLUDE_PATH`, `LIBRARY_PATH`, `RUSTFLAGS`,
@@ -995,6 +996,25 @@ missing package) and a list of changed paths and fields. For example,
 permissions and contents changed. The library function is
 `archive::compare(before, after, ignore_mtime, jobs)`.
 
+### Comparing builds from different checkouts
+
+Recipe files copied outside Git can have different modification times.
+Use a fixed timestamp when building generated recipes or comparing two
+checkouts. Pass the same value to both builds, for example
+
+```bash
+apkg-build build --source-date-epoch 1767225600 --out-dir ./first sys-libs/zlib
+apkg-build build --source-date-epoch 1767225600 --out-dir ./second sys-libs/zlib
+apkg-build compare --require-identical ./first ./second
+```
+
+The option accepts Unix seconds from 0 through 4294967295, the SquashFS
+timestamp range. It also applies to recipe selection and source expansion
+in `check`, `fetch` and `plan`. In Rust use `Settings::source_date_epoch`.
+Recipes and their tools can set their own timestamps. A fixed initial value
+alone cannot guarantee identical output. The staged builder uses its
+manifest's `epoch`.
+
 ### Comparing saved inventories
 
 Keep a verified inventory when you need to compare future builds after
@@ -1088,7 +1108,9 @@ checkout's unchanged helpers in a temporary directory and the indexed
 amd64 packages, including pip, wheel and ExtUtils::MakeMaker. Run it
 as a regular user with the same cache for both commands. The optional
 `azusa_runtimes` checkbox in the manual guest workflow runs both checks
-on a fresh runner. With a binary release, set `APKG_BUILD="$PWD/apkg-build"`
+on a fresh runner and requires byte-identical packages. Set
+`APKG_TEST_INVENTORY` to a different output file for each local test to
+save both inventories. With a binary release, set `APKG_BUILD="$PWD/apkg-build"`
 in the environment and skip the Cargo build.
 
 ```bash

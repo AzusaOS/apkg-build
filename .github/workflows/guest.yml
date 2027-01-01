@@ -52,8 +52,10 @@ jobs:
           export APKG_RECIPES="$PWD/apkg-recipes"
           export XDG_CACHE_HOME="$RUNNER_TEMP/runtime-cache"
           export NIXVM_CACHE="$RUNNER_TEMP/runtime-nixvm"
-          bash tests/azusa-runtimes.sh
-          bash tests/azusa-runtimes.sh --offline
+          APKG_TEST_INVENTORY="$RUNNER_TEMP/online.json" bash tests/azusa-runtimes.sh
+          APKG_TEST_INVENTORY="$RUNNER_TEMP/offline.json" bash tests/azusa-runtimes.sh --offline
+          "${APKG_BUILD:-target/release/apkg-build}" compare --before-json --after-json \
+            --require-identical "$RUNNER_TEMP/online.json" "$RUNNER_TEMP/offline.json"
 
   cold:
     if: github.event_name == 'workflow_dispatch' && inputs.extra_target != 'none'
