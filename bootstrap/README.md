@@ -191,6 +191,10 @@ corresponding seed packages for the next recipe.
 * The workspace also contains generated recipes in `.recipes/` and a
   checkpoint in `bootstrap.json`. Only one writer may use a workspace.
   A fresh run requires an empty directory. Use a new one to start over.
+  Inspect a generated recipe with, for example,
+  `APKG_RECIPES=./base/.recipes apkg-build plan --bootstrap --arch arm sys-libs/zlib`.
+  This selects the frozen version. The stage runner supplies additional
+  variables, including `APKG_STAGE`, when executing it.
 
 ## Stopping and continuing
 

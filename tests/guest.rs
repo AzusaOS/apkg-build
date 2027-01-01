@@ -436,6 +436,9 @@ echo "$APKG_STAGE" >"$D$core/generation"
 "#;
     let manifest = Manifest::parse(text).unwrap();
     manifest.run(&f.settings, 1, false).unwrap();
+    let recipes = f.settings.out_dir.join(".recipes");
+    let preview = apkg_build::inspect::preview(&recipes, "fixture/probe", &f.settings).unwrap();
+    assert_eq!(preview.version, "1");
     f.settings.cache_dir = f.root.join("no-distro");
     let lock = fs::File::open(&f.settings.out_dir).unwrap();
     lock.try_lock().unwrap();

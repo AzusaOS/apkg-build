@@ -14,7 +14,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::build::{BuildEnv, Settings, split_source};
-use crate::recipe::{BuildConfig, FileInfo, Instructions, Metadata, Package, write_atomic};
+use crate::recipe::{
+    BuildConfig, FileInfo, Instructions, Metadata, Package, Versions, write_atomic,
+};
 use crate::{bootstrap, info, sources, vm::Output};
 
 /// The source pins, build order and shell commands shipped with the binary.
@@ -575,7 +577,10 @@ impl Manifest {
         };
         mkdir(&pkg.dir)?;
         let cfg = BuildConfig {
-            versions: None,
+            versions: Some(Versions {
+                list: vec![p.version.clone()],
+                ..Versions::default()
+            }),
             build: vec![p.instructions()],
         };
         let recipe = pkg.dir.join("build.toml");
