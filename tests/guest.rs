@@ -708,6 +708,23 @@ fn strict_staging_checks_foreign_content_and_ignores_empty_parents() {
     assert!(err.contains("$D/usr/lib/needed.so"), "{err}");
     f.settings.allow_empty = false;
     f.settings.strict = true;
+    // The glibc installer leaves both its RPC database and its temporary
+    // loader cache in /etc. Report both in one run, even without organization.
+    let unorganized = format!("{head}outputs=['dev']\noptions=['no_organize']\n");
+    let stage = "dev=$D/pkg/main/$PKG.dev.$PVRF; mkdir -p $dev/etc $D/etc";
+    f.write(
+        recipe,
+        &format!("{unorganized}script='{stage}; touch $D/etc/ld.so.cache $D/etc/rpc'"),
+    );
+    let err = f.build("demo").unwrap_err();
+    assert!(err.contains("$D/etc/ld.so.cache, $D/etc/rpc"), "{err}");
+    f.write(
+        recipe,
+        &format!("{unorganized}script='{stage}; touch $D/etc/lost-{{01..20}}'"),
+    );
+    let err = f.build("demo").unwrap_err();
+    assert!(err.contains("more files omitted"), "{err}");
+    assert_eq!(err.matches("$D/etc/lost-").count(), 16);
     let install = r#"
 tree="$D/pkg/main/media-fonts.font-util.core.$PVRF"
 mkdir -p "$tree/share/fonts" "$D/usr/lib"

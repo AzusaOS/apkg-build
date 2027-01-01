@@ -537,8 +537,9 @@ impl BuildEnv<'_> {
         let optional =
             self.settings.allow_empty && self.i.outputs.is_empty() && !self.i.archive_load;
         let path = self.d("/pkg/main");
-        if let Some(file) = unclaimed_file(self.img(), &self.img_path(&self.dist))? {
-            let msg = format!("unpackaged file $D/{file} outside $D/pkg/main");
+        let files = unclaimed_files(self.img(), &self.img_path(&self.dist))?;
+        if !files.is_empty() {
+            let msg = format!("unpackaged files outside $D/pkg/main: {}", files.join(", "));
             if self.settings.strict || optional {
                 return Err(msg);
             }
@@ -674,8 +675,10 @@ impl BuildEnv<'_> {
 }
 
 /// Search only outside the package tree. Empty installation prefixes left
-/// after moving files are harmless. Do not follow symlinks.
-fn unclaimed_file(img: &Image, dist: &str) -> Result<Option<String>, String> {
+/// after moving files are harmless. Do not follow symlinks. Show multiple
+/// problems per build, but bound the work if a whole prefix was misplaced.
+fn unclaimed_files(img: &Image, dist: &str) -> Result<Vec<String>, String> {
+    let mut files = Vec::new();
     let mut stack = vec![String::new()];
     while let Some(prefix) = stack.pop() {
         let dir = format!("{dist}/{prefix}");
@@ -685,14 +688,17 @@ fn unclaimed_file(img: &Image, dist: &str) -> Result<Option<String>, String> {
         {
             let rel = format!("{prefix}{name}");
             if kind != Kind::Dir {
-                return Ok(Some(rel));
-            }
-            if rel != "pkg/main" {
+                if files.len() == 16 {
+                    files.push("more files omitted".into());
+                    return Ok(files);
+                }
+                files.push(format!("$D/{rel}"));
+            } else if rel != "pkg/main" {
                 stack.push(format!("{rel}/"));
             }
         }
     }
-    Ok(None)
+    Ok(files)
 }
 
 /// Check the complete output set before creating or loading any archives.
