@@ -4,18 +4,24 @@ The goal is a set of unsigned build packages that can rebuild itself. The
 default [manifest](base.toml) and [shell helpers](init.sh) are embedded in
 the binary. A build needs neither Git nor an Azusa package database.
 
-**Verification status** — Short three-stage tests have run on all five
-built-in targets. Tests rebuilt zlib on amd64 KVM and 32-bit ARM under
-emulation. The runtime tests use small preassembled unsigned seeds.
-Cold Debian installs for ARMv6, ARMv7, ARM64 and 386 compiled and ran
-C programs from the warmed caches offline. The manual guest workflow
-can repeat the compiler and ELF loader checks with `extra_target`.
-All 30 individual stage 1 recipes have built in amd64 Debian guests.
-A set of 34 unsigned packages assembled from those builds passed the
-guest checks with its own GCC 15.2, including C and C++ compilation,
-Python and Perl module imports and SquashFS creation.
-The complete 30-package GCC and glibc profile
-is experimental and has yet to finish all three passes in testing.
+**Verification status** — The full three-pass profile remains experimental.
+Here is what the integration tests have covered so far.
+
+* On amd64 KVM, all 30 stage 1 jobs completed in order with the
+  [manifest at ee9b4c5](https://github.com/AzusaOS/apkg-build/blob/ee9b4c5b0839e135ae577324e34bf20e8a250d27/bootstrap/base.toml).
+  The resulting 34 unsigned archives passed hash verification and the
+  guest checks, including C and C++ compilation, Python and Perl imports
+  and SquashFS creation. The GMP and glibc packaging scripts have since
+  changed. Keep the exact manifest for each run.
+* In separate offline builds, an unsigned amd64 toolchain rebuilt GCC
+  15.2 itself, binutils, Python, Perl and other tools. These individual
+  builds used a preassembled package set. An ordered run through all
+  90 jobs is still outstanding.
+* Short three-stage tests have run on all five built-in targets with
+  small seeds. Separate tests built zlib and ran both static and shared
+  zlib clients on each target. The manual guest workflow can repeat the
+  cold Debian install, static link and ELF loader checks for ARMv6,
+  ARMv7, ARM64 and 386 with `extra_target`.
 
 ## Exporting the manifest or individual recipes
 
@@ -174,10 +180,15 @@ Every recipe runs in a clean nixvm guest.
 ```bash
 cargo build --locked --release
 bin=target/release/apkg-build
-"$bin" bootstrap --arch arm --dry-run
-"$bin" bootstrap --arch arm --fetch-only
-"$bin" bootstrap --arch arm -j4 --out-dir ./run-1 >run-1.log 2>&1
+"$bin" bootstrap export -o run-1.toml
+"$bin" bootstrap --manifest run-1.toml --arch arm --dry-run
+"$bin" bootstrap --manifest run-1.toml --arch arm --fetch-only
+"$bin" bootstrap --manifest run-1.toml --arch arm -j4 --out-dir ./run-1 >run-1.log 2>&1
 ```
+
+Save the manifest beside the workspace so the new directory starts empty.
+Use that file and keep the same binary for resumes. A new release can
+change the default scripts, helper or source pins.
 
 The initial build uses the Debian image pinned in [bootstrap.rs](../src/bootstrap.rs).
 The first online run pulls the image and installs build tools with the
