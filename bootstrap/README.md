@@ -10,6 +10,10 @@ emulation. The runtime tests use small preassembled unsigned seeds.
 Cold Debian installs for ARMv7 and 386 also compiled and ran a 32-bit
 C program from the warmed cache offline. The manual guest workflow
 can repeat that check with `extra_target`.
+On amd64 the individual stage 1 recipes other than GCC have built in
+Debian guests. The assembled tools passed the guest verification script
+with a Debian GCC fixture, including C and C++ compilation, Python and
+Perl module imports and SquashFS creation.
 The complete 30-package GCC and glibc profile
 is experimental and has yet to finish all three passes in testing.
 

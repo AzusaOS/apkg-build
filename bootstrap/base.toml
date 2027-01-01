@@ -13,7 +13,7 @@ test "$(getconf LONG_BIT)" = "$BITS"
 getconf GNU_LIBC_VERSION
 make --version
 python3 -c 'import sys, zlib; print(sys.version, zlib.ZLIB_VERSION)'
-perl -e 'print "$^V\n"'
+perl -MFile::Spec -MPOSIX -MEncode -e 'print "$^V\n"'
 printf '%s\n' '#include <zlib.h>' '#include <stdio.h>' 'int main(void) { puts(zlibVersion()); return sizeof(void *) * 8 != TARGET_BITS; }' > hello.c
 cc -DTARGET_BITS="$BITS" -I/pkg/main/sys-libs.zlib.dev/include hello.c -L"/pkg/main/sys-libs.zlib.libs/lib$LIBSUFFIX" -lz -o hello
 ./hello
@@ -434,7 +434,9 @@ script = '''
 sh Configure -des -Dprefix="$core" -Dman1dir=none -Dman3dir=none \
     -Uuseshrplib -Dlibs='-lm -ldl -lpthread -lc' -Uusequadmath -Ud_crypt
 make -j"$NPROC"
-make DESTDIR="$D" install
+# The aggregate install target runs installman even with both man
+# directories disabled, leaving *.0 files at the root of DESTDIR.
+make DESTDIR="$D" install.perl
 '''
 
 [[package]]
