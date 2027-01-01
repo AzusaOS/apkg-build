@@ -156,7 +156,16 @@ fn compare_reports_payload_metadata_and_links_across_package_directories() {
     let (out, _) = f.run(&["compare", a.to_str().unwrap(), b.to_str().unwrap()], 3);
     assert!(out.contains("mtime, content, xattrs  /data"), "{out}");
     f.run(&["compare", a.to_str().unwrap(), a.to_str().unwrap()], 0);
-    fs::copy(&a, new.join("extra.squashfs")).unwrap();
+    let copy = new.join("extra.squashfs");
+    fs::copy(&a, &copy).unwrap();
+    let same = apkg_build::archive::compare(&a, &copy, false, 1).unwrap();
+    let pair = &same[0];
+    assert!(pair.byte_identical && pair.equivalent && pair.changes.is_empty());
+    let (left, right) = (pair.before.as_ref().unwrap(), pair.after.as_ref().unwrap());
+    assert_eq!((&left.path, &right.path), (&a, &copy));
+    assert!(left.verified && right.verified);
+    assert_eq!(left.sha256, right.sha256);
+    assert!(left.entries.is_none() && right.entries.is_none());
     let (out, _) = f.run(
         &[
             "compare",

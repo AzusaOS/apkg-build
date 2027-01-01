@@ -96,10 +96,17 @@ pub fn inspect(path: &Path, list: bool, verify: bool) -> Result<Report, String> 
             .map_err(|e| format!("invalid SquashFS {}: {e}", path.display()))?;
         None
     };
+    let mut report = fingerprint(path, &mut dev, &fs)?;
+    report.entries = entries;
+    report.verified = verify;
+    Ok(report)
+}
+
+fn fingerprint(path: &Path, dev: &mut FileBackend, fs: &Squashfs) -> Result<Report, String> {
     let err = |e| format!("{}: {e}", path.display());
     let mut hash = Sha256::new();
     dev.rewind().map_err(err)?;
-    let size = io::copy(&mut dev, &mut hash).map_err(err)?;
+    let size = io::copy(dev, &mut hash).map_err(err)?;
     if size != dev.total_size() {
         return Err(format!("{}: archive length changed", path.display()));
     }
@@ -110,8 +117,8 @@ pub fn inspect(path: &Path, list: bool, verify: bool) -> Result<Report, String> 
         block_size: fs.block_size(),
         compression: format!("{:?}", fs.compression()).to_ascii_lowercase(),
         sha256: hex::encode(hash.finalize()),
-        verified: verify,
-        entries,
+        verified: false,
+        entries: None,
     })
 }
 

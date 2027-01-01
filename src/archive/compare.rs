@@ -27,7 +27,8 @@ pub struct Change {
 }
 
 /// Compare two SquashFS files or two directories of packages by filename.
-/// Read and verify every archive. Ignore packing order and compression.
+/// Hash every archive and verify each distinct payload in a pair once.
+/// Ignore packing order and compression.
 /// Compare file data, kinds, modes, ownership, hard links, symlink targets,
 /// extended attributes and, unless `ignore_mtime`, modification times.
 /// Directory pairs are processed by up to `jobs` workers (1–16).
@@ -81,15 +82,31 @@ fn compare_pair(
     after: Option<&Path>,
     ignore_mtime: bool,
 ) -> Result<Comparison, String> {
-    let read = |path: &Path| inspect(path, true, true);
-    let mut before = before.map(read).transpose()?;
-    let mut after = after.map(read).transpose()?;
+    let mut before = before.map(|path| inspect(path, true, true)).transpose()?;
+    let mut after = if let Some(path) = after {
+        let (mut dev, fs) = super::open(path)?;
+        let mut report = super::fingerprint(path, &mut dev, &fs)?;
+        // Read from the same open file even if a build replaces the path.
+        // The verified left tree covers both sides of a byte-identical pair.
+        if !before.as_ref().is_some_and(|r| r.sha256 == report.sha256) {
+            report.entries = super::scan(&mut dev, &fs, true, true)
+                .map_err(|e| format!("{}: {e}", path.display()))?;
+        }
+        report.verified = true;
+        Some(report)
+    } else {
+        None
+    };
     let left = before.as_mut().and_then(|r| r.entries.take());
     let right = after.as_mut().and_then(|r| r.entries.take());
     let both = before.as_ref().zip(after.as_ref());
     let byte_identical = both.is_some_and(|(l, r)| l.sha256 == r.sha256);
     let changes = match (left, right) {
         (Some(left), Some(right)) => differences(&left, &right, ignore_mtime)?,
+        (Some(left), _) if byte_identical => {
+            validate(&left)?;
+            Vec::new()
+        }
         _ => Vec::new(),
     };
     Ok(Comparison {
@@ -101,22 +118,32 @@ fn compare_pair(
     })
 }
 
+fn validate(entries: &[Entry]) -> Result<(), String> {
+    let mut previous = None;
+    for entry in entries {
+        let path = entry.path.as_str();
+        if matches!(entry.kind, "block" | "char" | "unknown") {
+            return Err(format!("cannot compare {} entry {path}", entry.kind));
+        }
+        if previous == Some(path) {
+            return Err(format!("duplicate archive path: {path}"));
+        }
+        previous = Some(path);
+    }
+    Ok(())
+}
+
 fn differences(left: &[Entry], right: &[Entry], ignore_mtime: bool) -> Result<Vec<Change>, String> {
     let mut paths = BTreeMap::new();
     for (index, entries) in [left, right].into_iter().enumerate() {
         // Sorted paths let us compare hard-link groups by their first name,
         // without assuming inode numbers are stable between builds.
+        validate(entries)?;
         let mut links = HashMap::new();
         for entry in entries {
             let path = entry.path.as_str();
-            if matches!(entry.kind, "block" | "char" | "unknown") {
-                return Err(format!("cannot compare {} entry {path}", entry.kind));
-            }
             let first = *links.entry(entry.inode).or_insert(path);
-            let slot = &mut paths.entry(path).or_insert([None, None])[index];
-            if slot.replace((entry, first)).is_some() {
-                return Err(format!("duplicate archive path: {path}"));
-            }
+            paths.entry(path).or_insert([None, None])[index] = Some((entry, first));
         }
     }
     let mut changes = Vec::new();
