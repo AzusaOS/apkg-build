@@ -621,8 +621,8 @@ impl Vm {
 }
 
 // Legacy common/init.sh sources common/arch.sh before any recipe hooks.
-// Add the linux32 uname case just before the legacy rejection, so existing
-// patterns keep their precedence. Only the guest's scratch copy is changed.
+// Teach known helpers which ABI linux32 is running. Only the guest's
+// scratch copy is changed.
 fn arm_recipe_overlay(repo: &Path, upper: &mut TmpFs, target: &Target) -> std::io::Result<()> {
     const HELPER: &str = "common/arch.sh";
     let path = repo.join(HELPER);
@@ -648,6 +648,28 @@ fn arm_arch_script(source: &str, target: &Target) -> Option<String> {
     } else {
         "arm|armv7l|armv8l"
     };
+    // Recent helpers recognize linux32's armv8l but assume armv7 hard
+    // float. Split that case only when we recognize the upstream mapping.
+    if name == "armv6"
+        && source.contains("\tarmv7*|armv8l)")
+        && source.contains("\t\tarm|armv7*|armv8l)")
+        && source.contains("CHOST=\"armv7a-unknown-linux-gnueabihf\"")
+        && source.contains(ARCH_DEFAULT)
+        && !source.contains("ARCH=armv6")
+    {
+        let text = source.replacen(
+            "\tarmv7*|armv8l)",
+            &format!(
+                "\t{pattern}) ARCH={name}; BITS=32; LIB_SUFFIX=; CHOST={triple} ;;\n\tarmv7*)"
+            ),
+            1,
+        );
+        return Some(text.replacen(
+            "\t\tarm|armv7*|armv8l)",
+            &format!("\t\t{pattern}) echo {triple}; return ;;\n\t\tarm|armv7*)"),
+            1,
+        ));
+    }
     if !source.contains(ARCH_DEFAULT)
         || source.contains("armv8l")
         || source
@@ -717,6 +739,43 @@ pub(crate) fn with_mount_points(mut fs: Box<dyn MountFs>) -> Box<dyn MountFs> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn current_helper_distinguishes_soft_and_hard_float() {
+        let helper = r#"ARCH=$1
+case $ARCH in
+	armv7*|armv8l)
+		ARCH=arm
+		CHOST="armv7a-unknown-linux-gnueabihf"
+		;;
+	*)
+		echo "Unsupported arch: $ARCH"
+		exit 1
+esac
+chost_for_arch() {
+	case "$1" in
+		arm|armv7*|armv8l)
+			echo armv7a-unknown-linux-gnueabihf ;;
+	esac
+}
+"#;
+        for arch in ["arm", "armv6"] {
+            let target = arch_of(arch).unwrap();
+            let patched = arm_arch_script(helper, &target);
+            assert_eq!(patched.is_some(), arch == "armv6");
+            let script = patched.as_deref().unwrap_or(helper);
+            assert!(arm_arch_script(script, &target).is_none());
+            let out = std::process::Command::new("bash")
+                .args(["-c", &format!("{script}\necho $ARCH $CHOST $(chost_for_arch $ARCH) $(chost_for_arch armv8l) $(chost_for_arch armv7l)"), "test", "armv8l"])
+                .output().unwrap();
+            assert!(out.status.success());
+            let chost = target.chost;
+            assert_eq!(
+                String::from_utf8(out.stdout).unwrap(),
+                format!("{arch} {chost} {chost} {chost} armv7a-unknown-linux-gnueabihf\n")
+            );
+        }
+    }
 
     #[test]
     fn legacy_recipe_helper_understands_linux32_arm() {
