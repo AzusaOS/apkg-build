@@ -39,13 +39,20 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Build optimized CPU emulator
         run: cargo build --locked --release --bin apkg-build
-      - name: Prepare from scratch and compile with only the cached tools
+      - name: Prepare from scratch, rebuild zlib offline and check the target ABI
         run: |
           export XDG_CACHE_HOME=$(mktemp -d) APKG_RECIPES=$(mktemp -d)
           bin=target/release/apkg-build
           args=(bootstrap --arch "$ARCH" --prepare-only --json)
           "$bin" "${args[@]}" > "$RUNNER_TEMP/cold.json"
           "$bin" "${args[@]}" --offline | diff -u "$RUNNER_TEMP/cold.json" -
+          manifest="$RUNNER_TEMP/zlib.toml"
+          "$bin" bootstrap export sys-libs/zlib -o "$manifest"
+          build=(bootstrap --arch "$ARCH" --manifest "$manifest")
+          "$bin" "${build[@]}" --fetch-only
+          out="$RUNNER_TEMP/target-zlib"
+          "$bin" "${build[@]}" --offline --through 1 -j2 --disk-size 2 --out-dir "$out"
+          "$bin" "${build[@]}" --verify-only --through 1 --out-dir "$out"
           case "$ARCH" in
             arm)   bits=32; loader=/lib/ld-linux-armhf.so.3 ;;
             armv6) bits=32; loader=/lib/ld-linux.so.3 ;;
@@ -53,12 +60,13 @@ jobs:
             386)   bits=32; loader=/lib/ld-linux.so.2 ;;
             *) exit 1 ;;
           esac
-          "$bin" shell --arch "$ARCH" --offline --bootstrap --disk-size 1 -j2 <<GUEST
+          "$bin" shell --arch "$ARCH" --offline --bootstrap --unsigned "$out/stage1" --disk-size 1 -j2 <<GUEST
           set -e
           uname -m
           gcc -dumpmachine
-          printf 'int main(void) {return sizeof(void *) * 8 != $bits;}\n' >/tmp/check.c
-          gcc /tmp/check.c -o /tmp/check
+          printf '%s\n' '#include <zlib.h>' '#include <string.h>' \
+            'int main(void) {return sizeof(void *) * 8 != $bits || strcmp(zlibVersion(), ZLIB_VERSION);}' >/tmp/check.c
+          gcc -I/pkg/main/sys-libs.zlib.dev/include /tmp/check.c /pkg/main/sys-libs.zlib.libs/lib/libz.a -o /tmp/check
           readelf -h /tmp/check | grep "ELF$bits"
           readelf -l /tmp/check | grep -F "$loader]"
           /tmp/check

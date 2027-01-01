@@ -88,6 +88,7 @@ all four archives are present
 
 ```bash
 apkg-build bootstrap --dry-run            # preview the standalone three-stage build
+apkg-build bootstrap export -o base.toml  # save this binary's pinned manifest
 apkg-build bootstrap freeze --check       # compare embedded pins with local recipes
 apkg-build compare ./base/stage2 ./base/stage3  # compare two sets of packages
 apkg-build update                         # git pull the recipes repository
@@ -991,9 +992,10 @@ rebuilds zlib in [three stages](bootstrap/README.md#short-integration-test)
 and checks the frozen manifest against the recipes repository.
 Use **Debian guest tests → Run workflow** to run it manually. Select
 `arm`, `armv6`, `arm64` or `386` in `extra_target` to also install a fresh
-Debian toolchain, compare the cached seed reports and compile and run a
-C program offline. The test checks the target's pointer size, ELF class
-and dynamic loader. Emulated ARM setup can take well over an hour.
+Debian toolchain, compare the cached seed reports and prefetch the pinned
+zlib source. The job rebuilds zlib offline and links and runs a C program
+against the resulting static library. It checks the target's pointer size,
+ELF class and dynamic loader. Emulated ARM setup can take well over an hour.
 The ordinary CI jobs cover unit tests, CLI tests, documentation, Rust 1.95
 and all four static binary targets.
 

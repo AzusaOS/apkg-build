@@ -201,6 +201,43 @@ impl Manifest {
         Ok(manifest)
     }
 
+    /// Export a validated manifest, optionally selecting exact package names
+    /// in the original build order. An empty selection exports the full text.
+    /// A partial selection omits the full toolchain's guest verification.
+    /// Dependencies are not inferred. Provide any missing tools in the seed.
+    ///
+    /// # Errors
+    /// The input is invalid or a requested name is unknown or repeated.
+    pub fn export(text: &str, names: &[String]) -> Result<String, String> {
+        let mut manifest = Self::parse(text)?;
+        if names.is_empty() {
+            return Ok(text.to_owned());
+        }
+        let mut selected = BTreeSet::new();
+        for name in names {
+            if !selected.insert(name.as_str()) {
+                return Err(format!("repeated bootstrap package: {name}"));
+            }
+        }
+        let total = manifest.package.len();
+        manifest
+            .package
+            .retain(|p| selected.remove(p.name.as_str()));
+        if let Some(name) = selected.first() {
+            return Err(format!("unknown bootstrap package: {name}"));
+        }
+        if manifest.package.len() == total {
+            return Ok(text.to_owned());
+        }
+        // The original script expects the complete generation. Keep the
+        // omission explicit in the exported file even when piped to disk.
+        manifest.verify.clear();
+        let subset = toml::to_string_pretty(&manifest).map_err(|e| e.to_string())?;
+        Ok(format!(
+            "# Partial bootstrap. No full-stage guest check. Supply dependencies in the seed.\n{subset}"
+        ))
+    }
+
     // A freeze template can be incomplete. Check every executable manifest
     // here, including those constructed directly via Serde.
     fn validate_entries(&self) -> Result<(), String> {

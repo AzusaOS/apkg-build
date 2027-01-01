@@ -17,6 +17,39 @@ Python and Perl module imports and SquashFS creation.
 The complete 30-package GCC and glibc profile
 is experimental and has yet to finish all three passes in testing.
 
+## Exporting the manifest or individual recipes
+
+Use `bootstrap export` to save the manifest embedded in an installed binary.
+This preserves its pins and scripts without a recipes checkout, network access
+or a guest. With `--manifest FILE` the input comes from that file instead.
+
+```bash
+apkg-build bootstrap export -o pinned.toml
+apkg-build bootstrap export sys-libs/zlib -o zlib.toml
+apkg-build bootstrap --manifest zlib.toml --arch amd64 --fetch-only
+apkg-build bootstrap --manifest zlib.toml --arch amd64 --through 1 --out-dir ./zlib-test
+```
+
+The default is to print the whole validated file to stdout. `-o` writes
+atomically. To select a subset, give exact `category/name` arguments.
+The builder preserves manifest order, extra sources and output names.
+It rejects unknown or repeated packages. A partial selection clears
+`verify` because the script expects a complete toolchain. The builder
+still checks pins, output names and archive hashes. Use `--through 1`
+with a suitable distribution or unsigned seed to supply dependencies.
+There is no automatic dependency selection. For example, to repeat just
+the compiler build with an existing complete toolchain and cached sources,
+run the following from a directory containing `base/stage1`.
+
+```bash
+apkg-build bootstrap export sys-devel/gcc -o gcc.toml
+apkg-build bootstrap --manifest gcc.toml --arch amd64 --through 1 --offline \
+    --unsigned-root --unsigned ./base/stage1 --out-dir ./gcc-test -j8
+```
+
+Each subset needs its own workspace. Keep the original manifest for
+resumes. The Rust API is `stages::Manifest::export(text, names)`.
+
 ## Refreshing from apkg-recipes
 
 The embedded [base.toml](base.toml) freezes 30 packages and 39 source files

@@ -141,6 +141,15 @@ impl Architecture {
 
 #[derive(Subcommand)]
 enum BootstrapAction {
+    /// Copy the pinned manifest without a checkout. Subsets omit the full guest check.
+    Export {
+        /// Exact category/name entries in the manifest. Default to the entire manifest.
+        #[arg(value_name = "PACKAGE")]
+        packages: Vec<String>,
+        /// Write atomically to a file instead of stdout.
+        #[arg(long, short, value_name = "FILE")]
+        output: Option<PathBuf>,
+    },
     /// Refresh the manifest's source pins from a local recipes checkout.
     Freeze {
         /// Local recipes checkout (defaults to APKG_RECIPES or normal discovery).
@@ -390,6 +399,10 @@ impl BootstrapOpts {
             })
             .transpose()?;
         let text = input.as_deref().unwrap_or(BASE);
+        if let Some(BootstrapAction::Export { packages, output }) = self.action {
+            let exported = Manifest::export(text, &packages)?;
+            return write_manifest(output, &exported);
+        }
         if let Some(BootstrapAction::Freeze {
             recipes,
             output,
@@ -407,13 +420,9 @@ impl BootstrapOpts {
                         "bootstrap manifest is stale, run bootstrap freeze to refresh it".into(),
                     );
                 }
-            } else if let Some(path) = output {
-                apkg_build::__private::write_atomic(&path, frozen.as_bytes())
-                    .map_err(|e| format!("{}: {e}", path.display()))?;
-            } else {
-                stdout(|out| write!(out, "{frozen}"))?;
+                return Ok(0);
             }
-            return Ok(0);
+            return write_manifest(output, &frozen);
         }
         let manifest = Manifest::parse(text)?;
         let mut s = self.architecture.settings();
@@ -494,6 +503,16 @@ impl BootstrapOpts {
         }
         Ok(0)
     }
+}
+
+fn write_manifest(output: Option<PathBuf>, text: &str) -> Result<i32, String> {
+    if let Some(path) = output {
+        apkg_build::__private::write_atomic(&path, text.as_bytes())
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+    } else {
+        stdout(|out| write!(out, "{text}"))?;
+    }
+    Ok(0)
 }
 
 fn report_sources(

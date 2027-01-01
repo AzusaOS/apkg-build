@@ -721,6 +721,74 @@ fn new_port_uses_its_own_namespace_without_a_database() {
 }
 
 #[test]
+fn export_keeps_the_order_and_pins_without_a_checkout() {
+    let f = Fixture::new();
+    let output = f.0.join("part.toml");
+    let file = output.to_str().unwrap();
+    assert_eq!(
+        f.run(&["bootstrap", "export"], 0).0,
+        apkg_build::stages::BASE
+    );
+    f.run(
+        &[
+            "bootstrap",
+            "export",
+            "app-shells/bash",
+            "sys-libs/zlib",
+            "-o",
+            file,
+        ],
+        0,
+    );
+    let original = fs::read_to_string(&output).unwrap();
+    let subset: toml::Value = toml::from_str(&original).unwrap();
+    let base: toml::Value = toml::from_str(apkg_build::stages::BASE).unwrap();
+    assert_eq!(subset["epoch"], base["epoch"]);
+    assert_eq!(subset["verify"].as_str(), Some(""));
+    let wanted: Vec<_> = base["package"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|p| {
+            matches!(
+                p["name"].as_str(),
+                Some("sys-libs/zlib" | "app-shells/bash")
+            )
+        })
+        .collect();
+    assert_eq!(
+        subset["package"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .collect::<Vec<_>>(),
+        wanted
+    );
+    let plan = f
+        .run(&["bootstrap", "--manifest", file, "--dry-run", "--json"], 0)
+        .0;
+    let plan: serde_json::Value = serde_json::from_str(&plan).unwrap();
+    assert_eq!(plan["total_jobs"], 6);
+    assert_eq!(plan["has_guest_verification"], false);
+    assert_eq!(plan["packages"][1]["sources"].as_array().unwrap().len(), 10);
+    assert_eq!(
+        f.run(&["bootstrap", "export", "--manifest", file], 0).0,
+        original
+    );
+    for name in ["sys-libs/zlib", "unknown/name"] {
+        let err = f
+            .run(
+                &["bootstrap", "export", "sys-libs/zlib", name, "-o", file],
+                1,
+            )
+            .1;
+        assert!(err.contains(name), "{err}");
+        assert_eq!(fs::read_to_string(&output).unwrap(), original);
+    }
+    assert!(!f.0.join("recipes").exists());
+}
+
+#[test]
 fn freeze_replaces_all_pins_and_keeps_the_standalone_script() {
     let f = Fixture::new();
     let path = f.0.join("base.toml");

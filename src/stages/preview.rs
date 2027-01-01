@@ -104,7 +104,7 @@ impl Manifest {
             stages,
             packages,
             source_bytes,
-            has_guest_verification: !self.verify.is_empty(),
+            has_guest_verification: !self.verify.trim().is_empty(),
         })
     }
 
