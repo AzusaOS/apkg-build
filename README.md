@@ -126,7 +126,7 @@ effects and actual archive contents require a build.
 ```bash
 apkg-build check --all
 apkg-build check sys-libs/zlib --all-versions --targets amd64,arm64
-apkg-build check --all --all-versions --all-targets --bootstrap --json > checks.json
+apkg-build check --all --all-versions --all-targets --bootstrap -j4 --json > checks.json
 ```
 
 `--all` visits the [bulk categories](#recipe-repository), skipping directories
@@ -135,6 +135,13 @@ or each script revision in version order. With `--script --all` only packages
 with matching scripts are considered. A wildcard rule without a version
 list still needs `-V`. Use `--bootstrap` or `--unsigned-root` to inspect the
 32-bit ARM targets. Architecture aliases are deduplicated in command-line order.
+
+Use `check --all -j4` to check up to four packages concurrently. The
+default is one worker and the limit is 16. Results stay in package, version
+and target order, including errors. For a bulk `--verify-cache` run each
+worker checks its package's downloads sequentially. A single package can
+instead split workers across files. The requested `-j` still determines
+`NPROC` in recipe variables.
 
 `check --json` writes an array even for a single check. Entries give the
 package, version, target, root and error (`null` on success). Successful

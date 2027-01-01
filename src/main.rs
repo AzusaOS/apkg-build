@@ -653,7 +653,7 @@ struct TargetOpts {
     /// Override the initial SOURCE_DATE_EPOCH in Unix seconds (default from the recipe).
     #[arg(long, value_name = "SECONDS")]
     source_date_epoch: Option<u32>,
-    /// Guest CPUs (default all). For fetch and cache checks, parallel files (default 1, maximum 16).
+    /// Guest CPUs (default all). For checks and fetches, workers (default 1, maximum 16).
     #[arg(short, long)]
     jobs: Option<usize>,
     /// Use a distribution root without apkg. Use --bootstrap=IMAGE for alpine

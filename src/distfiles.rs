@@ -140,7 +140,7 @@ pub fn fetch_sources(
     } else {
         sources::Mode::Normal
     };
-    obtain(&pkg, settings, &def, mode)
+    obtain(&pkg, settings, &def, mode, settings.jobs.unwrap_or(1))
 }
 
 #[derive(Eq, Hash, PartialEq)]
@@ -155,9 +155,19 @@ struct CheckKey {
 /// Reuse a local check only for the same package, version and parsed
 /// metadata. The expanded URLs and local filenames include PyPI selection.
 #[derive(Default)]
-pub(crate) struct Checks(std::collections::HashMap<CheckKey, Result<(), String>>);
+pub(crate) struct Checks {
+    results: std::collections::HashMap<CheckKey, Result<(), String>>,
+    parallel_packages: bool,
+}
 
 impl Checks {
+    pub(crate) fn new(parallel_packages: bool) -> Self {
+        Self {
+            parallel_packages,
+            ..Self::default()
+        }
+    }
+
     pub(crate) fn verify(
         &mut self,
         pkg: &Package,
@@ -167,8 +177,16 @@ impl Checks {
         if !settings.offline {
             return Ok(());
         }
+        // Share the worker budget across packages or files, never both.
+        // The recipe's NPROC still comes from the original settings.
+        let jobs = if self.parallel_packages {
+            1
+        } else {
+            settings.jobs.unwrap_or(1)
+        };
+        let check = || obtain(pkg, settings, def, sources::Mode::Check, jobs).map(drop);
         if !def.i.source_script.is_empty() {
-            return obtain(pkg, settings, def, sources::Mode::Check).map(drop);
+            return check();
         }
         let key = CheckKey {
             cache: settings.cache_dir.clone(),
@@ -177,10 +195,7 @@ impl Checks {
             upload_sources: settings.upload_sources,
             sources: def.sources.clone(),
         };
-        self.0
-            .entry(key)
-            .or_insert_with(|| obtain(pkg, settings, def, sources::Mode::Check).map(drop))
-            .clone()
+        self.results.entry(key).or_insert_with(check).clone()
     }
 }
 
@@ -189,6 +204,7 @@ fn obtain(
     settings: &Settings,
     def: &Definition,
     mode: sources::Mode,
+    jobs: usize,
 ) -> Result<Vec<Distfile>, String> {
     if !def.i.source_script.is_empty() {
         return Err("source_script needs a guest, cannot determine every download locally".into());
@@ -224,7 +240,6 @@ fn obtain(
             path: file.path,
         })
     };
-    let jobs = settings.jobs.unwrap_or(1);
     let files = if jobs <= 1 && !settings.offline {
         tasks.iter().map(get).collect::<Result<Vec<_>, String>>()?
     } else {

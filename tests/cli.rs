@@ -1434,19 +1434,24 @@ import = ["tool:$PV"]
     f.write("../broken/build.yaml", "bad: [");
     f.write("../notes/azusa.yaml", "metadata");
     f.write("../../azusa/skipped/build.toml", "broken");
-    let (out, err) = f.run(
-        &[
-            "check",
-            "--all",
-            "--all-versions",
-            "--bootstrap",
-            "--targets",
-            "x86_64,arm,amd64",
-            "--json",
-        ],
-        1,
-    );
+    let args = [
+        "check",
+        "--all",
+        "--all-versions",
+        "--bootstrap",
+        "--targets",
+        "x86_64,arm,amd64",
+        "--json",
+    ];
+    let (out, err) = f.run(&args, 1);
     assert!(err.contains("5 of 12"), "{err}");
+    let mut parallel = args.to_vec();
+    parallel.push("-j4");
+    assert_eq!(f.run(&parallel, 1).0, out);
+    let mut cache = args.to_vec();
+    cache.push("--verify-cache");
+    parallel.push("--verify-cache");
+    assert_eq!(f.run(&parallel, 1).0, f.run(&cache, 1).0);
     let rows: Vec<serde_json::Value> = serde_json::from_str(&out).unwrap();
     assert_eq!(rows.len(), 12);
     assert_eq!(rows[0]["package"], "demo/broken");

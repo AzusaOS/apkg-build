@@ -117,6 +117,9 @@ fn versions(inputs: &Inputs, settings: &Settings, all: bool) -> Vec<Option<Strin
 /// categories (`None`). Each target uses the same version and script
 /// selection. The `all_versions` flag visits listed and stable versions or
 /// all script revisions, without guessing versions for wildcard rules.
+/// The first target's explicit [`Settings::jobs`] controls package workers
+/// (default 1, maximum 16). With a single package, each target can use
+/// its own worker budget to verify local source files.
 ///
 /// # Errors
 /// Discovery or target selection failed. Per-recipe errors are in the rows.
@@ -150,6 +153,45 @@ pub fn check_many(
     } else {
         discover(repo, &[])?
     };
+    let workers = first.jobs.unwrap_or(1).clamp(1, 16).min(packages.len());
+    let check =
+        |batch: &[Package]| check_batch(batch, &matrix, all_versions, name.is_none(), workers);
+    let rows = if workers > 1 {
+        // Use small batches for local metadata. Hand out cache checks one
+        // package at a time since file sizes can differ by orders of magnitude.
+        let batch = if targets.iter().any(|s| s.offline) {
+            1
+        } else {
+            packages.len().div_ceil(workers * 4)
+        };
+        let batches: Vec<_> = packages.chunks(batch).collect();
+        crate::parallel::map(
+            &batches,
+            workers,
+            |batch| batch.len() as u64,
+            |batch| check(batch),
+        )
+        .into_iter()
+        .flatten()
+        .collect()
+    } else {
+        check(&packages)
+    };
+    if rows.is_empty() {
+        return Err("no recipes matched".into());
+    }
+    Ok(rows)
+}
+
+fn check_batch(
+    packages: &[Package],
+    targets: &[(Settings, String)],
+    all_versions: bool,
+    skip_empty: bool,
+    workers: usize,
+) -> Vec<CheckResult> {
+    let first = &targets[0].0;
+    let mut matrix = targets.to_vec();
     let mut rows = Vec::new();
     for pkg in packages {
         let mut record = |settings: &Settings,
@@ -170,29 +212,29 @@ pub fn check_many(
             });
         };
         if !first.prefer_script && pkg.has_config() {
-            let inputs = Inputs::read(&pkg);
+            let inputs = Inputs::read(pkg);
             let versions = match &inputs {
                 Ok(inputs) => versions(inputs, first, all_versions),
                 Err(_) => vec![first.version.clone()],
             };
             for version in versions {
-                let mut checks = crate::distfiles::Checks::default();
+                let mut checks = crate::distfiles::Checks::new(workers > 1);
                 for (settings, target) in &mut matrix {
                     settings.version.clone_from(&version);
                     let selection = inputs
                         .as_ref()
                         .map_err(Clone::clone)
                         .and_then(|data| {
-                            super::checked_definition(&pkg, settings, data, &mut checks)
+                            super::checked_definition(pkg, settings, data, &mut checks)
                         })
-                        .map(|def| Selection::from_definition(&pkg, &def));
+                        .map(|def| Selection::from_definition(pkg, &def));
                     record(settings, target, version.clone(), selection);
                 }
             }
         } else {
             let scripts = pkg.scripts();
             // Category trees can contain metadata-only directories.
-            if name.is_none() && scripts.is_empty() {
+            if skip_empty && scripts.is_empty() {
                 continue;
             }
             let selected = if all_versions && !scripts.is_empty() {
@@ -220,8 +262,5 @@ pub fn check_many(
             }
         }
     }
-    if rows.is_empty() {
-        return Err("no recipes matched".into());
-    }
-    Ok(rows)
+    rows
 }
