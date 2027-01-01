@@ -383,8 +383,17 @@ impl Package {
         if self.has_config() && !prefer_script {
             return self.read_config().map(Recipe::Toml);
         }
+        self.select_script(version, prefer_script)
+            .map(Recipe::Script)
+    }
+
+    pub(crate) fn select_script(
+        &self,
+        version: Option<&str>,
+        prefer_script: bool,
+    ) -> Result<Script, String> {
         if let Some(s) = self.script(version) {
-            return Ok(Recipe::Script(s));
+            return Ok(s);
         }
         match version {
             Some(v) => Err(format!(

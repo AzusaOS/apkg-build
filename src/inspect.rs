@@ -5,9 +5,9 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
 use crate::Settings;
-use crate::build::{Definition, apply_env, split_source};
+use crate::build::{Definition, Inputs, apply_env, split_source};
 use crate::plan::{Layout, PHASES, Step};
-use crate::recipe::{Package, Recipe};
+use crate::recipe::{Package, Script};
 use crate::util::{expand, shell_quote};
 
 /// Validate the selected recipe and version using local files only.
@@ -20,7 +20,25 @@ use crate::util::{expand, shell_quote};
 /// # Errors
 /// The target or selected recipe is invalid.
 pub fn check(repo: &Path, name: &str, settings: &Settings) -> Result<(), String> {
-    plan(repo, name, settings).map(drop)
+    let pkg = Package::find(repo, name)?;
+    settings.target()?;
+    if !settings.prefer_script && pkg.has_config() {
+        Inputs::read(&pkg)?.resolve(&pkg, settings, true)?;
+    } else {
+        check_script(
+            &pkg.select_script(settings.version.as_deref(), settings.prefer_script)?,
+            settings,
+        )?;
+    }
+    Ok(())
+}
+
+fn check_script(script: &Script, settings: &Settings) -> Result<(), String> {
+    if settings.strict || settings.upload_sources {
+        return Err("strict verification and source uploads require a declarative recipe".into());
+    }
+    std::fs::File::open(&script.path).map_err(|e| format!("{}: {e}", script.path.display()))?;
+    Ok(())
 }
 
 /// Check a recipe and return a human-readable preview of the selected build.
@@ -49,29 +67,21 @@ pub fn plan(repo: &Path, name: &str, settings: &Settings) -> Result<String, Stri
     for tool in &settings.bootstrap_packages {
         lines.push(format!("Extra tool  {tool}"));
     }
-    match pkg.recipe(settings.version.as_deref(), settings.prefer_script)? {
-        Recipe::Script(_) if settings.strict || settings.upload_sources => {
-            return Err(
-                "strict verification and source uploads require a declarative recipe".into(),
-            );
-        }
-        Recipe::Script(script) => {
-            std::fs::File::open(&script.path)
-                .map_err(|e| format!("{}: {e}", script.path.display()))?;
-            lines.push(format!("Version  {}", script.version));
-            lines.push(format!("Script   {}", script.path.display()));
-            lines.push(format!("SOURCE_DATE_EPOCH={}", pkg.epoch_of(&script.path)));
-            lines.push("The script determines sources and commands at build time.".into());
-        }
-        Recipe::Toml(config) => {
-            let def = Definition::new(&pkg, settings, config)?;
-            lines.push(format!(
-                "Version  {} (rule {})",
-                def.vars["PV"], def.i.version
-            ));
-            lines.push(format!("Recipe   {}", pkg.dir.join(def.file).display()));
-            describe(&def, &mut lines)?;
-        }
+    if !settings.prefer_script && pkg.has_config() {
+        let def = Inputs::read(&pkg)?.resolve(&pkg, settings, false)?;
+        lines.push(format!(
+            "Version  {} (rule {})",
+            def.vars["PV"], def.i.version
+        ));
+        lines.push(format!("Recipe   {}", pkg.dir.join(def.file).display()));
+        describe(&def, &mut lines)?;
+    } else {
+        let script = pkg.select_script(settings.version.as_deref(), settings.prefer_script)?;
+        check_script(&script, settings)?;
+        lines.push(format!("Version  {}", script.version));
+        lines.push(format!("Script   {}", script.path.display()));
+        lines.push(format!("SOURCE_DATE_EPOCH={}", pkg.epoch_of(&script.path)));
+        lines.push("The script determines sources and commands at build time.".into());
     }
     Ok(lines.join("\n"))
 }

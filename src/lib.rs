@@ -97,7 +97,7 @@ pub mod __private {
     pub use crate::recipe::write_atomic;
     pub use crate::util::timestamp;
 }
-use recipe::{Package, Recipe};
+use recipe::Package;
 
 /// Build package `name` (`category/name`, or a name found in one category)
 /// of the recipes repository at `repo`; returns the packages written to
@@ -111,13 +111,14 @@ pub fn build_package(repo: &Path, name: &str, settings: &Settings) -> Result<Vec
     }
     let pkg = Package::find(repo, name)?;
     settings.target()?;
-    match pkg.recipe(settings.version.as_deref(), settings.prefer_script)? {
-        Recipe::Toml(cfg) => BuildEnv::new(&pkg, settings, repo, cfg)?.build(),
-        Recipe::Script(_) if settings.strict || settings.upload_sources => {
-            Err("strict verification and source uploads require a declarative recipe".into())
-        }
-        Recipe::Script(s) => script::build(&pkg, &s, settings, repo),
+    if !settings.prefer_script && pkg.has_config() {
+        return BuildEnv::new(&pkg, settings, repo, build::Inputs::read(&pkg)?)?.build();
     }
+    let script = pkg.select_script(settings.version.as_deref(), settings.prefer_script)?;
+    if settings.strict || settings.upload_sources {
+        return Err("strict verification and source uploads require a declarative recipe".into());
+    }
+    script::build(&pkg, &script, settings, repo)
 }
 
 /// Run an interactive login shell in the build sandbox of `settings`, in

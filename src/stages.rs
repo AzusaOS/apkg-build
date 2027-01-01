@@ -564,9 +564,9 @@ impl Manifest {
                 .map_err(|e| e.to_string())?
                 .as_bytes(),
         )?;
-        pkg.save_metadata(&p.metadata()?)
-            .map_err(|e| e.to_string())?;
-        BuildEnv::new(&pkg, s, repo, cfg)?.build()
+        let meta = p.metadata()?;
+        pkg.save_metadata(&meta).map_err(|e| e.to_string())?;
+        BuildEnv::new(&pkg, s, repo, crate::build::Inputs::toml(cfg, meta))?.build()
     }
 }
 

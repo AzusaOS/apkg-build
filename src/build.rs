@@ -6,6 +6,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
 
 use crate::Port;
 use crate::image::Image;
@@ -481,7 +482,7 @@ pub(crate) struct Definition {
     pub i: Instructions,
     pub base: String,
     pub vars: HashMap<String, String>,
-    pub meta: Metadata,
+    pub meta: Arc<Metadata>,
     pub ncpus: usize,
 }
 
@@ -502,19 +503,55 @@ pub(crate) fn version_vars(pkg: &Package, version: &str) -> HashMap<String, Stri
     .collect()
 }
 
-impl Definition {
-    pub fn new(pkg: &Package, settings: &Settings, config: BuildConfig) -> Result<Self, String> {
-        let meta = pkg.read_metadata()?;
-        sources::validate_hashes(&meta)?;
-        Self::resolve(pkg, settings, &config, meta)
+/// Read the active recipe and its metadata together. In particular, a
+/// legacy YAML recipe embeds both in the same document.
+pub(crate) struct Inputs {
+    pub config: BuildConfig,
+    meta: Arc<Metadata>,
+    file: &'static str,
+    epoch: OnceLock<String>,
+}
+
+impl Inputs {
+    pub fn read(pkg: &Package) -> Result<Self, String> {
+        let inputs = Self::read_for_refresh(pkg)?;
+        sources::validate_hashes(&inputs.meta)?;
+        Ok(inputs)
     }
 
-    fn resolve(
+    fn read_for_refresh(pkg: &Package) -> Result<Self, String> {
+        if pkg.has_yaml() {
+            let (config, meta) = crate::convert::read_yaml(pkg)?;
+            Ok(Self {
+                file: crate::recipe::BUILD_YAML,
+                ..Self::toml(config, meta)
+            })
+        } else {
+            Ok(Self::toml(pkg.read_config()?, pkg.read_metadata()?))
+        }
+    }
+
+    pub fn toml(config: BuildConfig, meta: Metadata) -> Self {
+        Self {
+            config,
+            meta: Arc::new(meta),
+            file: crate::recipe::BUILD_TOML,
+            epoch: OnceLock::new(),
+        }
+    }
+
+    pub fn resolve(
+        &self,
         pkg: &Package,
         settings: &Settings,
-        config: &BuildConfig,
-        meta: Metadata,
-    ) -> Result<Self, String> {
+        check_only: bool,
+    ) -> Result<Definition, String> {
+        let Self {
+            config,
+            meta,
+            file,
+            epoch,
+        } = self;
         let version = match &settings.version {
             Some(v) => v.clone(),
             None => config
@@ -523,11 +560,6 @@ impl Definition {
                 .and_then(|v| v.latest())
                 .ok_or_else(|| format!("no versions defined for {}", pkg.full_name))?
                 .to_string(),
-        };
-        let file = if pkg.has_yaml() {
-            crate::recipe::BUILD_YAML
-        } else {
-            crate::recipe::BUILD_TOML
         };
         if version.is_empty() || version.contains('/') {
             return Err(format!("{}: invalid version {version:?}", pkg.full_name));
@@ -553,10 +585,24 @@ impl Definition {
         let workdir = format!("{base}/work");
         let dist = format!("{base}/dist");
         let temp = format!("{base}/temp");
-        let epoch = settings.stage.map_or_else(
-            || pkg.epoch_of(&pkg.dir.join(file)),
-            |(_, epoch)| epoch.to_string(),
-        );
+        // A plain check does not display the epoch. Avoid forking git unless
+        // a conditional or expansion could depend on it.
+        let epoch = if let Some((_, epoch)) = settings.stage {
+            Some(epoch.to_string())
+        } else if check_only
+            && !instruction_lists(&mut i)
+                .into_iter()
+                .flatten()
+                .any(|s| s.contains("SOURCE_DATE_EPOCH"))
+        {
+            None
+        } else {
+            Some(
+                epoch
+                    .get_or_init(|| pkg.epoch_of(&pkg.dir.join(file)))
+                    .clone(),
+            )
+        };
         let rel_dir = pkg.full_name.clone();
         let basedir = format!("{GUEST_RECIPES}/{rel_dir}");
 
@@ -580,7 +626,6 @@ impl Definition {
             ),
             ("PKG_CONFIG_LIBDIR", format!("/pkg/main/azusa.symlinks.core.{os}.{arch}/pkgconfig")),
             ("XDG_DATA_DIRS", "/usr/share".into()),
-            ("SOURCE_DATE_EPOCH", epoch),
             // as common/init.sh has them, for hooks and its helpers
             ("LIB_SUFFIX", libsuffix.to_string()),
             ("CHPATH", workdir),
@@ -594,6 +639,9 @@ impl Definition {
         .into_iter()
         .map(|(k, v)| (k.to_string(), v)));
 
+        if let Some(value) = epoch {
+            vars.insert("SOURCE_DATE_EPOCH".into(), value);
+        }
         if let Some((stage, _)) = settings.stage {
             vars.insert("APKG_STAGE".into(), stage.to_string());
             vars.insert("BOOTSTRAP_ABI".into(), target.abi.name.into());
@@ -645,7 +693,7 @@ impl Definition {
                     if name.is_empty() {
                         return Err("empty PyPI project name".into());
                     }
-                    pypi_filename(name, &source_vars["PV"], &meta)
+                    pypi_filename(name, &source_vars["PV"], meta)
                         .unwrap_or_else(|| format!("{}-{}.tar.gz", name, source_vars["PV"]))
                 }
                 None => {
@@ -666,12 +714,12 @@ impl Definition {
             }
         }
         i.patches = patch_files(pkg, &i.patches)?;
-        Ok(Self {
+        Ok(Definition {
             file,
             i,
             base,
             vars,
-            meta,
+            meta: Arc::clone(meta),
             ncpus,
         })
     }
@@ -802,8 +850,8 @@ pub(crate) fn apply_env(vars: &mut HashMap<String, String>, env: &[String]) {
     }
 }
 
-fn apply_conditionals(i: &mut Instructions, v: &HashMap<String, String>) {
-    for list in [
+fn instruction_lists(i: &mut Instructions) -> [&mut Vec<String>; 19] {
+    [
         &mut i.env,
         &mut i.source,
         &mut i.source_script,
@@ -823,7 +871,14 @@ fn apply_conditionals(i: &mut Instructions, v: &HashMap<String, String>) {
         &mut i.install_pre,
         &mut i.install_post,
         &mut i.post_load,
-    ] {
+    ]
+}
+
+fn apply_conditionals(i: &mut Instructions, v: &HashMap<String, String>) {
+    for list in instruction_lists(i) {
+        if list.is_empty() || !list.iter().any(|s| s.contains('?')) {
+            continue;
+        }
         *list = filter_conditionals(list, v);
     }
 }
@@ -885,9 +940,11 @@ impl<'a> BuildEnv<'a> {
         pkg: &'a Package,
         settings: &'a Settings,
         repo: &Path,
-        config: BuildConfig,
+        inputs: Inputs,
     ) -> Result<Self, String> {
-        Self::from_definition(pkg, settings, repo, Definition::new(pkg, settings, config)?)
+        let def = inputs.resolve(pkg, settings, false)?;
+        drop(inputs);
+        Self::from_definition(pkg, settings, repo, def)
     }
 
     fn from_definition(
@@ -915,7 +972,7 @@ impl<'a> BuildEnv<'a> {
             pkg,
             settings,
             vm,
-            meta,
+            meta: Arc::unwrap_or_clone(meta),
             i,
             version,
             os: vars["OS"].clone(),
@@ -1354,10 +1411,10 @@ pub fn refresh_hashes(repo: &Path, name: &str, settings: &Settings) -> Result<()
     }
     settings.target()?;
     // A refresh must be able to repair malformed digest strings.
-    let mut def = Definition::resolve(&pkg, settings, &pkg.read_config()?, pkg.read_metadata()?)?;
+    let mut def = Inputs::read_for_refresh(&pkg)?.resolve(&pkg, settings, false)?;
     let (vars, meta, entries) = if def.i.source_script.is_empty() {
         apply_env(&mut def.vars, &def.i.env);
-        (def.vars, def.meta, def.i.source)
+        (def.vars, Arc::unwrap_or_clone(def.meta), def.i.source)
     } else {
         let mut env = BuildEnv::from_definition(&pkg, settings, repo, def)?;
         let result = env.init_dir().and_then(|()| {

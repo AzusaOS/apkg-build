@@ -661,3 +661,37 @@ source = ['http://{addr}/test']
     task.join().unwrap();
     f.run(&check, 0);
 }
+
+#[test]
+fn plain_check_avoids_git_until_a_rule_uses_the_epoch() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = Fixture::new();
+    let git = f.0.join("git");
+    fs::write(
+        &git,
+        "#!/bin/sh\necho called >> \"$GIT_LOG\"\necho 123456\n",
+    )
+    .unwrap();
+    fs::set_permissions(&git, fs::Permissions::from_mode(0o755)).unwrap();
+    let log = f.0.join("git-calls");
+    let check = || {
+        f.cli()
+            .env("GIT_LOG", &log)
+            .env("PATH", &f.0)
+            .args(["check", "pkg"])
+            .output()
+            .unwrap()
+    };
+    let recipe = "[versions]\nlist=['1']\n[[build]]\nversion='*'\nengine='make'\n";
+    f.write("build.toml", recipe);
+    assert!(check().status.success());
+    assert!(!log.exists());
+    f.write(
+        "build.toml",
+        format!("{recipe}patches=['SOURCE_DATE_EPOCH:123456?missing.patch']"),
+    );
+    let result = check();
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("missing.patch"));
+    assert_eq!(fs::read_to_string(log).unwrap(), "called\n");
+}
