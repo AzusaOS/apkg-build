@@ -400,6 +400,9 @@ apkg-build check --strict sys-libs/zlib     # after declaring outputs in the rec
 apkg-build build --strict --offline sys-libs/zlib
 ```
 
+Each `source_script` snippet runs in its own Bash process with `set -eo pipefail`
+and prints one source per line. A failed snippet stops source discovery.
+
 `refresh-hashes` fetches the selected version's files directly from upstream
 and updates their records together. It bypasses cached content and mirrors.
 Static URLs require no guest. A `source_script` runs in the selected guest

@@ -447,13 +447,20 @@ pub fn detect_engine(
 /// environment is put back as it was afterwards, so the build's variables
 /// win over init.sh's. `$0` must be `{PN}-{PV}.sh`, as init.sh derives the
 /// version from it. `set -eo pipefail` stays on, as in scripts.
-pub const HOOK_PRELUDE: &str = r#"__apkg_env="$(export -p)"
+pub const HOOK_PRELUDE: &str = r#"set -eo pipefail
+__apkg_env="$(export -p)"
 __apkg_cwd="$PWD"
 builtin cd "$BASEDIR" || exit 1
 rm() { :; }
 mkdir() { :; }
 cd() { :; }
 source "$ROOTDIR/common/init.sh"
+# A custom helper can turn errexit off. Preserve its exit status and
+# restore the runner's contract before executing the hook.
+__apkg_status=$?
+set -eo pipefail
+if (( __apkg_status != 0 )); then exit "$__apkg_status"; fi
+unset __apkg_status
 unset -f rm mkdir cd
 eval "$__apkg_env"
 builtin cd "$__apkg_cwd" || exit 1

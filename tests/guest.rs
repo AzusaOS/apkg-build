@@ -102,6 +102,40 @@ fn file(image: &Path, name: &str) -> Vec<u8> {
 
 #[test]
 #[ignore = "warm Debian amd64 bootstrap, then cargo test --test guest -- --ignored"]
+fn failed_hooks_and_source_pipelines_never_publish() {
+    let mut f = Fixture::new("hook-failures");
+    f.settings.strict = true;
+    let recipe = r#"
+[versions]
+list = ["1"]
+[[build]]
+version = "*"
+outputs = ["core"]
+script = '''
+false | true
+mkdir -p "$D/pkg/main/$PKG.core.$PVRF"
+'''
+"#;
+    f.write("fixture/demo/build.toml", recipe);
+    fs::remove_file(f.repo.join("common/init.sh")).unwrap();
+    assert!(f.build("demo").unwrap_err().contains("hook"));
+    for init in [":", "set +eo pipefail", "set +e\nfalse"] {
+        f.write("common/init.sh", init);
+        assert!(f.build("demo").unwrap_err().contains("hook"));
+    }
+    f.write("common/init.sh", ":");
+    for snippet in ["false; true", "false | true"] {
+        f.write(
+            "fixture/demo/build.toml",
+            &format!("{recipe}\nsource_script = ['{snippet}']"),
+        );
+        assert!(f.build("demo").unwrap_err().contains("source_script"));
+    }
+    assert_eq!(fs::read_dir(&f.settings.out_dir).unwrap().count(), 0);
+}
+
+#[test]
+#[ignore = "warm Debian amd64 bootstrap, then cargo test --test guest -- --ignored"]
 fn make_hooks_yaml_epoch_and_reloaded_aliases() {
     let f = Fixture::new("make");
     let recipe = f.write(

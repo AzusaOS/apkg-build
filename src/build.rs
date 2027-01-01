@@ -945,7 +945,13 @@ impl<'a> BuildEnv<'a> {
     /// Run a shell snippet quietly and return its stdout.
     pub fn capture(&self, dir: &str, script: &str) -> Result<String, String> {
         let mut out = String::new();
-        let argv = ["/bin/bash".to_string(), "-c".into(), script.into()];
+        let argv = [
+            "/bin/bash".to_string(),
+            "-eo".into(),
+            "pipefail".into(),
+            "-c".into(),
+            script.into(),
+        ];
         self.vm
             .run(dir, &argv, &self.full_env(), Output::Capture(&mut out))?;
         Ok(out)
@@ -1421,8 +1427,8 @@ pub(crate) fn split_source(u: &str) -> (String, String) {
     match u.split_once(" -> ") {
         Some((url, f)) => (url.trim().to_string(), f.trim().to_string()),
         None => {
-            let base = u.rsplit('/').next().unwrap_or(u);
-            let base = base.split(['?', '#']).next().unwrap_or(base);
+            let path = u.split(['?', '#']).next().unwrap_or(u);
+            let base = path.rsplit('/').next().unwrap_or(path);
             (u.to_string(), base.to_string())
         }
     }
@@ -1504,6 +1510,10 @@ mod tests {
 
     #[test]
     fn sources() {
+        for tail in ["?redirect=/stable/current", "#/download", "?x=1#fragment/"] {
+            let url = format!("https://example.org/file.tar.gz{tail}");
+            assert_eq!(split_source(&url), (url, "file.tar.gz".into()));
+        }
         assert_eq!(
             split_source("https://x/a/b-1.tar.gz?raw=1"),
             ("https://x/a/b-1.tar.gz?raw=1".into(), "b-1.tar.gz".into())
