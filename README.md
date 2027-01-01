@@ -116,6 +116,26 @@ commands. It leaves extraction-dependent paths symbolic. Scripts receive
 selection and readability checks only. Auto-detection, dynamic sources, hook
 effects and actual archive contents require a build.
 
+```bash
+apkg-build check --all
+apkg-build check sys-libs/zlib --all-versions --targets amd64,arm64
+apkg-build check --all --all-versions --all-targets --bootstrap --json > checks.json
+```
+
+`--all` visits the [bulk categories](#recipe-repository), skipping directories
+with no recipe. `--all-versions` visits distinct listed and stable versions
+or each script revision in version order. With `--script --all` only packages
+with matching scripts are considered. A wildcard rule without a version
+list still needs `-V`. Use `--bootstrap` or `--unsigned-root` to inspect the
+32-bit ARM targets. Architecture aliases are deduplicated in command-line order.
+
+`check --json` writes an array even for a single check. Entries give the
+package, version, target, root and error (`null` on success). Successful
+rows include the recipe, engine, matching rule, expanded sources and file
+metadata, deferred source scripts, imports, options, outputs and patches.
+Checks continue after individual failures and return status 1 if any failed.
+The Rust API exposes the same rows through `inspect::check_many`.
+
 Invalid arguments exit with status 2. A failed command exits with status 1.
 Bulk conversion reports failures even when other packages succeed. `outdated`
 reports unknown upstream versions separately and fails on query errors.

@@ -478,6 +478,7 @@ pub struct BuildEnv<'a> {
 /// The parts of a recipe resolved on the host before creating a sandbox.
 /// Inspection and execution use the same version, variables and patch order.
 pub(crate) struct Definition {
+    pub sources: Vec<(String, Option<String>)>,
     pub file: &'static str,
     pub i: Instructions,
     pub base: String,
@@ -673,6 +674,7 @@ impl Inputs {
             *dependency = value;
         }
         let mut names = std::collections::HashSet::new();
+        let mut sources = Vec::with_capacity(i.source.len());
         for entry in &i.source {
             let source = expand(entry, &source_vars);
             let name = match source.strip_prefix("git+") {
@@ -686,6 +688,7 @@ impl Inputs {
                     if settings.strict || settings.offline {
                         return Err("git+ sources are unavailable in strict or offline mode".into());
                     }
+                    sources.push((source, None));
                     continue;
                 }
                 None if source == "pypi" || source.starts_with("pypi:") => {
@@ -712,9 +715,11 @@ impl Inputs {
                     "{name}: duplicate download name, use `URL -> name`"
                 ));
             }
+            sources.push((source, Some(name)));
         }
         i.patches = patch_files(pkg, &i.patches)?;
         Ok(Definition {
+            sources,
             file,
             i,
             base,
@@ -954,6 +959,7 @@ impl<'a> BuildEnv<'a> {
         definition: Definition,
     ) -> Result<Self, String> {
         let Definition {
+            sources: _,
             i,
             base,
             vars,

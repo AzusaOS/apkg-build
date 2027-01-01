@@ -279,6 +279,19 @@ pub enum Recipe {
     Script(Script),
 }
 
+pub(crate) fn choose_script<'a>(
+    scripts: &'a [Script],
+    version: Option<&str>,
+) -> Option<&'a Script> {
+    match version {
+        None => scripts.last(),
+        Some(v) => scripts
+            .iter()
+            .rev()
+            .find(|s| s.version == v || strip_revision(&s.version) == v),
+    }
+}
+
 impl Package {
     /// Look `name` up in `repo`: `category/name`, or a bare name found in
     /// exactly one category.
@@ -366,15 +379,7 @@ impl Package {
     /// The script building `version` (its version with or without the
     /// `-rN` revision), or the newest one.
     pub fn script(&self, version: Option<&str>) -> Option<Script> {
-        let scripts = self.scripts();
-        match version {
-            None => scripts.last().cloned(),
-            Some(v) => scripts
-                .iter()
-                .rev()
-                .find(|s| s.version == v || strip_revision(&s.version) == v)
-                .cloned(),
-        }
+        choose_script(&self.scripts(), version).cloned()
     }
 
     /// How to build the package: `build.toml` unless `prefer_script` (or

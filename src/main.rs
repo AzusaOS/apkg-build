@@ -35,10 +35,14 @@ enum Cmd {
         #[arg(long, conflicts_with_all = ["offline", "script"])]
         upload_sources: bool,
     },
-    /// Validate the selected local recipe without running a VM or fetching sources.
-    Check(InspectOpts),
+    /// Validate local recipes without running a VM or fetching sources.
+    Check(CheckOpts),
     /// Show selected rules, variables, sources and commands without running them.
-    Plan(InspectOpts),
+    Plan {
+        package: String,
+        #[command(flatten)]
+        opts: InspectOpts,
+    },
     /// Re-download upstream sources and replace their recorded hashes without building.
     RefreshHashes {
         package: String,
@@ -281,7 +285,6 @@ impl TargetOpts {
 
 #[derive(Args)]
 struct InspectOpts {
-    package: String,
     #[command(flatten)]
     target: TargetOpts,
     /// Select the .sh script even if a declarative recipe exists.
@@ -290,6 +293,86 @@ struct InspectOpts {
     /// Check the declared outputs and recorded hashes of static sources.
     #[arg(long, conflicts_with = "script")]
     strict: bool,
+}
+
+#[derive(Args)]
+struct CheckOpts {
+    /// Package name or category/name.
+    #[arg(required_unless_present = "all", conflicts_with = "all")]
+    package: Option<String>,
+    /// Check every package in the standard bulk categories.
+    #[arg(long)]
+    all: bool,
+    /// Check all listed and stable versions or every script revision.
+    #[arg(long, conflicts_with = "version")]
+    all_versions: bool,
+    /// Check each built-in target (use --bootstrap or --unsigned-root).
+    #[arg(long, conflicts_with_all = ["arch", "port", "targets"])]
+    all_targets: bool,
+    /// Comma-separated architectures, e.g. amd64,arm64.
+    #[arg(long, value_delimiter = ',', conflicts_with_all = ["arch", "port"])]
+    targets: Vec<String>,
+    /// Write one JSON array, including failed selections, to stdout.
+    #[arg(long)]
+    json: bool,
+    #[command(flatten)]
+    opts: InspectOpts,
+}
+
+impl CheckOpts {
+    fn run(self, repo: &Path) -> Result<(), String> {
+        let settings = self.opts.settings();
+        let arches = if self.all_targets {
+            apkg_build::architectures().map(str::to_owned).collect()
+        } else {
+            self.targets
+        };
+        if !self.json
+            && !self.all_versions
+            && arches.is_empty()
+            && let Some(pkg) = &self.package
+        {
+            inspect::check(repo, pkg, &settings)?;
+            info!("{pkg} passed local checks");
+            return Ok(());
+        }
+        let mut matrix = Vec::new();
+        if arches.is_empty() {
+            matrix.push(settings);
+        } else {
+            for arch in arches {
+                let mut s = settings.clone();
+                s.arch = Settings::new(&arch).arch;
+                if !matrix.iter().any(|prev| prev.arch == s.arch) {
+                    matrix.push(s);
+                }
+            }
+        }
+        let rows = inspect::check_many(repo, self.package.as_deref(), &matrix, self.all_versions)?;
+        if self.json {
+            serde_json::to_writer(std::io::stdout().lock(), &rows).map_err(|e| e.to_string())?;
+            println!();
+        }
+        let mut failed = 0;
+        for row in &rows {
+            if let Some(error) = &row.error {
+                if !self.json {
+                    info!(
+                        "{} {} ({}): {error}",
+                        row.package,
+                        row.version.as_deref().unwrap_or("default"),
+                        row.target
+                    );
+                }
+                failed += 1;
+            }
+        }
+        if failed > 0 {
+            return Err(format!("{failed} of {} local checks failed", rows.len()));
+        }
+        info!("{} local checks passed", rows.len());
+        Ok(())
+    }
 }
 
 impl InspectOpts {
@@ -400,7 +483,7 @@ fn run(cmd: Cmd) -> Result<i32, String> {
     }
     let local_only = match &cmd {
         Cmd::Build { opts, .. } | Cmd::Shell { opts, .. } => opts.offline,
-        Cmd::Check(_) | Cmd::Plan(_) => true,
+        Cmd::Check(_) | Cmd::Plan { .. } => true,
         Cmd::Outdated { offline, .. } => *offline,
         Cmd::Convert(opts) | Cmd::Migrate(opts) => opts.dry_run,
         _ => false,
@@ -427,11 +510,10 @@ fn run(cmd: Cmd) -> Result<i32, String> {
                 info!("Package: {}", path.display());
             }
         }
-        Cmd::Check(opts) => {
-            inspect::check(&repo, &opts.package, &opts.settings())?;
-            info!("{} passed local checks", opts.package);
+        Cmd::Check(opts) => opts.run(&repo)?,
+        Cmd::Plan { package, opts } => {
+            println!("{}", inspect::plan(&repo, &package, &opts.settings())?)
         }
-        Cmd::Plan(opts) => println!("{}", inspect::plan(&repo, &opts.package, &opts.settings())?),
         Cmd::RefreshHashes { package, target } => {
             apkg_build::refresh_hashes(&repo, &package, &target.settings())?;
         }

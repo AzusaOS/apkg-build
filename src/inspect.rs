@@ -1,5 +1,7 @@
 //! Inspect the selected recipe without running a guest, evaluating scripts,
 //! fetching sources or changing the checkout.
+mod matrix;
+pub use matrix::{CheckResult, Selection, Source, check_many};
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
@@ -41,6 +43,14 @@ fn check_script(script: &Script, settings: &Settings) -> Result<(), String> {
     Ok(())
 }
 
+fn root_name(settings: &Settings) -> &str {
+    if settings.unsigned_root {
+        "unsigned packages only"
+    } else {
+        settings.bootstrap.as_deref().unwrap_or("AzusaOS")
+    }
+}
+
 /// Check a recipe and return a human-readable preview of the selected build.
 /// Variable expansions use values known before the guest starts.
 ///
@@ -52,14 +62,7 @@ pub fn plan(repo: &Path, name: &str, settings: &Settings) -> Result<String, Stri
     let mut lines = vec![
         format!("Package  {}", pkg.full_name),
         format!("Target   {}", target.platform),
-        format!(
-            "Root     {}",
-            if settings.unsigned_root {
-                "unsigned packages only"
-            } else {
-                settings.bootstrap.as_deref().unwrap_or("AzusaOS")
-            }
-        ),
+        format!("Root     {}", root_name(settings)),
     ];
     for path in &settings.unsigned {
         lines.push(format!("Unsigned {}", path.display()));

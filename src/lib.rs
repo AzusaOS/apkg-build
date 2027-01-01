@@ -90,6 +90,11 @@ pub fn host_arch() -> &'static str {
     vm::host_arch()
 }
 
+/// Canonical names of the built-in package targets, in display order.
+pub fn architectures() -> impl Iterator<Item = &'static str> {
+    vm::TARGETS.iter().map(|t| t.name)
+}
+
 /// Not API: what [`info!`] and the `apkg-build` binary reach, which may
 /// change in any release.
 #[doc(hidden)]

@@ -695,3 +695,63 @@ fn plain_check_avoids_git_until_a_rule_uses_the_epoch() {
     assert!(String::from_utf8_lossy(&result.stderr).contains("missing.patch"));
     assert_eq!(fs::read_to_string(log).unwrap(), "called\n");
 }
+
+#[test]
+fn bulk_check_reports_each_selection_and_continues_after_errors() {
+    let f = Fixture::new();
+    f.write(
+        "build.toml",
+        r#"
+[versions]
+list = ["1.10", "1.9", "1.10"]
+stable = "1.8"
+[[build]]
+version = "*"
+engine = "make"
+source = ["https://example.invalid/$P.tar.gz"]
+patches = ["ARCH:arm?missing.patch"]
+import = ["tool:$PV"]
+"#,
+    );
+    f.write("../tool/tool-1-r1.sh", ":");
+    f.write("../tool/tool-1-r2.sh", ":");
+    f.write("../broken/build.yaml", "bad: [");
+    f.write("../notes/azusa.yaml", "metadata");
+    f.write("../../azusa/skipped/build.toml", "broken");
+    let (out, err) = f.run(
+        &[
+            "check",
+            "--all",
+            "--all-versions",
+            "--bootstrap",
+            "--targets",
+            "x86_64,arm,amd64",
+            "--json",
+        ],
+        1,
+    );
+    assert!(err.contains("5 of 12"), "{err}");
+    let rows: Vec<serde_json::Value> = serde_json::from_str(&out).unwrap();
+    assert_eq!(rows.len(), 12);
+    assert_eq!(rows[0]["package"], "demo/broken");
+    assert!(rows[0]["error"].as_str().unwrap().contains("build.yaml"));
+    assert_eq!(rows[2]["version"], "1.8");
+    assert_eq!(rows[4]["imports"][0], "tool:1.9");
+    assert_eq!(rows[6]["sources"][0]["file"], "pkg-1.10.tar.gz");
+    assert_eq!(rows[6]["target"], "linux.amd64");
+    assert!(rows[7]["error"].as_str().unwrap().contains("missing.patch"));
+    assert_eq!(rows[8]["engine"], "script");
+    assert_eq!(rows[10]["version"], "1-r2");
+    let (text, err) = f.run(&["check", "demo/pkg", "--bootstrap", "--all-targets"], 1);
+    assert!(text.is_empty());
+    assert!(
+        err.contains("1 of 5") && err.contains("linux.arm") && err.contains("missing.patch"),
+        "{err}"
+    );
+    let single: serde_json::Value =
+        serde_json::from_str(&f.run(&["check", "pkg", "--arch", "amd64", "--json"], 0).0).unwrap();
+    assert_eq!(single[0]["version"], "1.10");
+    f.run(&["check", "pkg", "--all"], 2);
+    f.run(&["check", "pkg", "--all-versions", "-V", "1"], 2);
+    f.run(&["check", "pkg", "--targets", "arm", "--arch", "arm64"], 2);
+}
