@@ -346,7 +346,7 @@ totals do not inspect local caches or contact the registry. The library API is `
 
 ## Parallel package builds
 
-Stage 1 always runs in order because a job can use packages built earlier
+Stage 1 normally runs in order because a job can use packages built earlier
 in the same stage. In stages 2 and 3 each guest sees only the preceding
 generation. Use `--package-jobs` to build up to 16 packages concurrently
 in these two stages. The default is one. The Rust equivalent is
@@ -371,6 +371,38 @@ number of workers or return to one. A partial parallel stage can have
 finished jobs beyond the first gap. Use a version supporting parallel
 builds to resume it. The builder verifies all saved archives before
 starting new jobs in that stage.
+
+### Rebuilding from a fixed seed
+
+Use `--fixed-seed` to repeat a build against a complete unsigned
+toolchain. This lets `--package-jobs` parallelize stage 1. Every recipe
+sees the same original seed, even if a replacement has finished or the
+build has been resumed. By default a stage 1 replacement is visible to
+all subsequent builds in that stage.
+
+For example, after a completed amd64 run in `./base`, build one more
+generation and test for byte-identical packages.
+
+```bash
+seed=(bootstrap --arch amd64 --manifest run-1.toml --offline --unsigned-root
+      --unsigned ./base/stage3 --fixed-seed --through 1 --out-dir ./rebuild)
+"$bin" "${seed[@]}" --package-jobs 4 -j4
+"$bin" "${seed[@]}" --verify-only --json -j4 >rebuild.json
+"$bin" compare --require-identical -j4 ./base/stage3 ./rebuild/stage1
+```
+
+Keep the seed files unchanged. They must already supply every dependency.
+Use the same seed options for verification and resume. The checkpoint
+records the choice in `fixed_seed`. A run cannot switch modes. The planner
+uses the primary source size to schedule larger packages first when no
+previous build timings are available.
+
+This is still stage 1 of a new workspace. Scripts see `APKG_STAGE=1`.
+The example assumes a warm source cache and scripts that can use the
+same inputs on every pass. The final comparison returns 3 on differences.
+Omit `--through 1` to continue with the usual stages 2 and 3. The equivalent
+library settings are `Settings::unsigned_root` and `Settings::fixed_seed`
+both set to `true`, with the seed paths in `Settings::unsigned`.
 
 ## Stopping and continuing
 

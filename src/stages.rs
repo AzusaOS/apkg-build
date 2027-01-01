@@ -137,6 +137,8 @@ impl Entry {
 #[serde(deny_unknown_fields)]
 struct State {
     identity: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    fixed_seed: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     image_digest: Option<String>,
     completed: Vec<Completed>,
@@ -307,6 +309,9 @@ impl Manifest {
         if !(1..=3).contains(&through) {
             return Err("choose a final stage from 1 to 3".into());
         }
+        if settings.fixed_seed && !settings.unsigned_root {
+            return Err("a fixed seed requires an unsigned root".into());
+        }
         if settings.unsigned_root {
             settings.target()?;
         }
@@ -317,7 +322,9 @@ impl Manifest {
     }
 
     fn seed(settings: &Settings) -> String {
-        if settings.unsigned_root {
+        if settings.fixed_seed {
+            "fixed unsigned seed".into()
+        } else if settings.unsigned_root {
             "unsigned packages only".into()
         } else {
             bootstrap::image_ref(settings.bootstrap.as_deref().unwrap_or("debian"))
@@ -332,8 +339,9 @@ impl Manifest {
     }
 
     /// Like [`Self::run`], with 1–16 concurrent packages in stages 2 and 3.
-    /// Stage 1 is always sequential. Each later guest sees only the preceding
-    /// generation. Completed packages are checkpointed as soon as they finish.
+    /// Stage 1 runs sequentially unless [`Settings::fixed_seed`] is set.
+    /// Each later guest sees only the preceding generation. Completed
+    /// packages are checkpointed as soon as they finish.
     /// [`Settings::jobs`] limits CPUs per guest, not the number of packages.
     ///
     /// # Errors
@@ -383,7 +391,7 @@ impl Manifest {
         let path = root.join("bootstrap.json");
         let (identity, seeds) = self.identity(settings, &target)?;
         let seed = Self::seed(settings);
-        let mut state = self.open_state(root, &path, identity, resume)?;
+        let mut state = self.open_state(root, &path, identity, settings.fixed_seed, resume)?;
         let repo = root.join(".recipes");
         mkdir(&repo.join("common"))?;
         write(&repo.join("common/init.sh"), INIT.as_bytes())?;
@@ -412,7 +420,8 @@ impl Manifest {
             s.bootstrap = (!s.unsigned_root).then(|| seed.clone());
             s.out_dir = dir.clone();
             s.strict = true;
-            if stage == 1 {
+            let incremental = stage == 1 && !settings.fixed_seed;
+            if incremental {
                 if !s.unsigned_root && !todo.is_empty() {
                     let image = state.seed_reference(&seed)?;
                     let prepared = bootstrap::prepare_with_offline(
@@ -449,14 +458,14 @@ impl Manifest {
                 }
             } else if !todo.is_empty() {
                 s.bootstrap_packages.clear();
-                s.offline = true;
+                s.offline = stage > 1 || settings.offline;
                 s.unsigned = previous;
                 self.rebuild(&repo, &s, &path, &mut state, todo, package_jobs)?;
             }
             if state.completed.len() < end {
                 return Ok(false);
             }
-            if stage > 1 {
+            if !incremental {
                 // Restore the manifest's precedence regardless of finish order.
                 produced = state.completed[first..end]
                     .iter()
@@ -534,11 +543,12 @@ impl Manifest {
         root: &Path,
         path: &Path,
         identity: String,
+        fixed_seed: bool,
         resume: bool,
     ) -> Result<State, String> {
         let state = if resume {
             let state = State::read(path)?;
-            if state.identity != identity {
+            if state.identity != identity || state.fixed_seed != fixed_seed {
                 return Err(
                     "bootstrap target, seed, helper or epoch changed, use a fresh output directory"
                         .into(),
@@ -558,6 +568,7 @@ impl Manifest {
             }
             let state = State {
                 identity,
+                fixed_seed,
                 ..State::default()
             };
             state.save(path)?;
@@ -574,7 +585,8 @@ impl Manifest {
         let first_gap = state.completed.len();
         let current = first_gap / self.package.len();
         for (&index, done) in &state.ready {
-            if !(1..=2).contains(&current)
+            if current > 2
+                || (current == 0 && !state.fixed_seed)
                 || index <= first_gap
                 || index / self.package.len() != current
                 || done.guest_check.is_some()

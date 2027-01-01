@@ -383,9 +383,11 @@ own packages before the next starts. Stages 2 and 3 run offline. The
 result is a build environment. A boot kernel and a full desktop system
 are outside this package list.
 
-Stage 1 runs in order. To rebuild multiple packages at a time in stages
-2 and 3, use `--package-jobs 3 -j4` for three guests with four CPUs each.
-The default is one guest. To rebuild manuals, translations and Python's
+Stage 1 normally runs in order. To rebuild multiple packages at a time in
+stages 2 and 3, use `--package-jobs 3 -j4` for three guests with four CPUs
+each. The default is one guest. With a complete unsigned toolchain,
+[`--fixed-seed`](bootstrap/README.md#rebuilding-from-a-fixed-seed) lets
+stage 1 use the same parallel workers. To rebuild manuals, translations and Python's
 optional `_crypt` module, see the [extended toolchain](bootstrap/README.md#extended-toolchain).
 
 Use `--through 1` or `--through 2` to stop after a stage, or `--max-builds 5`

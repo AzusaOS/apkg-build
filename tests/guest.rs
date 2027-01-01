@@ -615,6 +615,22 @@ echo "$APKG_STAGE" >"$D$core/generation"
     assert!(!next.out_dir.exists());
     manifest.run(&next, 1, false).unwrap();
     manifest.run(&next, 1, true).unwrap();
+    // In fixed mode the second package must see the original generation 3
+    // even after generation 1's replacement has been saved and resumed.
+    let pinned = Manifest::parse(&text.replace(r#"test "$n" = 1"#, r#"test "$n" = 3"#)).unwrap();
+    let mut fixed = next.clone();
+    fixed.fixed_seed = true;
+    assert!(manifest.verify(&fixed, 1).unwrap_err().contains("seed"));
+    fixed.out_dir = f.root.join("fixed");
+    assert!(!pinned.run_batch(&fixed, 1, false, 2, Some(1)).unwrap());
+    assert_eq!(pinned.verify_recorded(&fixed, 1).unwrap(), 2);
+    fixed.fixed_seed = false;
+    assert!(pinned.run(&fixed, 1, true).unwrap_err().contains("seed"));
+    fixed.fixed_seed = true;
+    pinned.run_with_jobs(&fixed, 2, true, 2).unwrap();
+    let verified = pinned.verify_status(&fixed, 2, false).unwrap();
+    assert!(verified.fixed_seed);
+    assert_eq!(verified.guest_checks_passed, Some(vec![1, 2]));
     if arch == "amd64" {
         check_unsigned_providers(&mut f, next.clone());
     }

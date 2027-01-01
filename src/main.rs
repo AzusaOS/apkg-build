@@ -193,6 +193,9 @@ struct BootstrapOpts {
     /// Also start stage 1 from an existing unsigned toolchain, without an image.
     #[arg(long, requires = "unsigned", conflicts_with = "image")]
     unsigned_root: bool,
+    /// Give all stage 1 jobs the same complete unsigned seed, allowing concurrent builds.
+    #[arg(long, requires = "unsigned_root", conflicts_with_all = ["fetch_only", "test_root", "prepare_only"])]
+    fixed_seed: bool,
     /// Seed stage 1 with an unsigned package or directory. Repeatable.
     #[arg(long, value_name = "PATH")]
     unsigned: Vec<PathBuf>,
@@ -250,7 +253,7 @@ struct BootstrapOpts {
     /// CPUs per guest. Also controls concurrent transfers and checkpoint hashes (default 1, maximum 16).
     #[arg(short, long)]
     jobs: Option<usize>,
-    /// Concurrent packages in stages 2 and 3 (1–16, default 1). Each guest gets -j CPUs.
+    /// Concurrent packages in stages 2 and 3, also stage 1 with --fixed-seed (1–16, default 1).
     #[arg(long, value_parser = clap::value_parser!(u8).range(1..=16),
         conflicts_with_all = ["report", "verify_only", "test_root"])]
     package_jobs: Option<u8>,
@@ -498,6 +501,7 @@ impl BootstrapOpts {
         s.bootstrap = self.image;
         s.bootstrap_packages = self.bootstrap_pkg;
         s.unsigned_root = self.unsigned_root;
+        s.fixed_seed = self.fixed_seed;
         s.unsigned = self.unsigned;
         s.distfiles = self.distfiles;
         s.jobs = self.jobs;

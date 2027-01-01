@@ -58,6 +58,8 @@ pub struct Status {
     /// True only after checking the seed and every reported archive against
     /// the checkpoint. Guest checks are always historical.
     pub archives_verified: bool,
+    /// All stage 1 jobs used the same complete unsigned seed.
+    pub fixed_seed: bool,
     pub image_digest: Option<String>,
     pub next: Option<PendingJob>,
     /// Stages that passed this manifest's guest script. Absent if it has no script.
@@ -149,6 +151,7 @@ impl Manifest {
             guest_checks_passed,
             archives: jobs.iter().map(|p| p.files.len()).sum(),
             archives_verified,
+            fixed_seed: state.fixed_seed,
             jobs,
             image_digest: state.image_digest,
         }
@@ -196,7 +199,13 @@ impl Manifest {
         lock.try_lock_shared()
             .map_err(|e| format!("cannot lock bootstrap {}: {e}", root.display()))?;
         let (identity, _) = self.identity(settings, &target)?;
-        let state = self.open_state(root, &root.join("bootstrap.json"), identity, true)?;
+        let state = self.open_state(
+            root,
+            &root.join("bootstrap.json"),
+            identity,
+            settings.fixed_seed,
+            true,
+        )?;
         let required = usize::from(through) * self.package.len();
         if !partial && state.completed.len() < required {
             return Err(format!(

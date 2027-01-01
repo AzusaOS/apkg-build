@@ -1,5 +1,4 @@
-//! Stage 1 extends the seed one package at a time. Subsequent stages
-//! can build any package from the same immutable preceding generation.
+//! Parallel builds against an immutable preceding generation or fixed seed.
 use super::{Completed, Manifest, Settings, State, file_digest, info};
 use std::path::Path;
 use std::sync::Mutex;
@@ -61,9 +60,12 @@ impl Manifest {
         let workers = limit.min(jobs.len());
         let mut s = settings.clone();
         if limit > 1 {
-            // Start long jobs first so small builds can fill the other slots.
+            // Stage 1 has no timing data. Use source size as an estimate.
             jobs.sort_by_key(|&n| {
-                std::cmp::Reverse(state.completed[n - self.package.len()].elapsed_ms)
+                std::cmp::Reverse(match n.checked_sub(self.package.len()) {
+                    Some(prev) => state.completed[prev].elapsed_ms,
+                    None => self.package[n].size,
+                })
             });
             if s.jobs.is_none() {
                 let cpus = thread::available_parallelism().map_or(1, usize::from);
@@ -159,6 +161,16 @@ mod tests {
                 guest_check: None,
             }
         };
+        let mut seeded = State::default();
+        seeded.record(1, job(1));
+        assert!(m.check_order(&seeded).is_err());
+        seeded.fixed_seed = true;
+        let data = serde_json::to_vec(&seeded).unwrap();
+        let mut seeded: State = serde_json::from_slice(&data).unwrap();
+        m.check_order(&seeded).unwrap();
+        seeded.record(0, job(0));
+        assert_eq!(seeded.completed.len(), 2);
+        assert!(seeded.ready.is_empty());
         state.record(0, job(0));
         state.record(1, job(1));
         state.record(3, job(3));
@@ -179,6 +191,7 @@ mod tests {
         assert_eq!(state.completed.len(), 4);
         let json = serde_json::to_value(state).unwrap();
         assert!(json.get("ready").is_none());
+        assert!(json.get("fixed_seed").is_none());
     }
 
     #[test]

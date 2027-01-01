@@ -422,6 +422,20 @@ fn bootstrap_inspection_never_starts_a_run() {
     let root = f.0.join("workspace");
     f.run(&["bootstrap", "--max-builds", "0"], 2);
     f.run(&["bootstrap", "--allow-partial"], 2);
+    f.run(&["bootstrap", "--fixed-seed", "--dry-run"], 2);
+    let args = [
+        "bootstrap",
+        "--unsigned-root",
+        "--unsigned",
+        "seed",
+        "--fixed-seed",
+    ];
+    let (out, _) = f.run(&[&args[..], &["--dry-run", "--json"]].concat(), 0);
+    let plan: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(plan["stages"][0]["root"], "fixed unsigned seed");
+    assert_eq!(plan["stages"][1]["root"], "stage1 unsigned packages only");
+    assert_eq!(plan["stages"][0]["offline"], false);
+    f.run(&[&args[..], &["--fetch-only"]].concat(), 2);
     f.run(&["bootstrap", "--watch"], 2);
     for interval in ["0", "3601"] {
         f.run(&["bootstrap", "--status", "--watch", interval], 2);

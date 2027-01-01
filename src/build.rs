@@ -78,6 +78,9 @@ pub struct Settings {
     /// Assemble the whole guest from the unsigned packages, with no database
     /// or distribution root.
     pub unsigned_root: bool,
+    /// Staged builds only. Use the same complete unsigned seed for every
+    /// stage 1 job. This allows concurrent first-stage builds.
+    pub fixed_seed: bool,
     /// Read-only source directory. Each supplied file needs a recorded strong digest.
     pub distfiles: Option<PathBuf>,
     /// Stage number and source epoch set by the three-stage builder. Keeps exports private.
@@ -190,6 +193,7 @@ impl Settings {
             unsigned: Vec::new(),
             bootstrap: None,
             unsigned_root: false,
+            fixed_seed: false,
             distfiles: None,
             stage: None,
             stage_root: None,
