@@ -608,7 +608,10 @@ impl Completed {
                 let base = format!("{prefix}{id}.{}", entry.version);
                 name.strip_suffix(&suffix)
                     .and_then(|stem| stem.strip_prefix(&base))
-                    .is_some_and(|rest| rest.is_empty() || (*id == "mod" && rest.starts_with('.')))
+                    .is_some_and(|rest| {
+                        rest.is_empty()
+                            || crate::finalize::runtime_variant(id, rest, &format!(".{platform}"))
+                    })
             }) else {
                 return Err(format!("invalid checkpoint filename {name}"));
             };

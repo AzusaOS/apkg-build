@@ -745,3 +745,107 @@ script='exit 7'
         .unwrap();
     assert_eq!(checkpoint(&f.settings), digest);
 }
+
+#[test]
+#[ignore = "requires a cached Debian amd64 bootstrap"]
+fn helper_engines_emit_separate_runtime_packages() {
+    let mut f = Fixture::new("runtimes");
+    f.settings.strict = true;
+    f.write(
+        "common/init.sh",
+        r#"
+inherit() { test "$1" = "$ENGINE"; }
+importpkg() { test "$1" = sys-libs/llvm-libunwind; }
+emit() {
+    local output="$D/pkg/main/$PKG.$1.$PVR.$2.$OS.$ARCH"
+    mkdir -p "$output"
+    printf '%s\n' "$2" "$3" > "$output/version"
+}
+pythonsetup() {
+    for runtime in py3.12.8 py3.13.1; do emit mod "$runtime" "$1"; done
+}
+perlsetup() {
+    for runtime in perl5.38.2 perl5.40.0; do
+        emit mod "$runtime" "$1"
+        emit doc "$runtime" "$1"
+    done
+}
+"#,
+    );
+    for (engine, runtimes, outputs) in [
+        ("python", ["py3.12.8", "py3.13.1"], vec!["mod"]),
+        ("perl", ["perl5.38.2", "perl5.40.0"], vec!["mod", "doc"]),
+    ] {
+        f.write(
+            "fixture/demo/build.toml",
+            &format!(
+                r#"
+[versions]
+list=["2"]
+[[build]]
+version="*"
+engine="{engine}"
+arguments=["value $PV"]
+env=["ENGINE={engine}"]
+outputs={outputs:?}
+archive_load=true
+post_load='test -s /pkg/main/fixture.demo.mod/version'
+"#
+            ),
+        );
+        let paths = f.build("demo").unwrap();
+        assert_eq!(paths.len(), outputs.len() * 2);
+        for runtime in runtimes {
+            for sub in &outputs {
+                let name = format!("fixture.demo.{sub}.2.{runtime}.linux.amd64.squashfs");
+                let path = f.settings.out_dir.join(name);
+                assert!(paths.contains(&path), "{paths:?}");
+                assert_eq!(
+                    file(&path, "version"),
+                    format!("{runtime}\nvalue 2\n").as_bytes()
+                );
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires a cached Debian amd64 bootstrap"]
+fn organized_python_paths_use_one_platform_and_resolve_after_reload() {
+    let mut f = Fixture::new("pythonpath");
+    f.settings.strict = true;
+    f.write(
+        "fixture/demo/build.toml",
+        r#"
+[versions]
+list=["1"]
+[[build]]
+version="*"
+outputs=["core","libs","dev","mod"]
+script='''
+for minor in 3.12 3.13; do
+    ln -s "dev-lang.python.core.$minor.1.linux.amd64" "/pkg/main/dev-lang.python.core.$minor"
+    dir="$D/pkg/main/$PKG.core.$PVRF/lib64/python$minor"
+    mkdir -p "$dir"
+    echo "$minor" > "$dir/example.py"
+done
+'''
+archive_load=true
+post_load='''
+for minor in 3.12 3.13; do
+    test "$(cat /pkg/main/fixture.demo.libs/lib64/python$minor/example.py)" = "$minor"
+done
+'''
+"#,
+    );
+    let paths = f.build("demo").unwrap();
+    for minor in ["3.12", "3.13"] {
+        let name = format!("fixture.demo.mod.1.py{minor}.1.linux.amd64.squashfs");
+        let path = f.settings.out_dir.join(name);
+        assert!(paths.contains(&path), "{paths:?}");
+        assert_eq!(
+            file(&path, &format!("lib/python{minor}/example.py")),
+            format!("{minor}\n").as_bytes()
+        );
+    }
+}

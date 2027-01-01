@@ -5,5 +5,6 @@
 - Exercise cold ARMv7 Debian tool installation and cache reuse in CI.
   Local ARMv7 import and hook tests used an unsigned root.
 - Exercise the Python and Perl engines against a distribution of Azusa
-  packages that supplies multiple runtime versions. Both engines are
-  implemented. Check each emitted module archive and its runtime suffix.
+  packages that supplies multiple runtime versions. The offline guest
+  suite covers helper fixtures, versioned Perl docs and the Python organizer.
+  The current recipes checkout supplies only one runtime per language.

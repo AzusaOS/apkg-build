@@ -813,6 +813,9 @@ outputs = ["core", "libs", "dev", "ARCH:amd64?doc"]
 
 When present and nonempty after filtering, the list must match the produced
 subpackage IDs. A single `mod` covers the Python or Perl runtime variants.
+For example, `demo.tool.mod.1.py3.12.8.linux.amd64.squashfs` and
+`demo.tool.mod.1.py3.13.1.linux.amd64.squashfs` both satisfy `mod`.
+The Perl helper can also produce runtime-specific `doc` packages.
 Without a declaration, normal builds discover the set. Strict mode requires
 a nonempty list, rejects unrelated staged entries, and checks the selected
 version, operating system and architecture. Files left outside `$D/pkg/main`

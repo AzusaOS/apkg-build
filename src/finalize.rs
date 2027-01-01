@@ -466,8 +466,12 @@ impl BuildEnv<'_> {
         };
         let subs: Vec<String> = rd
             .into_iter()
+            .filter(|(_, kind)| *kind == Kind::Dir)
             .map(|(n, _)| n)
-            .filter(|n| n.starts_with("python"))
+            .filter(|n| {
+                n.strip_prefix("python")
+                    .is_some_and(|v| v.starts_with(|c: char| c.is_ascii_digit()))
+            })
             .collect();
         for sub in subs {
             // this belongs in a python module package: which python is it?
@@ -485,7 +489,16 @@ impl BuildEnv<'_> {
             }
             let ver = link.rsplit('/').next().unwrap_or(link);
             let ver = trim_os_arch(ver.trim_start_matches("dev-lang.python.core."));
-            let modd = format!("{}.py{ver}", self.dir("mod"));
+            // Match pythonsetup's layout. The runtime is part of the
+            // package version, before the single platform suffix.
+            let modd = format!(
+                "/pkg/main/{}.{}.mod.{}.py{ver}.{}.{}",
+                self.pkg.category(),
+                self.pkg.name(),
+                self.version,
+                self.os,
+                self.arch
+            );
             self.img()
                 .mkdir_all(&self.d(&format!("{modd}/lib")), 0o755)
                 .map_err(|e| e.to_string())?;
@@ -721,9 +734,7 @@ fn select_staged_packages(
             let valid = full
                 .strip_suffix(&platform)
                 .and_then(|bare| bare.strip_prefix(&expected))
-                .is_some_and(|rest| {
-                    rest.is_empty() || (id == "mod" && module_variant(rest, &platform))
-                });
+                .is_some_and(|rest| rest.is_empty() || runtime_variant(id, rest, &platform));
             if !valid {
                 return Err(format!(
                     "{}: unexpected package output {name} (expected version {version} on {os}.{arch})",
@@ -744,10 +755,13 @@ fn select_staged_packages(
     Ok(packages)
 }
 
-// A helper stages .mod.$PVR.py3.12 or .mod.$PVR.perl5.40, while the
-// organizer can also append a Python version to .mod.$PVRF.
-fn module_variant(rest: &str, platform: &str) -> bool {
+// Keep support for older helpers appending a Python version to .mod.$PVRF.
+// Perl's Makefile.PL helper versions its documentation alongside modules.
+pub(crate) fn runtime_variant(id: &str, rest: &str, platform: &str) -> bool {
     let suffix = rest.strip_prefix(platform).unwrap_or(rest);
+    if id != "mod" && !(id == "doc" && suffix.starts_with(".perl")) {
+        return false;
+    }
     suffix
         .strip_prefix(".py")
         .or_else(|| suffix.strip_prefix(".perl"))
