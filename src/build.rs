@@ -62,9 +62,9 @@ pub struct Settings {
     pub allow_empty: bool,
     /// Explicitly mirror verified upstream and fallback downloads to S3.
     pub upload_sources: bool,
-    /// Guest CPUs (default: all of the host's).
+    /// Requested guest CPUs. See [`Self::guest_cpus`] for the effective count.
     pub jobs: Option<usize>,
-    /// Guest memory ceiling in GiB.
+    /// Guest memory ceiling in GiB. Must be positive and fit in a u64 byte count.
     pub mem_gb: Option<u64>,
     /// Scripts: `DEBUG=1`, a shell in the sandbox when the build fails.
     pub debug: bool,
@@ -200,7 +200,19 @@ impl Settings {
         s
     }
 
+    /// CPU count shared by guest setup, NPROC and generated build commands.
+    /// Defaults to host parallelism, constrained by nixvm's worker limit.
+    #[must_use]
+    pub fn guest_cpus(&self) -> usize {
+        self.jobs
+            .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, usize::from))
+            .clamp(1, nixvm::resources::MAX_CPUS)
+    }
+
     pub(crate) fn resolve(&self) -> Result<Port, String> {
+        if self.mem_gb.is_some_and(|m| m == 0 || m > (u64::MAX >> 30)) {
+            return Err("guest memory must be positive and fit in a 64-bit byte count".into());
+        }
         match &self.port {
             Some(port) if port.name == self.arch => Ok(port.clone()),
             Some(_) => Err("the selected architecture disagrees with the port".into()),
@@ -299,21 +311,15 @@ impl Settings {
             },
         ];
         let bootstrap = matches!(root, Root::Distro { .. });
-        let mut vm = Vm::new(
+        let vm = Vm::new(
             root,
             target.abi.platform,
             &run.state,
             image,
             image_mounts,
             repo,
+            self,
         )?;
-        vm.set_offline(self.offline);
-        if let Some(j) = self.jobs {
-            vm.set_ncpus(j);
-        }
-        if let Some(m) = self.mem_gb {
-            vm.set_mem_bytes(m << 30);
-        }
         if bootstrap {
             let argv = [
                 "/bin/sh".to_string(),
@@ -574,10 +580,7 @@ impl Inputs {
                 pkg.full_name
             )
         })?;
-        let ncpus = settings.jobs.map_or_else(
-            || std::thread::available_parallelism().map_or(1, usize::from),
-            |n| n.max(1),
-        );
+        let ncpus = settings.guest_cpus();
         let os = "linux";
         let target = settings.resolve()?;
         let arch = target.name;
@@ -1639,6 +1642,22 @@ fn first_line(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn guest_resource_bounds_match_the_sandbox() {
+        let mut s = Settings::new("amd64");
+        assert!((1..=nixvm::resources::MAX_CPUS).contains(&s.guest_cpus()));
+        s.jobs = Some(0);
+        assert_eq!(s.guest_cpus(), 1);
+        s.jobs = Some(usize::MAX);
+        assert_eq!(s.guest_cpus(), nixvm::resources::MAX_CPUS);
+        for memory in [0, 1 << 34, u64::MAX] {
+            s.mem_gb = Some(memory);
+            assert!(s.target().unwrap_err().contains("guest memory"));
+        }
+        s.mem_gb = Some(u64::MAX >> 30);
+        s.target().unwrap();
+    }
 
     #[test]
     fn simultaneous_builds_and_kept_images_are_independent() {

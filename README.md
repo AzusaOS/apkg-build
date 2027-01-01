@@ -191,7 +191,7 @@ so a standalone seed needs no checkout. Neither case clones a repository.
 | `--allow-empty` | Allow an intentional job with no packages. Incompatible with strict mode |
 | `--strict` | Require strong source hashes and declared subpackages for a declarative build |
 | `--upload-sources` | Mirror verified fallback downloads to Azusa S3 using the host AWS CLI |
-| `-j`, `--jobs` | Guest CPUs (default: all) |
+| `-j`, `--jobs` | Guest CPUs, defaulting to host parallelism. The VM, `NPROC` and build commands use the same count between 1 and 256. |
 | `--mem` | Guest memory ceiling in GiB |
 | `--debug` | Scripts: open a shell in the sandbox when the build fails (`DEBUG=1`) |
 | `--out-dir` | Where packages go (`$APKG_OUT`, default `/tmp/apkg`) |

@@ -336,6 +336,7 @@ impl Vm {
         image: Image,
         image_mounts: Vec<ImageMount>,
         repo: &Path,
+        settings: &crate::Settings,
     ) -> Result<Self, String> {
         let err = |e: std::io::Error| format!("{}: {e}", image.path().display());
         std::fs::create_dir_all(state).map_err(|e| format!("{}: {e}", state.display()))?;
@@ -385,27 +386,14 @@ impl Vm {
             image,
             image_mounts,
             recipes,
-            ncpus: std::thread::available_parallelism().map_or(1, usize::from),
-            mem_bytes: None,
-            offline: false,
+            ncpus: settings.guest_cpus(),
+            mem_bytes: settings.mem_gb.map(|m| m << 30),
+            offline: settings.offline,
         })
     }
 
     pub fn ncpus(&self) -> usize {
         self.ncpus
-    }
-
-    pub fn set_ncpus(&mut self, n: usize) {
-        self.ncpus = n.max(1);
-    }
-
-    pub fn set_mem_bytes(&mut self, bytes: u64) {
-        self.mem_bytes = Some(bytes);
-    }
-
-    /// Restrict all guest commands, including interactive shells, to loopback.
-    pub fn set_offline(&mut self, offline: bool) {
-        self.offline = offline;
     }
 
     /// The build's disk.

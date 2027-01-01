@@ -1343,6 +1343,20 @@ post_load = "echo inspecting"
     );
     let plan =
         |args: &[&str]| serde_json::from_str::<serde_json::Value>(&f.run(args, 0).0).unwrap();
+    for jobs in [0usize, 3, 65535] {
+        let n = jobs.clamp(1, nixvm::resources::MAX_CPUS);
+        let preview = plan(&[
+            "plan",
+            "--json",
+            "pkg",
+            "--arch",
+            "amd64",
+            "-j",
+            &jobs.to_string(),
+        ]);
+        assert_eq!(preview["variables"]["NPROC"], n.to_string());
+        assert_eq!(preview["steps"][1]["argv"][1], format!("-j{n}"));
+    }
     let row = plan(&["plan", "--json", "pkg", "--arch", "amd64", "-j3"]);
     assert_eq!(row["target"], "linux.amd64");
     assert_eq!(row["variables"]["DEP"], "16");
