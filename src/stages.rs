@@ -181,11 +181,18 @@ impl Manifest {
     pub fn parse(text: &str) -> Result<Self, String> {
         let manifest: Self =
             toml::from_str(text).map_err(|e| format!("bootstrap manifest: {e}"))?;
-        if manifest.package.is_empty() {
+        manifest.validate_entries()?;
+        Ok(manifest)
+    }
+
+    // A freeze template can be incomplete. Check every executable manifest
+    // here, including those constructed directly via Serde.
+    fn validate_entries(&self) -> Result<(), String> {
+        if self.package.is_empty() {
             return Err("empty bootstrap package list".into());
         }
         let mut seen = BTreeSet::new();
-        for p in &manifest.package {
+        for p in &self.package {
             if !valid_name(&p.name) || !component(&p.version) || p.script.trim().is_empty() {
                 return Err(format!(
                     "invalid bootstrap package, version or script: {}",
@@ -198,10 +205,11 @@ impl Manifest {
             p.instructions().validate_outputs(true)?;
             p.metadata()?;
         }
-        Ok(manifest)
+        Ok(())
     }
 
     fn validate(&self, settings: &Settings, through: u8) -> Result<crate::Port, String> {
+        self.validate_entries()?;
         if !(1..=3).contains(&through) {
             return Err("choose a final stage from 1 to 3".into());
         }
@@ -581,6 +589,26 @@ impl Completed {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn serde_inputs_are_checked_before_creating_any_state() {
+        let mut settings = Settings::new("amd64");
+        settings.offline = true;
+        settings.out_dir =
+            std::env::temp_dir().join(format!("apkg-invalid-{}", std::process::id()));
+        for package in [
+            r#"[]"#,
+            r#"[{"name":"foo/bar","outputs":["core"],"script":":"}]"#,
+        ] {
+            let m: Manifest =
+                serde_json::from_str(&format!(r#"{{"epoch":0,"package":{package}}}"#)).unwrap();
+            let expected = m.validate_entries().unwrap_err();
+            assert_eq!(m.plan(&settings, 1).unwrap_err(), expected);
+            assert_eq!(m.fetch(&settings).unwrap_err(), expected);
+            assert_eq!(m.run(&settings, 3, false).unwrap_err(), expected);
+            assert!(!settings.out_dir.exists());
+        }
+    }
 
     #[test]
     fn smoke_test_rebuilds_the_embedded_zlib_recipe() {
