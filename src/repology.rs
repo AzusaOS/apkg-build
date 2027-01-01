@@ -2,8 +2,9 @@
 //! versions Repology knows of.
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io;
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -39,13 +40,49 @@ struct RepologyPkg {
 
 #[derive(Default, Serialize, Deserialize)]
 struct Cache {
-    entries: HashMap<String, CacheEntry>,
+    entries: BTreeMap<String, CacheEntry>,
+    #[serde(skip)]
+    changed: BTreeSet<String>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct CacheEntry {
     newest: String,
     timestamp: u64,
+}
+
+impl Cache {
+    fn load(repo: &Path) -> io::Result<Self> {
+        match fs::read(repo.join(CACHE_FILE)) {
+            Ok(data) => Ok(serde_json::from_slice(&data)?),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Lock only for the merge. Queries can take many minutes and another
+    /// process may have refreshed a different set of packages meanwhile.
+    fn save(&mut self, repo: &Path) -> io::Result<()> {
+        if self.changed.is_empty() {
+            return Ok(());
+        }
+        let dir = fs::File::open(repo)?;
+        dir.lock()?;
+        let mut latest = Self::load(repo)?;
+        for name in &self.changed {
+            let entry = &self.entries[name];
+            if latest
+                .entries
+                .get(name)
+                .is_none_or(|e| e.timestamp <= entry.timestamp)
+            {
+                latest.entries.insert(name.clone(), entry.clone());
+            }
+        }
+        crate::recipe::write_atomic(&repo.join(CACHE_FILE), &serde_json::to_vec_pretty(&latest)?)?;
+        self.changed.clear();
+        Ok(())
+    }
 }
 
 #[derive(Serialize, PartialEq, Eq)]
@@ -130,6 +167,7 @@ fn lookup(
     {
         newest = fetch(bare)?;
     }
+    cache.changed.insert(name.clone());
     cache.entries.insert(
         name,
         CacheEntry {
@@ -204,14 +242,13 @@ pub fn run_with(repo: &Path, filters: &[String], options: Options) -> Result<(),
         packages.len()
     );
 
-    let cache_path = repo.join(CACHE_FILE);
-    let mut cache: Cache = fs::read(&cache_path)
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_default();
-    let save = |cache: &Cache| {
-        if let Ok(s) = serde_json::to_string_pretty(cache) {
-            let _ = crate::recipe::write_atomic(&cache_path, s.as_bytes());
+    let mut cache = Cache::load(repo).unwrap_or_else(|e| {
+        info!("Cannot read {}: {e}", repo.join(CACHE_FILE).display());
+        Cache::default()
+    });
+    let save = |cache: &mut Cache| {
+        if let Err(e) = cache.save(repo) {
+            info!("Cannot update {}: {e}", repo.join(CACHE_FILE).display());
         }
     };
 
@@ -237,7 +274,7 @@ pub fn run_with(repo: &Path, filters: &[String], options: Options) -> Result<(),
             }
         };
         if fetched - saved >= 50 {
-            save(&cache);
+            save(&mut cache);
             saved = fetched;
         }
         let status = if upstream.is_empty() {
@@ -252,7 +289,7 @@ pub fn run_with(repo: &Path, filters: &[String], options: Options) -> Result<(),
         results.push((pkg.clone(), local.clone(), upstream, status));
     }
     if fetched != saved {
-        save(&cache);
+        save(&mut cache);
     }
 
     let count = |s: Status| results.iter().filter(|r| r.3 == s).count();
@@ -314,6 +351,33 @@ pub fn run_with(repo: &Path, filters: &[String], options: Options) -> Result<(),
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn simultaneous_reports_preserve_each_others_cache_updates() {
+        let repo = std::env::temp_dir().join(format!("apkg-repology-{}", std::process::id()));
+        fs::create_dir(&repo).unwrap();
+        let mut older = Cache::load(&repo).unwrap();
+        let mut newer = Cache::load(&repo).unwrap();
+        lookup(&mut older, "demo/a", |_| Ok("1".into())).unwrap();
+        lookup(&mut older, "demo/b", |_| Ok("1".into())).unwrap();
+        older.entries.get_mut("a").unwrap().timestamp = 1;
+        lookup(&mut newer, "demo/a", |_| Ok("2".into())).unwrap();
+        lookup(&mut newer, "demo/c", |_| Ok("3".into())).unwrap();
+        newer.save(&repo).unwrap();
+        older.save(&repo).unwrap();
+        let merged = Cache::load(&repo).unwrap();
+        assert_eq!(merged.entries["a"].newest, "2");
+        assert_eq!(merged.entries["b"].newest, "1");
+        assert_eq!(merged.entries["c"].newest, "3");
+        assert!(older.changed.is_empty());
+        let path = repo.join(CACHE_FILE);
+        fs::write(&path, "invalid cache").unwrap();
+        lookup(&mut older, "demo/d", |_| Ok("4".into())).unwrap();
+        assert!(older.save(&repo).is_err());
+        assert_eq!(fs::read_to_string(path).unwrap(), "invalid cache");
+        assert!(older.changed.contains("d"));
+        fs::remove_dir_all(repo).unwrap();
+    }
 
     #[test]
     fn fallback_results_are_cached_but_errors_are_retried() {
