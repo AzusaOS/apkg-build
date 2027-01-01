@@ -23,7 +23,7 @@ use std::path::{Path, PathBuf};
 
 use nixvm::Arch;
 use nixvm::azusa::{self, Azusa};
-use nixvm::fs::{FsToolMount, MountFs, Overlay, Passthrough, TmpFs};
+use nixvm::fs::{FsToolMount, MountFs, Overlay, Passthrough, Shared, TmpFs};
 use nixvm::oci::Platform;
 use nixvm::sandbox::{Capture, Network, Sandbox, SandboxBuilder};
 
@@ -44,16 +44,6 @@ pub struct ImageMount {
     /// The image's directory.
     pub dir: String,
     pub guest: String,
-}
-
-/// A host directory mounted in the guest: read-only, or writable with the
-/// changes kept in memory for one command (`scratch`). The guest never
-/// writes to the host.
-#[derive(Debug, Clone)]
-pub struct HostMount {
-    pub host: PathBuf,
-    pub guest: String,
-    pub scratch: bool,
 }
 
 /// Where a command's stdout goes.
@@ -93,12 +83,10 @@ pub struct Vm {
     loaded: Vec<(String, PathBuf)>,
     image: Image,
     image_mounts: Vec<ImageMount>,
-    mounts: Vec<HostMount>,
+    recipes: Shared<Overlay>,
     ncpus: usize,
     mem_bytes: Option<u64>,
     offline: bool,
-    uid: u32,
-    gid: u32,
 }
 
 /// Target ABI and the guest providing the initial build tools. A bootstrap
@@ -322,7 +310,7 @@ impl Vm {
         state: &Path,
         image: Image,
         image_mounts: Vec<ImageMount>,
-        mounts: Vec<HostMount>,
+        repo: &Path,
     ) -> Result<Self, String> {
         let err = |e: std::io::Error| format!("{}: {e}", image.path().display());
         std::fs::create_dir_all(state).map_err(|e| format!("{}: {e}", state.display()))?;
@@ -353,6 +341,17 @@ impl Vm {
         if let Root::Unsigned { unsigned, .. } = &root {
             crate::unsigned::assemble(&image, unsigned, platform_target(platform))?;
         }
+        // The sandbox is recreated per command. Share the whole overlay
+        // (including whiteouts) for exactly one build.
+        let lower = OwnerMap::new(Passthrough::read_only(repo), md.uid(), md.gid());
+        let mut upper = TmpFs::new();
+        if let Some(target) = platform_target(platform)
+            && target.distro.is_arm32()
+        {
+            arm_recipe_overlay(repo, &mut upper, target)
+                .map_err(|e| format!("preparing common/arch.sh for arm: {e}"))?;
+        }
+        let recipes = Shared::new(Overlay::new(Box::new(lower), Box::new(upper)));
         Ok(Self {
             root,
             platform,
@@ -360,12 +359,10 @@ impl Vm {
             loaded: Vec::new(),
             image,
             image_mounts,
-            mounts,
+            recipes,
             ncpus: std::thread::available_parallelism().map_or(1, usize::from),
             mem_bytes: None,
             offline: false,
-            uid: md.uid(),
-            gid: md.gid(),
         })
     }
 
@@ -442,7 +439,6 @@ impl Vm {
     }
 
     fn builder(&self, cwd: &str, argv: Vec<String>) -> Result<SandboxBuilder, String> {
-        let (uid, gid) = (self.uid, self.gid);
         let upper = self.image.mount(IMAGE_ROOT);
         let pkg_main = self.image.mount(IMAGE_PKG_MAIN);
         let mut b = Sandbox::builder()
@@ -514,23 +510,10 @@ impl Vm {
                 Box::new(fs.clone())
             });
         }
-        for m in &self.mounts {
-            let lower = OwnerMap::new(Passthrough::read_only(&m.host), uid, gid);
-            let fs: Box<dyn MountFs> = if m.scratch {
-                let mut upper = TmpFs::new();
-                if m.guest == crate::build::GUEST_RECIPES
-                    && let Some(target) = platform_target(self.platform)
-                    && target.distro.is_arm32()
-                {
-                    arm_recipe_overlay(&m.host, &mut upper, target)
-                        .map_err(|e| format!("preparing common/arch.sh for arm: {e}"))?;
-                }
-                Box::new(Overlay::new(Box::new(lower), Box::new(upper)))
-            } else {
-                Box::new(lower)
-            };
-            b = b.mount(m.guest.clone(), mount_once(fs));
-        }
+        let recipes = self.recipes.clone();
+        b = b.mount(crate::build::GUEST_RECIPES, move || {
+            Box::new(recipes.clone()) as Box<dyn MountFs>
+        });
         if let Some(m) = self.mem_bytes {
             b = b.mem_bytes(m);
         }

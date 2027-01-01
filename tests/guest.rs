@@ -849,3 +849,36 @@ done
         );
     }
 }
+
+#[test]
+#[ignore = "requires a cached Debian amd64 bootstrap"]
+fn checkout_changes_span_hooks_but_never_escape_a_build() {
+    let f = Fixture::new("overlay");
+    let original = f.write("fixture/demo/files/original", "unchanged\n");
+    f.write(
+        "fixture/demo/build.toml",
+        r#"
+[versions]
+list=["1"]
+[[build]]
+version="*"
+prepare='''
+test -e "$FILESDIR/original"
+test ! -e "$BASEDIR/generated"
+rm "$FILESDIR/original"
+echo prepared > "$BASEDIR/generated"
+'''
+compile_pre='echo compiled >> "$BASEDIR/generated"'
+script='''
+test ! -e "$FILESDIR/original"
+mkdir -p "$D/pkg/main/$PKG.core.$PVRF"
+cp "$BASEDIR/generated" "$D/pkg/main/$PKG.core.$PVRF/result"
+'''
+"#,
+    );
+    for _ in 0..2 {
+        assert_eq!(file(&f.one("demo"), "result"), b"prepared\ncompiled\n");
+        assert_eq!(fs::read_to_string(&original).unwrap(), "unchanged\n");
+        assert!(!f.repo.join("fixture/demo/generated").exists());
+    }
+}

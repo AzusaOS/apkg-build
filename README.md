@@ -236,8 +236,11 @@ Each build gets a separate VM state directory and a sparse ext4 disk
 [fstool](https://crates.io/crates/fstool). `--keep` retains that disk on
 success or failure and reports its path. Later builds use fresh paths.
 The host downloads sources, maintains recipe metadata and exports completed
-archives by atomic replacement. The guest sees a temporary overlay of the
-recipe checkout.
+archives by atomic replacement. The guest sees a temporary, in-memory
+overlay of the recipe checkout. Files created, edited or removed there
+remain visible across commands and hooks in the same build. The overlay
+is discarded when the build or shell ends, including with `--keep`.
+Use `$WORKDIR` and `$T` on the build disk for large intermediate files.
 
 | Guest path | What it is |
 |------------|------------|

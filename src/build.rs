@@ -13,7 +13,7 @@ use crate::image::Image;
 use crate::plan::{self, Layout, Step};
 use crate::recipe::{BuildConfig, Instructions, Metadata, Package};
 use crate::util::{self, expand, filter_conditionals, glob_match};
-use crate::vm::{HostMount, ImageMount, Output, Root, Vm};
+use crate::vm::{ImageMount, Output, Root, Vm};
 use crate::{fetch, info, sources};
 
 /// Where the recipes repository is in the guest (as `common/build.sh` puts it).
@@ -298,12 +298,6 @@ impl Settings {
                 guest: GUEST_OUT.into(),
             },
         ];
-        // writable, but what a build writes there is dropped
-        let mounts = vec![HostMount {
-            host: repo.to_path_buf(),
-            guest: GUEST_RECIPES.into(),
-            scratch: true,
-        }];
         let bootstrap = matches!(root, Root::Distro { .. });
         let mut vm = Vm::new(
             root,
@@ -311,7 +305,7 @@ impl Settings {
             &run.state,
             image,
             image_mounts,
-            mounts,
+            repo,
         )?;
         vm.set_offline(self.offline);
         if let Some(j) = self.jobs {
