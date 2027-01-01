@@ -19,6 +19,10 @@ pub struct Preview {
     /// Total declared archive sizes in one pass over the manifest. Does
     /// not account for repeated files or warm caches.
     pub source_bytes: u64,
+    /// Number of distinct downloads, counting identical source pins once.
+    pub unique_sources: usize,
+    /// Sum of the distinct download sizes, before any cache hits.
+    pub unique_source_bytes: u64,
     pub has_guest_verification: bool,
 }
 
@@ -40,7 +44,7 @@ pub struct PackagePlan {
     pub sources: Vec<SourcePlan>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, PartialEq, Eq, Hash, Serialize)]
 #[non_exhaustive]
 pub struct SourcePlan {
     pub url: String,
@@ -82,6 +86,11 @@ impl Manifest {
                 sources,
             });
         }
+        let unique: std::collections::HashSet<_> =
+            packages.iter().flat_map(|p| &p.sources).collect();
+        let unique_sources = unique.len();
+        // This subset cannot overflow after checking the full sum above.
+        let unique_source_bytes = unique.into_iter().map(|s| s.size).sum();
         let stages = (1..=through)
             .map(|stage| StagePlan {
                 stage,
@@ -104,6 +113,8 @@ impl Manifest {
             stages,
             packages,
             source_bytes,
+            unique_sources,
+            unique_source_bytes,
             has_guest_verification: !self.verify.trim().is_empty(),
         })
     }

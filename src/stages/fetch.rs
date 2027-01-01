@@ -1,31 +1,36 @@
 //! Prefetch pinned archives independently while retaining manifest order.
 
-use super::{Manifest, Settings, split_source};
+use super::{Manifest, Settings, SourcePlan};
 use crate::recipe::{FileInfo, Package};
 use crate::{Distfile, info, sources};
+use std::collections::{BTreeMap, HashMap};
 
-struct Download {
-    package: String,
-    url: String,
-    name: String,
-    expected: FileInfo,
+struct Download<'a> {
+    package: &'a str,
+    pin: &'a SourcePlan,
 }
 
-impl Download {
+impl Download<'_> {
     fn run(&self, settings: &Settings) -> Result<Distfile, String> {
-        info!("Checking {}", self.name);
+        let pin = self.pin;
+        info!("Checking {}", pin.name);
         let pkg = Package {
-            full_name: self.package.clone(),
+            full_name: self.package.into(),
             dir: Default::default(),
+        };
+        let expected = FileInfo {
+            size: pin.size,
+            hashes: BTreeMap::from([("sha256".to_owned(), pin.sha256.clone())]),
+            added: None,
         };
         let file = sources::Cache {
             pkg: &pkg,
             settings,
             mode: sources::Mode::Normal,
         }
-        .obtain(&self.url, &self.name, Some(&self.expected))?;
+        .obtain(&pin.url, &pin.name, Some(&expected))?;
         Ok(Distfile {
-            name: self.name.clone(),
+            name: pin.name.clone(),
             path: file.path,
             info: file.info,
         })
@@ -39,47 +44,52 @@ impl Manifest {
     }
 
     /// Fetch or verify every pinned source and return them in manifest order.
+    /// Identical pins are fetched once but appear at every declared position.
     /// The result can be passed to [`crate::export_distfiles`].
     /// [`Settings::jobs`] selects concurrent transfers (default 1, at most 16).
     ///
     /// # Errors
     /// An invalid manifest, unavailable source or digest mismatch.
     pub fn fetch_sources(&self, settings: &Settings) -> Result<Vec<Distfile>, String> {
-        self.validate(settings, 1)?;
+        let preview = self.preview(settings, 1)?;
         let mut s = settings.clone();
         s.stage = Some((1, self.epoch));
         s.strict = true;
-        let mut tasks = Vec::new();
-        for p in &self.package {
-            let mut metadata = p.metadata()?;
-            for source in p.sources() {
-                let (url, name) = split_source(source);
-                // metadata() validated these exact filenames and rejected duplicates.
-                let expected = metadata.files.remove(&name).unwrap();
-                tasks.push(Download {
-                    package: p.name.clone(),
-                    url,
-                    name,
-                    expected,
+        // A pin includes the URL, local name, size and SHA-256. Stage
+        // downloads use upstream only, so matching pins have no package-
+        // specific mirror or metadata updates to perform.
+        let mut index = HashMap::with_capacity(preview.unique_sources);
+        let mut tasks = Vec::with_capacity(preview.unique_sources);
+        let mut order = Vec::new();
+        for p in &preview.packages {
+            for pin in &p.sources {
+                let i = *index.entry(pin).or_insert_with(|| {
+                    tasks.push(Download {
+                        package: &p.package,
+                        pin,
+                    });
+                    tasks.len() - 1
                 });
+                order.push((&p.package, i));
             }
         }
         let workers = s.jobs.unwrap_or(1).min(tasks.len());
-        if workers <= 1 && !s.offline {
-            return tasks.iter().map(|task| task.run(&s)).collect();
-        }
-        let results = crate::parallel::map(
-            &tasks,
-            workers,
-            |task| task.expected.size,
-            |task| task.run(&s),
-        );
-        let mut files = Vec::new();
+        let results = if workers <= 1 && !s.offline {
+            // Keep the serial online path fail-fast.
+            let mut results = Vec::with_capacity(tasks.len());
+            for task in tasks {
+                results.push(Ok(task.run(&s)?));
+            }
+            results
+        } else {
+            crate::parallel::map(&tasks, workers, |task| task.pin.size, |task| task.run(&s))
+        };
+        let mut files = Vec::with_capacity(order.len());
         let mut errors = Vec::new();
-        for (task, result) in tasks.iter().zip(results) {
-            match result {
-                Ok(file) => files.push(file),
-                Err(e) => errors.push(format!("{}: {e}", task.package)),
+        for (package, index) in order {
+            match &results[index] {
+                Ok(file) => files.push(file.clone()),
+                Err(e) => errors.push(format!("{package}: {e}")),
             }
         }
         if errors.is_empty() {

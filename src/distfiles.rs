@@ -9,7 +9,7 @@ use crate::sources::{self, Cache};
 
 /// One verified download. The path is in the builder cache or the explicitly
 /// supplied distfiles directory.
-#[derive(Debug, serde::Serialize)]
+#[derive(Clone, Debug, serde::Serialize)]
 #[non_exhaustive]
 pub struct Distfile {
     pub name: String,
@@ -42,6 +42,7 @@ pub fn export_distfiles_with_jobs(
     jobs: usize,
 ) -> Result<Vec<Distfile>, String> {
     let mut names = BTreeMap::new();
+    let mut copies = Vec::new();
     for file in files {
         let name = file.name.as_str();
         if matches!(name, "" | "." | "..") || name.contains('/') {
@@ -53,23 +54,31 @@ pub fn export_distfiles_with_jobs(
             .hashes
             .get("sha256")
             .ok_or_else(|| format!("{name}: missing SHA-256"))?;
-        if let Some(old) = names.insert(name, hash)
-            && !old.eq_ignore_ascii_case(hash)
-        {
-            return Err(format!("different sources share the filename {name}"));
+        if let Some(old) = names.insert(name, file) {
+            if !old.info.hashes["sha256"].eq_ignore_ascii_case(hash) {
+                return Err(format!("different sources share the filename {name}"));
+            }
+            if old.path == file.path && old.info == file.info {
+                continue;
+            }
         }
+        copies.push(file);
     }
     fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    let export = |file: &Distfile| {
-        let path = dir.join(&file.name);
-        copy_verified(file, dir, &path)?;
-        Ok(Distfile {
+    crate::parallel::try_map(
+        &copies,
+        jobs,
+        |file| file.info.size,
+        |file| copy_verified(file, dir, &dir.join(&file.name)),
+    )?;
+    Ok(files
+        .iter()
+        .map(|file| Distfile {
             name: file.name.clone(),
-            path,
+            path: dir.join(&file.name),
             info: file.info.clone(),
         })
-    };
-    crate::parallel::try_map(files, jobs, |file| file.info.size, export)
+        .collect())
 }
 
 fn copy_verified(file: &Distfile, dir: &Path, dest: &Path) -> Result<(), String> {

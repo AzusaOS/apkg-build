@@ -657,6 +657,8 @@ fn target_information_and_plans_share_the_selected_abi() {
         .sum();
     assert!(bytes > 0);
     assert_eq!(plan["source_bytes"], bytes);
+    assert_eq!(plan["unique_source_bytes"], bytes);
+    assert_eq!(plan["unique_sources"], 39);
     f.run(&["targets", "--arch", "unknown"], 1);
     assert!(!f.0.join("recipes").exists() && !f.0.join("cache").exists());
 }
@@ -784,7 +786,50 @@ script = "exit 1"
     assert_eq!(fs::read(export.join("archive")).unwrap(), b"abc");
     f.run(&copy, 0);
     f.run(&["bootstrap", "--export-dir", export.to_str().unwrap()], 2);
+    let repeated = format!(
+        "{good}[[package]]\n{}",
+        good.split_once("[[package]]")
+            .unwrap()
+            .1
+            .replace("demo/test", "demo/second")
+    );
+    fs::write(&manifest, &repeated).unwrap();
+    let preview = [
+        "bootstrap",
+        "--manifest",
+        manifest.to_str().unwrap(),
+        "--dry-run",
+        "--json",
+    ];
+    let plan: serde_json::Value = serde_json::from_str(&f.run(&preview, 0).0).unwrap();
+    assert_eq!(plan["source_bytes"], 6);
+    assert_eq!(plan["unique_source_bytes"], 3);
+    assert_eq!(plan["unique_sources"], 1);
+    for jobs in ["-j1", "-j4"] {
+        let mut args = copy.clone();
+        args.push(jobs);
+        let (out, err) = f.run(&args, 0);
+        let reports: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(reports, serde_json::json!([result[0], result[0]]));
+        assert_eq!(err.matches("Checking archive").count(), 1);
+    }
+    // No aliasing of different inputs or metadata, even under the same filename.
+    for change in [
+        repeated.replacen("something", "other", 1),
+        repeated.replacen("size = 3", "size = 4", 1),
+        repeated.replacen("ba7816", "000000", 1),
+        repeated.replacen(" -> archive", " -> other", 1),
+    ] {
+        fs::write(&manifest, change).unwrap();
+        let plan: serde_json::Value = serde_json::from_str(&f.run(&preview, 0).0).unwrap();
+        assert_eq!(plan["unique_sources"], 2);
+    }
+    fs::write(&manifest, repeated).unwrap();
     fs::write(&archive, "xyz").unwrap();
+    let err = f.run(&args, 1).1;
+    assert!(err.find("demo/test").unwrap() < err.find("demo/second").unwrap());
+    assert_eq!(err.matches("sha256 mismatch").count(), 2);
+    fs::write(&manifest, good).unwrap();
     assert_eq!(fs::read(export.join("archive")).unwrap(), b"abc");
     assert!(f.run(&args, 1).1.contains("sha256 mismatch"));
     for bad in [

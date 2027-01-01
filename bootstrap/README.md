@@ -271,8 +271,9 @@ corresponding seed packages for the next recipe.
 whether each stage runs offline, and the common package order with source
 pins and expected outputs. `total_jobs` counts package builds through the
 selected stage. `source_bytes` sums the source sizes once across the list,
-including repeated sources. It does not inspect local caches or contact
-the registry. The library API is `stages::Manifest::preview`.
+including repeated sources. `unique_sources` and `unique_source_bytes` count
+each distinct combination of URL, filename, size and SHA-256 once. These
+totals do not inspect local caches or contact the registry. The library API is `stages::Manifest::preview`.
 
 ```bash
 "$bin" targets --arch armhf --json
@@ -287,7 +288,10 @@ the registry. The library API is `stages::Manifest::preview`.
   file in the directory stops the run. Set `--fetch-only -j4` to download
   or verify up to four archives concurrently. The default is one transfer
   at a time, capped at 16 with `-j`. Offline verification reports every
-  missing or invalid source in manifest order.
+  missing or invalid source in manifest order. A pin shared by several
+  packages requires just one download or check. Each package still receives
+  its result or error in manifest order. Matching exports made from the
+  same file are also copied and verified once.
 * Use `--export-dir` with `--fetch-only` to collect all pinned sources
   under their archive names. Keep the same manifest when transferring
   them. To verify the directory in isolation, use an empty cache.
