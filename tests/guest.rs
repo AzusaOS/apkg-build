@@ -569,6 +569,22 @@ echo "$APKG_STAGE" >"$D$core/generation"
     let partial = manifest.status(&f.settings.out_dir).unwrap();
     assert_eq!(partial.completed_jobs, 5);
     assert_eq!(partial.guest_checks_passed, Some(vec![1, 2]));
+    assert!(!partial.archives_verified);
+    let recorded = manifest.verify_status(&f.settings, 3, true).unwrap();
+    assert!(recorded.archives_verified);
+    assert_eq!(recorded.jobs.len(), 5);
+    assert_eq!(recorded.jobs[4].stage, 3);
+    assert_eq!(recorded.jobs[4].version, "1");
+    assert_eq!(recorded.jobs[4].files.len(), 2);
+    assert_eq!(recorded.jobs[4].recipe_sha256.len(), 64);
+    assert_eq!(recorded.next.unwrap().package, "fixture/probe");
+    let first = manifest.verify_status(&f.settings, 1, false).unwrap();
+    assert_eq!(
+        (first.completed_jobs, first.total_jobs, first.archives),
+        (2, 2, 3)
+    );
+    assert!(first.next.is_none());
+    assert_eq!(first.guest_checks_passed, Some(vec![1]));
     manifest.run_with_jobs(&f.settings, 3, true, 2).unwrap();
     manifest.verify(&f.settings, 3).unwrap();
     let status = manifest.status(&f.settings.out_dir).unwrap();

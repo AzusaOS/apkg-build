@@ -383,8 +383,9 @@ to pause after five new package builds. Continue an interrupted
 run with the same options and `--resume`. It verifies completed packages
 against `bootstrap.json` and restarts the first unfinished package.
 Use `bootstrap --status` (optionally `--json`) to follow jobs during a run.
-The JSON includes package build times and records which stages passed
-the manifest's guest checks.
+The JSON includes package versions, build times, recipe and archive digests
+and the stages that passed the manifest's guest checks. Add `--json` to
+`--verify-only` for the same report with freshly checked archive hashes.
 After the writer stops, `bootstrap --verify-only` checks the recorded
 inputs and archive hashes offline. Add `-j4` to hash up to four files at
 once. For an unfinished stage, use `--verify-only --allow-partial` to check

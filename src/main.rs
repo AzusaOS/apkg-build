@@ -221,11 +221,11 @@ struct BootstrapOpts {
     /// Show recorded package jobs in a live or stopped workspace.
     #[arg(long, group = "report", conflicts_with_all = ["resume", "verify_only", "through"])]
     status: bool,
-    /// Print the plan, prepared root, checkpoint status or verified source list as JSON.
+    /// Print the plan, prepared root, status, verification or source list as JSON.
     #[arg(long, requires = "report")]
     json: bool,
     /// Check completed jobs and archive hashes offline, without running guest scripts.
-    #[arg(long, conflicts_with_all = ["dry_run", "resume", "fetch_only"])]
+    #[arg(long, group = "report", conflicts_with = "resume")]
     verify_only: bool,
     /// Verify recorded archives even if the selected stages are incomplete.
     #[arg(long, requires = "verify_only")]
@@ -540,10 +540,9 @@ impl BootstrapOpts {
                 })?;
             }
         } else if self.verify_only {
-            if self.allow_partial {
-                manifest.verify_recorded(&s, self.through)?;
-            } else {
-                manifest.verify(&s, self.through)?;
+            let status = manifest.verify_status(&s, self.through, self.allow_partial)?;
+            if self.json {
+                json_stdout(&status, true)?;
             }
         } else if self.dry_run && self.json {
             json_stdout(&manifest.preview(&s, self.through)?, true)?;

@@ -121,14 +121,19 @@ jobs:
           cargo run --locked --offline -- bootstrap --arch amd64 --manifest "$manifest" --fetch-only
           args=(bootstrap --arch amd64 --manifest "$manifest" --offline --jobs 2
                 --disk-size 4 --out-dir "$RUNNER_TEMP/bootstrap-smoke")
-          target/debug/apkg-build "${args[@]}" --through 1
+          target/debug/apkg-build "${args[@]}" --max-builds 1
+          target/debug/apkg-build "${args[@]}" --verify-only --allow-partial --json | jq -e '
+            .archives_verified and .completed_jobs == 1 and .archives == 2 and .next.stage == 1'
+          target/debug/apkg-build "${args[@]}" --resume --through 1
           target/debug/apkg-build "${args[@]}" --status --json | jq -e '.next.stage == 2 and .guest_checks_passed == [1]'
           target/debug/apkg-build "${args[@]}" --verify-only --through 1
           target/debug/apkg-build "${args[@]}" --resume --package-jobs 2
           target/debug/apkg-build "${args[@]}" --status --json | jq -e '
             .next == null and .completed_jobs == .total_jobs and
             .guest_checks_passed == [1,2,3] and all(.jobs[]; .elapsed_ms != null)'
-          target/debug/apkg-build "${args[@]}" --verify-only
+          target/debug/apkg-build "${args[@]}" --verify-only --json | jq -e '
+            .archives_verified and .archives == 15 and
+            ([.jobs[].files[]] | length == 15 and all(.[]; length == 64))'
           target/debug/apkg-build bootstrap --arch amd64 --manifest "$manifest" --test-root 3 \
             --unsigned "$RUNNER_TEMP/bootstrap-smoke/stage3" --disk-size 2 --jobs 2
           target/debug/apkg-build archive "$RUNNER_TEMP/bootstrap-smoke/stage3" -j2 --verify --list --json \

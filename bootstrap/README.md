@@ -367,6 +367,25 @@ jq -e '.completed_jobs == .total_jobs and .guest_checks_passed == [1,2,3]' progr
 jq '[.jobs[] | select(.elapsed_ms != null)] | sort_by(.elapsed_ms) | reverse[:5]' progress.json
 ```
 
+Each JSON job has a `version`, a `recipe_sha256` digest and a `files` object
+mapping archive filenames to their recorded SHA-256 digests. A live
+`--status` report has `archives_verified: false`. Use `--verify-only --json`
+after the writer stops to read and check the files under a shared lock.
+That report has `archives_verified: true` and limits the jobs, counts and
+guest check history to the requested stages. A failed check writes no JSON.
+The guest check records always refer to the last successful tests, even in
+a freshly verified archive report.
+
+For example, to read the recorded filenames after verifying stage 1, run
+
+```bash
+"$bin" bootstrap --arch arm --out-dir ./base --through 1 --verify-only --json -j4 |
+    jq -r '.jobs[] | .files | keys[]'
+```
+
+The library returns a `Status` from `Manifest::status` or
+`Manifest::verify_status`.
+
 ### Limiting a build session
 
 Use `--max-builds N` to pause after N new package builds. For example,
