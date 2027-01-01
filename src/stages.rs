@@ -3,7 +3,9 @@
 //! only stage 1 may use the distribution toolchain.
 mod fetch;
 mod freeze;
+mod preview;
 mod status;
+pub use preview::{PackagePlan, Preview, SourcePlan, StagePlan};
 pub use status::{PendingJob, Status};
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -235,39 +237,6 @@ impl Manifest {
         } else {
             bootstrap::image_ref(settings.bootstrap.as_deref().unwrap_or("debian"))
         }
-    }
-
-    /// Preview all jobs without fetching, writing files or starting a guest.
-    pub fn plan(&self, settings: &Settings, through: u8) -> Result<String, String> {
-        let target = self.validate(settings, through)?;
-        let seed = Self::seed(settings);
-        let mut lines = vec![format!(
-            "{}, {} packages per stage, output {}",
-            target.name,
-            self.package.len(),
-            settings.out_dir.display()
-        )];
-        lines.push(format!(
-            "ABI {} ({} bit), compiler {}",
-            target.abi.name, target.abi.bits, target.chost
-        ));
-        for stage in 1..=through {
-            let root = if stage == 1 {
-                seed.clone()
-            } else {
-                format!("stage{} unsigned packages only", stage - 1)
-            };
-            lines.push(format!("stage{stage}  {root}"));
-            for pkg in &self.package {
-                lines.push(format!(
-                    "  {} {}  [{}]",
-                    pkg.name,
-                    pkg.version,
-                    pkg.outputs.join(", ")
-                ));
-            }
-        }
-        Ok(lines.join("\n"))
     }
 
     /// Run every package once per stage, checking completed jobs on resume.

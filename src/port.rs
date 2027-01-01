@@ -89,3 +89,55 @@ impl Port {
         Ok(port)
     }
 }
+
+/// The resolved package namespace, compiler and compatible execution ABI.
+#[derive(Debug, Clone, serde::Serialize)]
+#[non_exhaustive]
+pub struct TargetInfo {
+    pub name: String,
+    pub aliases: &'static [&'static str],
+    pub platform: String,
+    pub abi: &'static str,
+    pub bits: u32,
+    pub chost: String,
+    pub gcc_options: Vec<String>,
+    pub kernel_arch: &'static str,
+    pub libdir: String,
+    pub loader: &'static str,
+    /// OCI platform to use when bootstrapping from a distribution.
+    pub seed_platform: String,
+    /// The target requires a distribution or unsigned root.
+    pub bootstrap_only: bool,
+}
+
+impl From<Port> for TargetInfo {
+    fn from(port: Port) -> Self {
+        let abi = port.abi;
+        let custom = port.name != abi.name;
+        Self {
+            name: port.name,
+            aliases: if custom { &[] } else { abi.aliases },
+            platform: port.platform,
+            abi: abi.name,
+            bits: abi.bits,
+            chost: port.chost,
+            gcc_options: port.gcc_options,
+            kernel_arch: abi.kernel_arch,
+            libdir: format!("lib{}", abi.libsuffix),
+            loader: abi.loader,
+            seed_platform: abi.distro.to_string(),
+            bootstrap_only: custom || abi.bootstrap_only,
+        }
+    }
+}
+
+impl crate::Settings {
+    /// Describe the selected architecture or custom port without requiring
+    /// an installed distribution or an Azusa package index.
+    ///
+    /// # Errors
+    /// The requested architecture is unknown or disagrees with the port.
+    pub fn target_info(&self) -> Result<TargetInfo, String> {
+        self.resolve().map(Into::into)
+    }
+}

@@ -23,6 +23,18 @@ enum Cmd {
     Bootstrap(BootstrapOpts),
     /// Inspect SquashFS files or a package directory without a VM or checkout.
     Archive(ArchiveOpts),
+    /// Describe supported package targets without a checkout or guest.
+    Targets {
+        /// Show a single architecture or alias.
+        #[arg(long)]
+        arch: Option<String>,
+        /// Describe a custom port instead of the built-in targets.
+        #[arg(long, value_name = "FILE", conflicts_with = "arch", value_parser = read_port)]
+        port: Option<Port>,
+        /// Print the resolved ABI and toolchain details as a JSON array.
+        #[arg(long)]
+        json: bool,
+    },
     /// Build a package by category/name or unambiguous name.
     Build {
         package: String,
@@ -172,7 +184,7 @@ struct BootstrapOpts {
     #[arg(long, default_value_t = 3, value_parser = clap::value_parser!(u8).range(1..=3))]
     through: u8,
     /// Print the build order without starting a VM or fetching anything.
-    #[arg(long, conflicts_with = "fetch_only")]
+    #[arg(long, group = "report")]
     dry_run: bool,
     /// Fetch or verify all pinned sources without starting a VM.
     #[arg(long, group = "report")]
@@ -181,9 +193,9 @@ struct BootstrapOpts {
     #[arg(long, requires = "fetch_only", value_name = "DIR")]
     export_dir: Option<PathBuf>,
     /// Show recorded package jobs in a live or stopped workspace.
-    #[arg(long, group = "report", conflicts_with_all = ["dry_run", "resume", "verify_only", "through"])]
+    #[arg(long, group = "report", conflicts_with_all = ["resume", "verify_only", "through"])]
     status: bool,
-    /// Print the checkpoint status or verified source list as JSON.
+    /// Print the plan, checkpoint status or verified source list as JSON.
     #[arg(long, requires = "report")]
     json: bool,
     /// Check completed jobs and archive hashes offline, without running guest scripts.
@@ -368,6 +380,8 @@ impl BootstrapOpts {
             }
         } else if self.verify_only {
             manifest.verify(&s, self.through)?;
+        } else if self.dry_run && self.json {
+            json_stdout(&manifest.preview(&s, self.through)?, true)?;
         } else if self.dry_run {
             let plan = manifest.plan(&s, self.through)?;
             stdout(|out| writeln!(out, "{plan}"))?;
@@ -649,6 +663,50 @@ fn run_conversion(repo: &Path, opts: ConvertOpts, migrate: bool) -> Result<(), S
 }
 
 fn run(cmd: Cmd) -> Result<i32, String> {
+    if let Cmd::Targets { arch, port, json } = cmd {
+        let targets = if let Some(port) = port {
+            vec![Settings::for_port(port).target_info()?]
+        } else if let Some(arch) = arch {
+            vec![Settings::new(&arch).target_info()?]
+        } else {
+            apkg_build::architectures()
+                .map(|name| Settings::new(name).target_info())
+                .collect::<Result<Vec<_>, _>>()?
+        };
+        if json {
+            json_stdout(&targets, true)?;
+        } else {
+            stdout(|out| {
+                for t in &targets {
+                    writeln!(
+                        out,
+                        "{}  {} bit  {}  {}",
+                        t.platform,
+                        t.bits,
+                        t.chost,
+                        if t.bootstrap_only {
+                            "bootstrap or unsigned root"
+                        } else {
+                            "Azusa, bootstrap or unsigned root"
+                        }
+                    )?;
+                    writeln!(
+                        out,
+                        "  ABI {}  seed {}  loader /{}/{}",
+                        t.abi, t.seed_platform, t.libdir, t.loader
+                    )?;
+                    if !t.aliases.is_empty() {
+                        writeln!(out, "  Aliases  {}", t.aliases.join(", "))?;
+                    }
+                    if !t.gcc_options.is_empty() {
+                        writeln!(out, "  GCC  {}", t.gcc_options.join(" "))?;
+                    }
+                }
+                Ok(())
+            })?;
+        }
+        return Ok(0);
+    }
     if let Cmd::Archive(opts) = cmd {
         return opts.run();
     }
@@ -681,7 +739,7 @@ fn run(cmd: Cmd) -> Result<i32, String> {
     };
     let repo = repo::ensure_with_offline(local_only)?;
     match cmd {
-        Cmd::Bootstrap(_) | Cmd::Archive(_) => unreachable!(),
+        Cmd::Bootstrap(_) | Cmd::Archive(_) | Cmd::Targets { .. } => unreachable!(),
         Cmd::Update => repo::update()?,
         Cmd::Build {
             package,

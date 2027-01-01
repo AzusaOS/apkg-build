@@ -884,6 +884,12 @@ in Unix seconds. The Rust API is `archive::inspect(path, list, verify)`.
 
 ## Architectures
 
+Use `apkg-build targets` to list built-in architectures, aliases, compiler
+options, loaders and distribution platforms. Select an alias with
+`targets --arch armhf` or inspect a port with `targets --port local.toml`.
+Add `--json` for an array of the same target records returned by
+`Settings::target_info()`. This works without a checkout or guest.
+
 | `--arch` | Accepted aliases | AzusaOS | Bootstrap |
 |---|---|---|---|
 | `amd64` | `x86_64` | Yes | Yes |

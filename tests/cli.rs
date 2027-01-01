@@ -296,6 +296,58 @@ fn missing_upstream_versions_are_reported_as_unknown() {
 }
 
 #[test]
+fn target_information_and_plans_share_the_selected_abi() {
+    let f = Fixture::new();
+    let targets: serde_json::Value =
+        serde_json::from_str(&f.run(&["targets", "--json"], 0).0).unwrap();
+    assert_eq!(
+        targets.as_array().unwrap().len(),
+        apkg_build::architectures().count()
+    );
+    let i386: serde_json::Value =
+        serde_json::from_str(&f.run(&["targets", "--arch", "i686", "--json"], 0).0).unwrap();
+    assert_eq!(i386[0]["bits"], 32);
+    assert_eq!(i386[0]["platform"], "linux.386");
+    assert_eq!(i386[0]["seed_platform"], "linux/amd64");
+    let plan: serde_json::Value = serde_json::from_str(
+        &f.run(
+            &[
+                "bootstrap",
+                "--dry-run",
+                "--json",
+                "--arch",
+                "386",
+                "--through",
+                "2",
+            ],
+            0,
+        )
+        .0,
+    )
+    .unwrap();
+    assert_eq!(plan["target"], i386[0]);
+    assert_eq!(plan["stages"][0]["offline"], false);
+    assert_eq!(plan["stages"][1]["offline"], true);
+    assert_eq!(plan["stages"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        plan["total_jobs"],
+        plan["packages"].as_array().unwrap().len() * 2
+    );
+    assert_eq!(plan["packages"][0]["package"], "sys-libs/zlib");
+    let bytes: u64 = plan["packages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|p| p["sources"].as_array().unwrap())
+        .map(|s| s["size"].as_u64().unwrap())
+        .sum();
+    assert!(bytes > 0);
+    assert_eq!(plan["source_bytes"], bytes);
+    f.run(&["targets", "--arch", "unknown"], 1);
+    assert!(!f.0.join("recipes").exists() && !f.0.join("cache").exists());
+}
+
+#[test]
 fn bootstrap_preview_and_validation_need_no_checkout() {
     let f = Fixture::new();
     let (plan, _) = f.run(
@@ -452,6 +504,12 @@ fn new_port_uses_its_own_namespace_without_a_database() {
     )
     .unwrap();
     let path = port.to_str().unwrap();
+    let targets: serde_json::Value =
+        serde_json::from_str(&f.run(&["targets", "--port", path, "--json"], 0).0).unwrap();
+    assert_eq!(targets[0]["name"], "arm-local");
+    assert_eq!(targets[0]["abi"], "arm");
+    assert_eq!(targets[0]["seed_platform"], "linux/arm/v7");
+    assert_eq!(targets[0]["aliases"], serde_json::json!([]));
     let (plan, _) = f.run(&["bootstrap", "--port", path, "--dry-run"], 0);
     assert!(plan.starts_with("arm-local, "));
     assert!(plan.contains("ABI arm (32 bit), compiler armv7a-local-linux-gnueabihf"));

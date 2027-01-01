@@ -165,6 +165,18 @@ corresponding seed packages for the next recipe.
 
 ## Inputs and output
 
+`bootstrap --dry-run --json` reports the target, stage roots, output paths,
+whether each stage runs offline, and the common package order with source
+pins and expected outputs. `total_jobs` counts package builds through the
+selected stage. `source_bytes` sums the source sizes once across the list,
+including repeated sources. It does not inspect local caches or contact
+the registry. The library API is `stages::Manifest::preview`.
+
+```bash
+"$bin" targets --arch armhf --json
+"$bin" bootstrap --arch arm --through 2 --dry-run --json >plan.json
+```
+
 * `--fetch-only` downloads or verifies the manifest's source archives.
   It does not start a guest or prepare a distribution. Sources come from
   the pinned upstream URLs. Size and SHA-256 must match before extraction.
