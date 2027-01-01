@@ -309,6 +309,31 @@ impl Manifest {
         resume: bool,
         package_jobs: usize,
     ) -> Result<(), String> {
+        self.run_batch(settings, through, resume, package_jobs, None)
+            .map(drop)
+    }
+
+    /// Like [`Self::run_with_jobs`], optionally stop after a positive number
+    /// of new package builds. Already recorded jobs do not count. Each stage
+    /// still runs its checks as soon as all its packages are available.
+    ///
+    /// Returns `true` when the requested stage has passed, or `false` after
+    /// a planned stop. Use `resume = true` to continue a stopped run.
+    ///
+    /// # Errors
+    /// Invalid settings, limits or checkpoint, or a failed build or guest check.
+    pub fn run_batch(
+        &self,
+        settings: &Settings,
+        through: u8,
+        resume: bool,
+        package_jobs: usize,
+        max_builds: Option<usize>,
+    ) -> Result<bool, String> {
+        let mut remaining = max_builds.unwrap_or(usize::MAX);
+        if remaining == 0 {
+            return Err("choose at least one package build".into());
+        }
         if !(1..=16).contains(&package_jobs) {
             return Err("choose between 1 and 16 concurrent packages".into());
         }
@@ -339,7 +364,11 @@ impl Manifest {
                 &target.platform,
                 settings.jobs.unwrap_or(1),
             )?;
-            let todo: Vec<_> = (first..end).filter(|&n| state.job(n).is_none()).collect();
+            let todo: Vec<_> = (first..end)
+                .filter(|&n| state.job(n).is_none())
+                .take(remaining)
+                .collect();
+            remaining -= todo.len();
             let mut s = settings.clone();
             s.stage = Some((stage, self.epoch));
             s.unsigned_root = settings.unsigned_root || stage != 1;
@@ -386,6 +415,11 @@ impl Manifest {
                 s.offline = true;
                 s.unsigned = previous;
                 self.rebuild(&repo, &s, &path, &mut state, todo, package_jobs)?;
+            }
+            if state.completed.len() < end {
+                return Ok(false);
+            }
+            if stage > 1 {
                 // Restore the manifest's precedence regardless of finish order.
                 produced = state.completed[first..end]
                     .iter()
@@ -410,8 +444,11 @@ impl Manifest {
                 dir.display()
             );
             previous = produced;
+            if remaining == 0 && stage < through {
+                return Ok(false);
+            }
         }
-        Ok(())
+        Ok(true)
     }
 
     fn identity(

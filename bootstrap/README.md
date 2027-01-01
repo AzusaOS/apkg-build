@@ -367,6 +367,29 @@ jq -e '.completed_jobs == .total_jobs and .guest_checks_passed == [1,2,3]' progr
 jq '[.jobs[] | select(.elapsed_ms != null)] | sort_by(.elapsed_ms) | reverse[:5]' progress.json
 ```
 
+### Limiting a build session
+
+Use `--max-builds N` to pause after N new package builds. For example,
+to build the first five packages of a new workspace, verify the saved
+artifacts and continue with another five, run
+
+```bash
+"$bin" bootstrap --arch amd64 --out-dir ./batch --max-builds 5
+"$bin" bootstrap --arch amd64 --out-dir ./batch --verify-only --allow-partial -j4
+"$bin" bootstrap --arch amd64 --out-dir ./batch --resume --max-builds 5
+```
+
+A planned stop succeeds. A package counts once regardless of how many
+archives it produces. Resumed jobs that only need verification do not
+consume the limit. With `--package-jobs`, at most N new jobs start across
+all workers. If a batch finishes a stage, the guest check runs before
+stopping. Omit the limit on resume to finish all remaining work.
+
+The Rust API is `Manifest::run_batch`. It returns `false` at a planned
+stop and `true` when the requested final stage has passed.
+
+### Verifying saved files
+
 `--verify-only` requires a stopped workspace and the original target and
 seed options, including any unsigned seed files. It checks the recorded
 build identity, recipe order, completed jobs and archive names and digests
@@ -378,6 +401,13 @@ seed identity do not depend on worker count. It needs no distribution cache,
 distfiles, network or VM. To run the manifest's guest verification again,
 use `--resume` with the appropriate `--through` value. Keep the original
 checkpoint with the archives. These checks assume a trusted checkpoint.
+
+Add `--allow-partial` to check the completed jobs in an unfinished
+workspace, including successful parallel builds after a gap. In the
+unfinished stage only, files with no checkpoint record are ignored.
+This mode can succeed with no completed jobs. Use `--verify-only` alone
+to require a complete set. `Manifest::verify_recorded` returns the number
+of archives checked.
 
 To test an independent toolchain, run the manifest's `verify` script on
 the unsigned packages alone. This works after transferring a single stage

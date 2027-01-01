@@ -200,6 +200,9 @@ struct BootstrapOpts {
     /// Verify and continue an existing run.
     #[arg(long, conflicts_with = "fetch_only")]
     resume: bool,
+    /// Pause after N new package builds. Continue with --resume.
+    #[arg(long, value_name = "N", conflicts_with_all = ["report", "verify_only", "test_root"])]
+    max_builds: Option<std::num::NonZeroUsize>,
     /// Stop after stage N.
     #[arg(long, default_value_t = 3, value_parser = clap::value_parser!(u8).range(1..=3))]
     through: u8,
@@ -224,6 +227,9 @@ struct BootstrapOpts {
     /// Check completed jobs and archive hashes offline, without running guest scripts.
     #[arg(long, conflicts_with_all = ["dry_run", "resume", "fetch_only"])]
     verify_only: bool,
+    /// Verify recorded archives even if the selected stages are incomplete.
+    #[arg(long, requires = "verify_only")]
+    allow_partial: bool,
     /// Run the manifest's guest verification offline on --unsigned inputs, without a checkpoint.
     #[arg(long, value_name = "STAGE", requires = "unsigned",
         value_parser = clap::value_parser!(u8).range(1..=3),
@@ -499,7 +505,11 @@ impl BootstrapOpts {
                 })?;
             }
         } else if self.verify_only {
-            manifest.verify(&s, self.through)?;
+            if self.allow_partial {
+                manifest.verify_recorded(&s, self.through)?;
+            } else {
+                manifest.verify(&s, self.through)?;
+            }
         } else if self.dry_run && self.json {
             json_stdout(&manifest.preview(&s, self.through)?, true)?;
         } else if self.dry_run {
@@ -509,12 +519,16 @@ impl BootstrapOpts {
             let files = manifest.fetch_sources(&s)?;
             report_sources(files, self.export_dir, self.json, s.jobs)?;
         } else {
-            manifest.run_with_jobs(
+            let complete = manifest.run_batch(
                 &s,
                 self.through,
                 self.resume,
                 self.package_jobs.unwrap_or(1).into(),
+                self.max_builds.map(std::num::NonZeroUsize::get),
             )?;
+            if !complete {
+                info!("Paused at the package build limit. Continue with --resume.");
+            }
         }
         Ok(0)
     }

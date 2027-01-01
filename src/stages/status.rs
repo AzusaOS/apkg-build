@@ -147,6 +147,27 @@ impl Manifest {
     /// # Errors
     /// The workspace is locked, incomplete or inconsistent.
     pub fn verify(&self, settings: &Settings, through: u8) -> Result<(), String> {
+        self.verify_workspace(settings, through, false).map(drop)
+    }
+
+    /// Check the seed identity and hashes of all recorded archives through
+    /// the given stage, even if the run stopped partway through a stage.
+    /// Includes successful jobs beyond a gap in the checkpoint. Returns the
+    /// number of verified archives. Unrecorded files are ignored only in
+    /// incomplete stages. Use [`Self::verify`] to require a complete run.
+    ///
+    /// # Errors
+    /// The workspace is locked or the checkpoint or an archive is inconsistent.
+    pub fn verify_recorded(&self, settings: &Settings, through: u8) -> Result<usize, String> {
+        self.verify_workspace(settings, through, true)
+    }
+
+    fn verify_workspace(
+        &self,
+        settings: &Settings,
+        through: u8,
+        partial: bool,
+    ) -> Result<usize, String> {
         let target = self.validate(settings, through)?;
         let root = &settings.out_dir;
         let lock = fs::File::open(root).map_err(|e| format!("{}: {e}", root.display()))?;
@@ -155,12 +176,13 @@ impl Manifest {
         let (identity, _) = self.identity(settings, &target)?;
         let state = self.open_state(root, &root.join("bootstrap.json"), identity, true)?;
         let required = usize::from(through) * self.package.len();
-        if state.completed.len() < required {
+        if !partial && state.completed.len() < required {
             return Err(format!(
                 "stage{through} incomplete: {} of {required} required package jobs recorded",
                 state.completed.len() + state.ready.len()
             ));
         }
+        let mut total = 0;
         for stage in 1..=through {
             let dir = root.join(format!("stage{stage}"));
             let produced = state.verify_archives(
@@ -170,9 +192,17 @@ impl Manifest {
                 &target.platform,
                 settings.jobs.unwrap_or(1),
             )?;
+            total += produced.len();
+            if state.completed.len() < usize::from(stage) * self.package.len() {
+                info!(
+                    "stage{stage} incomplete: verified {} recorded archives",
+                    produced.len()
+                );
+                break;
+            }
             Self::check_files(stage, &dir, &produced)?;
             info!("stage{stage}: verified {} archives", produced.len());
         }
-        Ok(())
+        Ok(total)
     }
 }

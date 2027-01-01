@@ -458,7 +458,26 @@ echo "$APKG_STAGE" >"$D$core/generation"
     let root = f.settings.prepare_bootstrap().unwrap();
     assert!(root.root.is_file() && root.tools.is_file());
     assert_eq!(root.target.name, arch);
-    manifest.run(&f.settings, 1, false).unwrap();
+    assert!(
+        !manifest
+            .run_batch(&f.settings, 1, false, 1, Some(1))
+            .unwrap()
+    );
+    assert_eq!(manifest.verify_recorded(&f.settings, 3).unwrap(), 2);
+    assert!(
+        manifest
+            .verify(&f.settings, 1)
+            .unwrap_err()
+            .contains("incomplete")
+    );
+    let partial = manifest.status(&f.settings.out_dir).unwrap();
+    assert_eq!(partial.completed_jobs, 1);
+    assert_eq!(partial.guest_checks_passed, Some(vec![]));
+    assert!(
+        manifest
+            .run_batch(&f.settings, 1, true, 1, Some(1))
+            .unwrap()
+    );
     let recipes = f.settings.out_dir.join(".recipes");
     let preview = apkg_build::inspect::preview(&recipes, "fixture/probe", &f.settings).unwrap();
     assert_eq!(preview.version, "1");
@@ -541,6 +560,15 @@ echo "$APKG_STAGE" >"$D$core/generation"
             .unwrap_err()
             .contains("recipe")
     );
+    assert!(
+        !manifest
+            .run_batch(&f.settings, 3, true, 2, Some(3))
+            .unwrap()
+    );
+    assert_eq!(manifest.verify_recorded(&f.settings, 3).unwrap(), 8);
+    let partial = manifest.status(&f.settings.out_dir).unwrap();
+    assert_eq!(partial.completed_jobs, 5);
+    assert_eq!(partial.guest_checks_passed, Some(vec![1, 2]));
     manifest.run_with_jobs(&f.settings, 3, true, 2).unwrap();
     manifest.verify(&f.settings, 3).unwrap();
     let status = manifest.status(&f.settings.out_dir).unwrap();

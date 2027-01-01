@@ -339,6 +339,11 @@ fn offline_preparation_needs_only_the_seed_cache() {
 fn bootstrap_inspection_never_starts_a_run() {
     let f = Fixture::new();
     let root = f.0.join("workspace");
+    f.run(&["bootstrap", "--max-builds", "0"], 2);
+    f.run(&["bootstrap", "--allow-partial"], 2);
+    for mode in ["--status", "--verify-only", "--dry-run", "--fetch-only"] {
+        f.run(&["bootstrap", mode, "--max-builds", "1"], 2);
+    }
     for option in ["--status", "--verify-only"] {
         let (_, err) = f.run(
             &["bootstrap", "--out-dir", root.to_str().unwrap(), option],
