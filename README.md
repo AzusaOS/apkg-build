@@ -374,8 +374,12 @@ apkg-build shell --bootstrap
 - **`/pkg/main`** holds only the `--unsigned` packages, each mounted read-only
   under its name and apkg's version-less names (`sys-libs.zlib.libs`,
   `sys-libs.zlib.libs.linux.amd64`). Version prefixes select the newest
-  matching version, so `1.10` takes precedence over `1.9`. Repeated filenames
-  are errors and packages for other platforms are skipped. Pass an earlier
+  matching version, so `1.10` takes precedence over `1.9`. The OS and CPU
+  components can be `any`, as in `linux.any` and `any.any`. At equal versions
+  the exact platform wins, followed by an OS match, a CPU match and
+  `any.any`. Use fully qualified names for portable images in an Azusa
+  guest, where apkg handles lookup. Repeated filenames are errors and
+  packages for incompatible platforms are skipped. Pass an earlier
   build's output directory as `--unsigned` to make it available. These local
   packages carry no signature verification.
 - **Unsigned roots.** Global paths such as `/bin` use the same newest

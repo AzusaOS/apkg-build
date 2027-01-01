@@ -392,14 +392,19 @@ pub(crate) fn alias_targets<'a>(
         let Some(bare) = name.strip_suffix(suffix) else {
             continue;
         };
-        packages.push((name, bare, base.len()));
+        // At equal versions prefer a platform-specific package. With
+        // one wildcard prefer the OS-specific image (e.g. linux.any).
+        let specificity = (!suffix.starts_with(".any."), !suffix.ends_with(".any"));
+        packages.push((name, bare, base.len(), specificity));
     }
-    packages.sort_by(|(a, av, _), (b, bv, _)| {
-        crate::util::compare_versions(av, bv).then_with(|| a.cmp(b))
+    packages.sort_by(|(a, av, _, sa), (b, bv, _, sb)| {
+        crate::util::compare_versions(av, bv)
+            .then_with(|| sa.cmp(sb))
+            .then_with(|| a.cmp(b))
     });
 
     let mut links = BTreeMap::new();
-    for (name, bare, base_len) in packages {
+    for (name, bare, base_len, _) in packages {
         let suffix = &name[bare.len()..];
         for (i, _) in bare[base_len..].match_indices('.') {
             let prefix = &bare[..base_len + i];
@@ -446,6 +451,20 @@ mod tests {
             ]
         );
         assert!(aliases("foo.squashfs").is_none());
+    }
+
+    #[test]
+    fn portable_versions_keep_their_qualified_aliases() {
+        let exact = "data.foo.core.7.linux.amd64";
+        let portable = "data.foo.core.7.linux.any";
+        let any = "data.foo.core.8.any.any";
+        for names in [[exact, portable, any], [any, portable, exact]] {
+            let links = alias_targets(names);
+            assert_eq!(links["data.foo.core"], any);
+            assert_eq!(links["data.foo.core.7"], exact);
+            assert_eq!(links["data.foo.core.linux.any"], portable);
+            assert_eq!(links["data.foo.core.linux.amd64"], exact);
+        }
     }
 
     #[test]

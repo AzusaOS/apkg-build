@@ -90,11 +90,7 @@ pub fn build(
         .collect();
         let target = settings.target()?;
         for path in &made {
-            let suffix = path.trim_end_matches(".squashfs");
-            let mut parts = suffix.rsplit('.');
-            let arch = parts.next().unwrap_or("");
-            let os = parts.next().unwrap_or("");
-            if !(arch == target.name || arch == "any") || !matches!(os, "linux" | "any") {
+            if !crate::vm::package_matches(path.trim_end_matches(".squashfs"), &target.platform) {
                 return Err(format!(
                     "unexpected script output {path} for {}",
                     target.platform

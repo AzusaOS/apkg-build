@@ -108,6 +108,17 @@ pub struct Target {
     pub(crate) personality: Option<&'static str>,
 }
 
+/// Match the OS and CPU components of a package stem (without `.squashfs`).
+pub(crate) fn package_matches(name: &str, platform: &str) -> bool {
+    let Some((os, arch)) = platform.split_once('.') else {
+        return false;
+    };
+    let mut parts = name.rsplit('.');
+    parts.next().is_some_and(|a| a == arch || a == "any")
+        && parts.next().is_some_and(|o| o == os || o == "any")
+        && parts.next().is_some_and(|p| !p.is_empty())
+}
+
 impl Target {
     pub(crate) fn cross_cpu(self) -> bool {
         Some(self.cpu) != Arch::host_native()
@@ -275,14 +286,28 @@ pub fn open_db_with(
         // apkg skips unreadable images. A build explicitly requesting one
         // must fail instead of silently using a package from the index.
         let loaded: std::collections::HashSet<_> = db.list_unsigned().into_iter().collect();
-        let suffix = format!(".{}.squashfs", target.platform);
+        let suffix = format!(".{}", target.platform);
         let err = |e| format!("reading {}: {e}", dir.display());
         for entry in std::fs::read_dir(dir).map_err(err)? {
             let path = entry.map_err(err)?.path();
             let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
                 continue;
             };
-            if name.ends_with(&suffix) && !loaded.contains(name.trim_end_matches(".squashfs")) {
+            let Some(stem) = name.strip_suffix(".squashfs") else {
+                continue;
+            };
+            if !package_matches(stem, target.platform) {
+                continue;
+            }
+            // list_unsigned only includes the primary platform. Check the
+            // fully-qualified name for images such as linux.any and any.any.
+            let present = if stem.ends_with(&suffix) {
+                loaded.contains(stem)
+            } else {
+                db.find(stem)
+                    .is_ok_and(|p| p.is_unsigned() && p.name() == stem)
+            };
+            if !present {
                 return Err(format!(
                     "could not load unsigned package {}",
                     path.display()

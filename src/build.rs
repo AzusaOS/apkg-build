@@ -353,11 +353,18 @@ impl Settings {
             let p = fs::canonicalize(p).map_err(|e| format!("{}: {e}", p.display()))?;
             if p.is_dir() {
                 let rd = fs::read_dir(&p).map_err(|e| format!("{}: {e}", p.display()))?;
-                let mut found: Vec<PathBuf> = rd
-                    .flatten()
-                    .map(|e| e.path())
-                    .filter(|f| f.extension().is_some_and(|x| x == "squashfs") && f.is_file())
-                    .collect();
+                let mut found = Vec::new();
+                for entry in rd {
+                    let file = entry.map_err(|e| format!("{}: {e}", p.display()))?.path();
+                    if file.extension().is_some_and(|x| x == "squashfs")
+                        && file
+                            .metadata()
+                            .map_err(|e| format!("{}: {e}", file.display()))?
+                            .is_file()
+                    {
+                        found.push(file);
+                    }
+                }
                 found.sort();
                 images.extend(found);
             } else if p.extension().is_some_and(|x| x == "squashfs") {
@@ -366,12 +373,14 @@ impl Settings {
                 return Err(format!("{}: not a .squashfs package", p.display()));
             }
         }
-        let suffix = format!(".{platform}.squashfs");
         let mut seen = std::collections::HashSet::new();
         let mut out = Vec::new();
         for img in images {
             let name = img.file_name().unwrap().to_string_lossy().into_owned();
-            if !name.ends_with(&suffix) {
+            if !name
+                .strip_suffix(".squashfs")
+                .is_some_and(|stem| crate::vm::package_matches(stem, platform))
+            {
                 info!("Unsigned package {name} isn't for {platform}: left out");
                 continue;
             }

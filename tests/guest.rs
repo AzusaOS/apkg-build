@@ -332,6 +332,20 @@ echo "$PV" > "$D/pkg/main/$PKG.core.$PVRF/version"
         f.settings.version = Some(v.into());
         f.one("fixture/demo");
     }
+    let old = f
+        .settings
+        .out_dir
+        .join("fixture.demo.core.2.linux.amd64.squashfs");
+    // Distinguish an exact match from portable fallbacks by their contents.
+    for name in [
+        "fixture.demo.core.10.linux.any",
+        "fixture.demo.core.10.any.any",
+        "fixture.demo.core.11.linux.arm",
+        "fixture.data.src.1.any.any",
+        "fixture.headers.src.1.linux.any",
+    ] {
+        fs::copy(&old, f.settings.out_dir.join(format!("{name}.squashfs"))).unwrap();
+    }
     f.settings.unsigned = vec![f.settings.out_dir.clone()];
     f.settings.version = Some("1".into());
     f.write(
@@ -343,11 +357,17 @@ script = '''
 mkdir -p "$D/pkg/main/$PKG.core.$PVRF"
 cat /pkg/main/fixture.demo.core/version \
     /pkg/main/fixture.demo.core.linux.amd64/version \
-    /pkg/main/fixture.demo.core.2/version > "$D/pkg/main/$PKG.core.$PVRF/versions"
+    /pkg/main/fixture.demo.core.2/version \
+    /pkg/main/fixture.demo.core.linux.any/version \
+    /pkg/main/fixture.data.src/version \
+    /pkg/main/fixture.headers.src.1.linux.any/version > "$D/pkg/main/$PKG.core.$PVRF/versions"
 '''
 "#,
     );
-    assert_eq!(file(&f.one("fixture/client"), "versions"), b"10\n10\n2\n");
+    assert_eq!(
+        file(&f.one("fixture/client"), "versions"),
+        b"10\n10\n2\n2\n2\n2\n"
+    );
 }
 
 #[test]
