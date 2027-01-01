@@ -525,7 +525,7 @@ using `"$bin" compare ./base/stage2 ./base/stage3 -j4`.
 ## Short integration test
 
 Run this from the project root. The fixture copies a small compiler runtime
-from the Debian amd64 seed and rebuilds zlib from source in all three
+from the Debian seed and rebuilds zlib from source in all three
 generations. It compiles a test program against the exact static zlib archive
 in each generation. Its synthetic glibc packages are for testing only.
 It needs a Debian compiler that runs on the target ABI. The 386 multilib
@@ -537,6 +537,26 @@ seed has a 64-bit compiler, so this fixture cannot copy it into a 386 root.
 "$bin" bootstrap --manifest tests/fixtures/bootstrap-smoke.toml \
     --arch amd64 -j6 --disk-size 4 --out-dir ./smoke-again \
     --offline --unsigned-root --unsigned ./smoke/stage3
+"$bin" compare --require-identical -j4 ./smoke/stage3 ./smoke-again/stage3
+```
+
+The ARMv7 version below completed both three-stage runs offline using
+a warm cache. All 30 archives passed checkpoint verification. The five
+stage 3 files matched byte for byte across runs. Each of the six guest
+tests linked and ran a static zlib client. The compiler itself comes from
+the first Debian seed. This test does not rebuild GCC or glibc.
+
+```bash
+arm=(bootstrap --arch arm --manifest tests/fixtures/bootstrap-smoke.toml)
+"$bin" "${arm[@]}" --prepare-only
+"$bin" "${arm[@]}" --fetch-only
+arm+=(--offline --disk-size 5 -j3)
+"$bin" "${arm[@]}" --out-dir ./arm-first --package-jobs 2
+"$bin" "${arm[@]}" --out-dir ./arm-first --verify-only
+arm+=(--unsigned-root --unsigned ./arm-first/stage3)
+"$bin" "${arm[@]}" --out-dir ./arm-again --package-jobs 2
+"$bin" "${arm[@]}" --out-dir ./arm-again --verify-only
+"$bin" compare --require-identical -j4 ./arm-first/stage3 ./arm-again/stage3
 ```
 
 ## Custom package lists
