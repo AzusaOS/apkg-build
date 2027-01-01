@@ -102,7 +102,7 @@ pub fn architectures() -> impl Iterator<Item = &'static str> {
 #[doc(hidden)]
 pub mod __private {
     pub use crate::recipe::write_atomic;
-    pub use crate::util::timestamp;
+    pub use crate::util::{json_stdout, stdout, timestamp};
 }
 use recipe::Package;
 

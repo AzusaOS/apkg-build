@@ -145,7 +145,7 @@ fn check_output(path: &Path, text: &str, options: &Options) -> Result<(), String
         Err(e) => return Err(format!("{}: {e}", path.display())),
     };
     if options.dry_run {
-        println!("# {}\n{text}", path.display());
+        crate::util::stdout(|out| writeln!(out, "# {}\n{text}", path.display()))?;
         if !exists {
             info!("Would create {}", path.display());
         } else if options.force {

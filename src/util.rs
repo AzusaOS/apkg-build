@@ -11,9 +11,32 @@ use std::time::{SystemTime, UNIX_EPOCH};
 /// `log.Printf`-style progress output on stderr, with a timestamp.
 #[macro_export]
 macro_rules! info {
-    ($($arg:tt)*) => {
-        eprintln!("{} {}", $crate::__private::timestamp(), format_args!($($arg)*))
-    };
+    ($($arg:tt)*) => {{
+        use ::std::io::Write as _;
+        let _ = writeln!(::std::io::stderr().lock(), "{} {}", $crate::__private::timestamp(), format_args!($($arg)*));
+    }};
+}
+
+/// Write a report, allowing a downstream consumer to finish early. Flush
+/// explicitly so a full filesystem is reported even for a small report.
+pub fn stdout(write: impl FnOnce(&mut dyn io::Write) -> io::Result<()>) -> Result<(), String> {
+    use io::Write;
+    let mut out = io::BufWriter::with_capacity(64 << 10, io::stdout().lock());
+    match write(&mut out).and_then(|()| out.flush()) {
+        Err(e) if e.kind() != io::ErrorKind::BrokenPipe => Err(format!("stdout: {e}")),
+        _ => Ok(()),
+    }
+}
+
+pub fn json_stdout(value: &impl serde::Serialize, pretty: bool) -> Result<(), String> {
+    stdout(|out| {
+        if pretty {
+            serde_json::to_writer_pretty(&mut *out, value)?;
+        } else {
+            serde_json::to_writer(&mut *out, value)?;
+        }
+        writeln!(out)
+    })
 }
 
 /// The current UTC time as `YYYY/MM/DD HH:MM:SS`.

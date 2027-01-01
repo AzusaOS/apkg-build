@@ -3,6 +3,7 @@
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use apkg_build::__private::{json_stdout, stdout};
 use apkg_build::recipe::Package;
 use apkg_build::{Port, Settings, convert, info, inspect, repo, repology};
 use clap::{Args, Parser, Subcommand};
@@ -238,7 +239,7 @@ impl BootstrapOpts {
                 apkg_build::__private::write_atomic(&path, frozen.as_bytes())
                     .map_err(|e| format!("{}: {e}", path.display()))?;
             } else {
-                print!("{frozen}");
+                stdout(|out| write!(out, "{frozen}"))?;
             }
             return Ok(0);
         }
@@ -262,28 +263,32 @@ impl BootstrapOpts {
         if self.status {
             let status = manifest.status(&s.out_dir)?;
             if self.json {
-                serde_json::to_writer_pretty(std::io::stdout().lock(), &status)
-                    .map_err(|e| e.to_string())?;
-                println!();
+                json_stdout(&status, true)?;
             } else {
-                println!(
-                    "{}/{} package jobs recorded, {} archives",
-                    status.completed_jobs, status.total_jobs, status.archives
-                );
-                if let Some(image) = status.image_digest {
-                    println!("Stage 1 image: {image}");
-                }
-                if let Some(next) = status.next {
-                    println!(
-                        "Next job: stage{} {} {}",
-                        next.stage, next.package, next.version
-                    );
-                }
+                stdout(|out| {
+                    writeln!(
+                        out,
+                        "{}/{} package jobs recorded, {} archives",
+                        status.completed_jobs, status.total_jobs, status.archives
+                    )?;
+                    if let Some(image) = status.image_digest {
+                        writeln!(out, "Stage 1 image: {image}")?;
+                    }
+                    if let Some(next) = status.next {
+                        writeln!(
+                            out,
+                            "Next job: stage{} {} {}",
+                            next.stage, next.package, next.version
+                        )?;
+                    }
+                    Ok(())
+                })?;
             }
         } else if self.verify_only {
             manifest.verify(&s, self.through)?;
         } else if self.dry_run {
-            println!("{}", manifest.plan(&s, self.through)?);
+            let plan = manifest.plan(&s, self.through)?;
+            stdout(|out| writeln!(out, "{plan}"))?;
         } else if self.fetch_only {
             let files = manifest.fetch_sources(&s)?;
             report_sources(files, self.export_dir, self.json)?;
@@ -305,18 +310,20 @@ fn report_sources(
         files
     };
     if json {
-        serde_json::to_writer_pretty(std::io::stdout().lock(), &files)
-            .map_err(|e| e.to_string())?;
-        println!();
+        json_stdout(&files, true)?;
     } else {
-        for file in &files {
-            println!(
-                "{}  {} bytes  {}",
-                file.name,
-                file.info.size,
-                file.path.display()
-            );
-        }
+        stdout(|out| {
+            for file in &files {
+                writeln!(
+                    out,
+                    "{}  {} bytes  {}",
+                    file.name,
+                    file.info.size,
+                    file.path.display()
+                )?;
+            }
+            Ok(())
+        })?;
         info!("Verified {} source files", files.len());
     }
     Ok(())
@@ -449,8 +456,7 @@ impl CheckOpts {
         }
         let rows = inspect::check_many(repo, self.package.as_deref(), &matrix, self.all_versions)?;
         if self.json {
-            serde_json::to_writer(std::io::stdout().lock(), &rows).map_err(|e| e.to_string())?;
-            println!();
+            json_stdout(&rows, false)?;
         }
         let mut failed = 0;
         for row in &rows {
@@ -637,11 +643,10 @@ fn run(cmd: Cmd) -> Result<i32, String> {
             let settings = opts.settings();
             if json {
                 let preview = inspect::preview(&repo, &package, &settings)?;
-                serde_json::to_writer_pretty(std::io::stdout().lock(), &preview)
-                    .map_err(|e| e.to_string())?;
-                println!();
+                json_stdout(&preview, true)?;
             } else {
-                println!("{}", inspect::plan(&repo, &package, &settings)?)
+                let plan = inspect::plan(&repo, &package, &settings)?;
+                stdout(|out| writeln!(out, "{plan}"))?;
             }
         }
         Cmd::RefreshHashes { package, target } => {

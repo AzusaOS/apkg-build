@@ -194,7 +194,7 @@ pub fn run_with(repo: &Path, filters: &[String], options: Options) -> Result<(),
     }
     if packages.is_empty() {
         if options.json {
-            println!("[]");
+            crate::util::json_stdout(&Vec::<String>::new(), false)?;
         }
         info!("No packages found.");
         return Ok(());
@@ -268,35 +268,42 @@ pub fn run_with(repo: &Path, filters: &[String], options: Options) -> Result<(),
                 })
             })
             .collect();
-        println!("{}", serde_json::Value::Array(rows));
+        crate::util::json_stdout(&rows, false)?;
     } else {
-        let bar = "=".repeat(70);
-        println!("\n{bar}");
-        println!(
-            "Results: {} current, {} outdated, {} ahead, {} not found, {} errors",
-            count(Status::Current),
-            count(Status::Outdated),
-            count(Status::Ahead),
-            count(Status::NotFound),
-            count(Status::Error)
-        );
-        println!("{bar}\n");
-        let outdated: Vec<_> = results.iter().filter(|r| r.3 == Status::Outdated).collect();
-        if outdated.is_empty() {
-            if errors + count(Status::NotFound) == 0 {
-                println!("All packages are up to date!");
+        crate::util::stdout(|out| {
+            let bar = "=".repeat(70);
+            writeln!(out, "\n{bar}")?;
+            writeln!(
+                out,
+                "Results: {} current, {} outdated, {} ahead, {} not found, {} errors",
+                count(Status::Current),
+                count(Status::Outdated),
+                count(Status::Ahead),
+                count(Status::NotFound),
+                count(Status::Error)
+            )?;
+            writeln!(out, "{bar}\n")?;
+            let outdated: Vec<_> = results.iter().filter(|r| r.3 == Status::Outdated).collect();
+            if outdated.is_empty() {
+                if errors + count(Status::NotFound) == 0 {
+                    writeln!(out, "All packages are up to date!")?;
+                } else {
+                    writeln!(
+                        out,
+                        "No newer versions found. Some upstream versions are unknown."
+                    )?;
+                }
             } else {
-                println!("No newer versions found. Some upstream versions are unknown.");
+                writeln!(out, "Outdated packages ({}):\n", outdated.len())?;
+                let wp = outdated.iter().map(|r| r.0.len()).max().unwrap_or(0);
+                let wl = outdated.iter().map(|r| r.1.len()).max().unwrap_or(0);
+                for (pkg, local, up, _) in outdated {
+                    writeln!(out, "  {pkg:<wp$}  {local:>wl$}  ->  {up}")?;
+                }
+                writeln!(out)?;
             }
-        } else {
-            println!("Outdated packages ({}):\n", outdated.len());
-            let wp = outdated.iter().map(|r| r.0.len()).max().unwrap_or(0);
-            let wl = outdated.iter().map(|r| r.1.len()).max().unwrap_or(0);
-            for (pkg, local, up, _) in outdated {
-                println!("  {pkg:<wp$}  {local:>wl$}  ->  {up}");
-            }
-            println!();
-        }
+            Ok(())
+        })?;
     }
     if errors > 0 {
         return Err(format!("Repology check incomplete ({errors} errors)"));

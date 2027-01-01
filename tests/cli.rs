@@ -82,6 +82,45 @@ impl Fixture {
 }
 
 #[test]
+fn closed_pipes_do_not_panic_or_mask_other_output_errors() {
+    let f = Fixture::new();
+    f.write(
+        "build.toml",
+        format!(
+            "[versions]\nlist=['1']\n[[build]]\nversion='*'\nscript=['{}']\n",
+            "x".repeat(128 << 10)
+        ),
+    );
+    for cmd in [
+        ["bootstrap", "--dry-run", "--offline"],
+        ["plan", "pkg", "--json"],
+    ] {
+        let (read, write) = std::io::pipe().unwrap();
+        drop(read);
+        let output = f.cli().args(cmd).stdout(write).output().unwrap();
+        assert!(
+            output.status.success(),
+            "{cmd:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        if let Ok(full) = fs::OpenOptions::new().write(true).open("/dev/full") {
+            let output = f.cli().args(cmd).stdout(full).output().unwrap();
+            assert_eq!(output.status.code(), Some(1));
+            assert!(String::from_utf8_lossy(&output.stderr).contains("stdout"));
+        }
+    }
+    let (read, write) = std::io::pipe().unwrap();
+    drop(read);
+    let failure = f
+        .cli()
+        .args(["check", "missing"])
+        .stderr(write)
+        .output()
+        .unwrap();
+    assert_eq!(failure.status.code(), Some(1));
+}
+
+#[test]
 fn bootstrap_inspection_never_starts_a_run() {
     let f = Fixture::new();
     let root = f.0.join("workspace");
