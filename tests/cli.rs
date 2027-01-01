@@ -660,6 +660,8 @@ source = ['http://{addr}/test']
     f.run(&["refresh-hashes", "pkg"], 0);
     task.join().unwrap();
     f.run(&check, 0);
+    f.run(&["fetch", "pkg", "--offline", "--strict"], 0);
+    f.run(&["check", "pkg", "--verify-cache"], 0);
 }
 
 #[test]
@@ -805,4 +807,64 @@ post_load = "echo inspecting"
     assert!(script["instructions"].is_null());
     assert_eq!(script["steps"], serde_json::json!([]));
     assert!(!f.0.join("cache").exists());
+}
+
+#[test]
+fn verified_distfiles_need_no_vm_and_report_all_offline_misses() {
+    let f = Fixture::new();
+    let data = f.0.join("distfiles");
+    fs::create_dir(&data).unwrap();
+    let dir = data.to_str().unwrap();
+    let recipe = r#"
+[versions]
+list=["1"]
+[[build]]
+version="*"
+engine="make"
+outputs=["core"]
+source=["https://example.invalid/a -> demo-$PV", "pypi:test"]
+"#;
+    f.write("build.toml", recipe);
+    let sha = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+    let metadata = format!(
+        "[files.demo-1]\nsize=3\nhashes.sha256='{sha}'\n[files.'test-1.tar.gz']\nsize=3\nhashes.sha256='{sha}'\n"
+    );
+    let path = f.write("metadata.toml", &metadata);
+    let fetch = [
+        "fetch",
+        "pkg",
+        "--offline",
+        "--distfiles",
+        dir,
+        "--json",
+        "--strict",
+    ];
+    let check = [
+        "check",
+        "pkg",
+        "--verify-cache",
+        "--distfiles",
+        dir,
+        "--targets",
+        "amd64,arm64",
+    ];
+    let err = f.run(&fetch, 1).1;
+    assert!(
+        err.contains("demo-1") && err.contains("test-1.tar.gz"),
+        "{err}"
+    );
+    assert!(f.run(&check, 1).1.contains("2 of 2"));
+    fs::write(data.join("demo-1"), b"abc").unwrap();
+    fs::write(data.join("test-1.tar.gz"), b"xyz").unwrap();
+    assert!(f.run(&fetch, 1).1.contains("sha256 mismatch"));
+    fs::write(data.join("test-1.tar.gz"), b"abc").unwrap();
+    f.run(&check, 0);
+    let out: serde_json::Value = serde_json::from_str(&f.run(&fetch, 0).0).unwrap();
+    assert_eq!(out[0]["hashes"]["sha256"], sha);
+    assert_eq!(out[1]["name"], "test-1.tar.gz");
+    assert_eq!(fs::read_to_string(path).unwrap(), metadata);
+    f.write("build.toml", format!("{recipe}source_script=['exit 1']"));
+    assert!(f.run(&check, 1).1.contains("source_script"));
+    assert!(f.run(&fetch, 1).1.contains("source_script"));
+    assert!(!f.0.join("cache").exists() && !f.0.join("disks").exists());
 }

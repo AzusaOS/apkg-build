@@ -31,12 +31,33 @@ enum Cmd {
         /// Permit intentional jobs that produce no packages. Declared outputs are still required.
         #[arg(long, conflicts_with = "strict")]
         allow_empty: bool,
+        /// Look here before the source cache. Requires recorded strong hashes.
+        #[arg(long, value_name = "DIR", conflicts_with = "script")]
+        distfiles: Option<PathBuf>,
         /// Mirror verified fallback downloads to Azusa S3 using the host aws CLI.
         #[arg(long, conflicts_with_all = ["offline", "script"])]
         upload_sources: bool,
     },
     /// Validate local recipes without running a VM or fetching sources.
     Check(CheckOpts),
+    /// Prefetch or verify a declarative recipe's static downloads without running a VM.
+    Fetch {
+        package: String,
+        #[command(flatten)]
+        target: TargetOpts,
+        /// Verify cached files without a network or metadata changes.
+        #[arg(long)]
+        offline: bool,
+        /// Apply the same digest and output requirements as a strict build.
+        #[arg(long)]
+        strict: bool,
+        /// Check files here before the cache. Requires recorded strong hashes.
+        #[arg(long, value_name = "DIR")]
+        distfiles: Option<PathBuf>,
+        /// Print the verified names, local paths, sizes and digests as JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Show selected rules, variables, sources and commands without running them.
     Plan {
         package: String,
@@ -309,6 +330,12 @@ struct CheckOpts {
     /// Check all listed and stable versions or every script revision.
     #[arg(long, conflicts_with = "version")]
     all_versions: bool,
+    /// Also require every static download locally and verify the recorded hashes.
+    #[arg(long, conflicts_with = "script")]
+    verify_cache: bool,
+    /// Look here before the cache when checking downloads.
+    #[arg(long, requires = "verify_cache", value_name = "DIR")]
+    distfiles: Option<PathBuf>,
     /// Check each built-in target (use --bootstrap or --unsigned-root).
     #[arg(long, conflicts_with_all = ["arch", "port", "targets"])]
     all_targets: bool,
@@ -324,7 +351,9 @@ struct CheckOpts {
 
 impl CheckOpts {
     fn run(self, repo: &Path) -> Result<(), String> {
-        let settings = self.opts.settings();
+        let mut settings = self.opts.settings();
+        settings.offline = self.verify_cache;
+        settings.distfiles = self.distfiles;
         let arches = if self.all_targets {
             apkg_build::architectures().map(str::to_owned).collect()
         } else {
@@ -487,6 +516,7 @@ fn run(cmd: Cmd) -> Result<i32, String> {
     let local_only = match &cmd {
         Cmd::Build { opts, .. } | Cmd::Shell { opts, .. } => opts.offline,
         Cmd::Check(_) | Cmd::Plan { .. } => true,
+        Cmd::Fetch { offline, .. } => *offline,
         Cmd::Outdated { offline, .. } => *offline,
         Cmd::Convert(opts) | Cmd::Migrate(opts) => opts.dry_run,
         _ => false,
@@ -500,12 +530,14 @@ fn run(cmd: Cmd) -> Result<i32, String> {
             opts,
             strict,
             allow_empty,
+            distfiles,
             upload_sources,
         } => {
             info!("Using repository found in {}", repo.display());
             let mut settings = opts.settings();
             settings.strict = strict;
             settings.allow_empty = allow_empty;
+            settings.distfiles = distfiles;
             settings.upload_sources = upload_sources;
             let out = apkg_build::build_package(&repo, &package, &settings)
                 .map_err(|e| format!("build failed: {e}"))?;
@@ -514,6 +546,35 @@ fn run(cmd: Cmd) -> Result<i32, String> {
             }
         }
         Cmd::Check(opts) => opts.run(&repo)?,
+        Cmd::Fetch {
+            package,
+            target,
+            offline,
+            strict,
+            distfiles,
+            json,
+        } => {
+            let mut settings = target.settings();
+            settings.offline = offline;
+            settings.strict = strict;
+            settings.distfiles = distfiles;
+            let files = apkg_build::fetch_sources(&repo, &package, &settings)?;
+            if json {
+                serde_json::to_writer_pretty(std::io::stdout().lock(), &files)
+                    .map_err(|e| e.to_string())?;
+                println!();
+            } else {
+                for file in &files {
+                    println!(
+                        "{}  {} bytes  {}",
+                        file.name,
+                        file.info.size,
+                        file.path.display()
+                    );
+                }
+                info!("Verified {} source files", files.len());
+            }
+        }
         Cmd::Plan {
             package,
             opts,

@@ -18,6 +18,7 @@ use crate::util::shell_quote;
 /// it also checks the matching build rule, metadata, options, environment,
 /// static sources and patch files after evaluating conditionals. Runtime
 /// effects of extraction, imports, scripts and hooks are outside this check.
+/// With [`Settings::offline`], also verify every static source locally.
 ///
 /// # Errors
 /// The target or selected recipe is invalid.
@@ -25,12 +26,32 @@ pub fn check(repo: &Path, name: &str, settings: &Settings) -> Result<(), String>
     let pkg = Package::find(repo, name)?;
     settings.target()?;
     if !settings.prefer_script && pkg.has_config() {
-        Inputs::read(&pkg)?.resolve(&pkg, settings, true)?;
+        checked_definition(&pkg, settings, &Inputs::read(&pkg)?)?;
     } else {
-        check_script(
+        checked_script(
             &pkg.select_script(settings.version.as_deref(), settings.prefer_script)?,
             settings,
         )?;
+    }
+    Ok(())
+}
+
+fn checked_definition(
+    pkg: &Package,
+    settings: &Settings,
+    inputs: &Inputs,
+) -> Result<Definition, String> {
+    let def = inputs.resolve(pkg, settings, true)?;
+    if settings.offline {
+        crate::distfiles::obtain(pkg, settings, &def)?;
+    }
+    Ok(def)
+}
+
+fn checked_script(script: &Script, settings: &Settings) -> Result<(), String> {
+    check_script(script, settings)?;
+    if settings.offline {
+        return Err("a raw script determines downloads at build time, cannot verify cache".into());
     }
     Ok(())
 }

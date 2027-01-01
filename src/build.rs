@@ -75,7 +75,7 @@ pub struct Settings {
     /// Assemble the whole guest from the unsigned packages, with no database
     /// or distribution root.
     pub unsigned_root: bool,
-    /// A verified read-only source directory for a staged bootstrap.
+    /// Read-only source directory. Each supplied file needs a recorded strong digest.
     pub distfiles: Option<PathBuf>,
     /// Stage number and source epoch set by the three-stage builder. Keeps exports private.
     pub(crate) stage: Option<(u8, u64)>,
@@ -1451,7 +1451,7 @@ pub fn refresh_hashes(repo: &Path, name: &str, settings: &Settings) -> Result<()
 }
 
 impl sources::Cache<'_> {
-    fn get(
+    pub(crate) fn get(
         &self,
         source: &str,
         pv: &str,

@@ -172,6 +172,7 @@ so a standalone seed needs no checkout. Neither case clones a repository.
 | `--script` | Build from the `.sh` script even when there is a `build.toml` |
 | `--keep` | Keep the build's disk image afterwards, failed or not (its path is printed) |
 | `--offline` | Require local inputs and restrict the guest to loopback |
+| `--distfiles DIR` | Check this read-only source directory before the cache. Supplied files require a strong recorded digest |
 | `--allow-empty` | Allow an intentional job with no packages. Incompatible with strict mode |
 | `--strict` | Require strong source hashes and declared subpackages for a declarative build |
 | `--upload-sources` | Mirror verified fallback downloads to Azusa S3 using the host AWS CLI |
@@ -252,6 +253,26 @@ cannot trigger an expensive scan of every package's library directories.
 Use `NIXVM_CACHE` to relocate the Azusa cache to `$NIXVM_CACHE/apkg`.
 
 ### Offline builds
+
+```bash
+apkg-build fetch sys-libs/zlib
+apkg-build fetch --offline --json sys-libs/zlib
+apkg-build check --verify-cache --targets amd64,arm64 sys-libs/zlib
+apkg-build build --offline --distfiles /mnt/sources sys-libs/zlib
+```
+
+`fetch` obtains a declarative recipe's static files without a guest or
+extraction. Online it records hashes after all downloads succeed, like a
+build. `--strict` requires strong recorded hashes and declared outputs.
+Neither strict nor offline fetches edit the checkout. `--json` lists the
+verified files, paths, sizes and digests. `check --verify-cache` performs
+the same offline source checks for each selected recipe. Both accept
+`--distfiles DIR`. Missing files fall back to the cache. A supplied file
+with an incorrect hash fails immediately.
+
+These commands reject raw scripts, `source_script` and Git checkouts
+because they cannot verify the entire download list as local files. They
+do not test guest tools, imports or downloads performed by hooks.
 
 Prepare the checkout, packages, source files and any bootstrap tools online
 first. Run the same build with `--offline` to reuse them. The builder limits

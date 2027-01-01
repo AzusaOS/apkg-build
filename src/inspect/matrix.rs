@@ -1,6 +1,6 @@
 //! Run checks in package, version and target order. Keep parsed inputs for
 //! one package at a time across the whole target matrix.
-use super::{Definition, Inputs, Package, Script, Settings, check_script};
+use super::{Definition, Inputs, Package, Script, Settings, checked_script};
 use crate::recipe::discover;
 use crate::util::compare_versions;
 use serde::Serialize;
@@ -173,7 +173,7 @@ pub fn check_many(
                     let selection = inputs
                         .as_ref()
                         .map_err(Clone::clone)
-                        .and_then(|data| data.resolve(&pkg, settings, true))
+                        .and_then(|data| super::checked_definition(&pkg, settings, data))
                         .map(|def| Selection::from_definition(&pkg, &def));
                     record(settings, target, version.clone(), selection);
                 }
@@ -203,7 +203,7 @@ pub fn check_many(
             }
             for script in selected {
                 for (s, target) in &matrix {
-                    let selection = check_script(script, s).map(|_| Selection::script(script));
+                    let selection = checked_script(script, s).map(|_| Selection::script(script));
                     record(s, target, Some(script.version.clone()), selection);
                 }
             }

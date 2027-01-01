@@ -57,6 +57,7 @@ mod util;
 mod bootstrap;
 mod build;
 pub mod convert;
+mod distfiles;
 mod export;
 mod fetch;
 mod finalize;
@@ -79,6 +80,7 @@ use std::path::{Path, PathBuf};
 
 use build::{BuildEnv, GUEST_RECIPES};
 pub use build::{Settings, refresh_hashes};
+pub use distfiles::{Distfile, fetch_sources};
 pub use port::Port;
 /// The serde the recipe types and [`stages::Manifest`] implement.
 pub use serde;
