@@ -526,6 +526,23 @@ hashes.sha256 = "{hash}"
     assert!(f.run(&fetch, 1).1.contains("fix: sha256 mismatch"));
     fs::write(f.0.join("fix"), "abc").unwrap();
     f.run(&fetch, 0);
+    let mut parallel = fetch.to_vec();
+    parallel.extend(["--jobs", "4", "--json"]);
+    let result: serde_json::Value = serde_json::from_str(&f.run(&parallel, 0).0).unwrap();
+    assert_eq!(result[0]["name"], "main.tgz");
+    assert_eq!(result[1]["name"], "fix");
+    fs::remove_file(f.0.join("main.tgz")).unwrap();
+    fs::remove_file(f.0.join("fix")).unwrap();
+    for args in [&fetch[..], &parallel[..]] {
+        let (_, err) = f.run(args, 1);
+        let errors: Vec<_> = err
+            .lines()
+            .filter(|s| s.contains("no verified cached source"))
+            .collect();
+        assert_eq!(errors.len(), 2, "{err}");
+        assert!(errors[0].contains("main.tgz"));
+        assert!(errors[1].contains("fix"));
+    }
     assert!(!f.0.join("recipes").exists());
     assert!(f.run(&check, 1).1.contains("no local recipes checkout"));
 }

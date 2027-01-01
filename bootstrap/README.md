@@ -170,7 +170,10 @@ corresponding seed packages for the next recipe.
   the pinned upstream URLs. Size and SHA-256 must match before extraction.
   `--distfiles DIR` checks a read-only directory first. A missing file
   falls back to the regular source cache or an online download. A mismatched
-  file in the directory stops the run.
+  file in the directory stops the run. Set `--fetch-only -j4` to download
+  or verify up to four archives concurrently. The default is one transfer
+  at a time, capped at 16 with `-j`. Offline verification reports every
+  missing or invalid source in manifest order.
 * Use `--export-dir` with `--fetch-only` to collect all pinned sources
   under their archive names. Keep the same manifest when transferring
   them. To verify the directory in isolation, use an empty cache.

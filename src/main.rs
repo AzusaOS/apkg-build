@@ -189,7 +189,7 @@ struct BootstrapOpts {
     /// Require cached sources and a cached initial seed.
     #[arg(long)]
     offline: bool,
-    /// CPUs per guest.
+    /// CPUs per guest. With --fetch-only, concurrent transfers (default 1, maximum 16).
     #[arg(short, long)]
     jobs: Option<usize>,
     /// Memory ceiling in GiB per guest.
