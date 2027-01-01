@@ -107,6 +107,9 @@ size = 2094196
 sha256 = "a3c2b80201b89e68616f4ad30bc66aee4927c3ce50e33929ca819d5c43538898"
 outputs = ["core"]
 script = """
+# GMP 6.3 tests a call with arguments to void g(). GCC 15 defaults to
+# C23, where this is a prototype taking no arguments.
+export CPPFLAGS="$CPPFLAGS -std=gnu17"
 gnu --disable-shared --enable-static --with-pic --disable-assembly
 """
 
