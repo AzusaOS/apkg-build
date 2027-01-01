@@ -982,11 +982,36 @@ are unavailable to the reader.
 The exit status is 0 for equivalent trees, 3 for differences, 1 for
 read or comparison errors and 2 for invalid arguments. JSON reports
 `byte_identical` for matching archive hashes and `equivalent` for matching
-trees. Each pair has `before` and `after` archive summaries (`null` for a
+trees. Use `--require-identical` for reproducibility checks that must also
+fail on differences in compression, layout or padding. It changes the exit
+status while keeping both fields in the report.
+
+Each pair has `before` and `after` archive summaries (`null` for a
 missing package) and a list of changed paths and fields. For example,
 `{"path":"/bin/tool","fields":["mode","content"]}` identifies a file whose
 permissions and contents changed. The library function is
 `archive::compare(before, after, ignore_mtime, jobs)`.
+
+### Comparing saved inventories
+
+Keep a verified inventory when you need to compare future builds after
+removing the original packages. Include all three archive options.
+
+```bash
+apkg-build archive --list --verify --json -j4 ./old >old.json
+apkg-build compare --before-json old.json ./new
+apkg-build archive --list --verify --json -j4 ./new >new.json
+apkg-build compare --before-json --after-json old.json new.json --json >changes.json
+```
+
+`--before-json` and `--after-json` select input formats independently.
+`--json` selects the output format. With an inventory, packages are always
+matched by filename, including single packages. Each filename must be unique
+on its side. Paths in JSON are never opened. Use trusted inventories, which
+describe the bytes at inspection time. The command checks that the required
+fields and digests are present but cannot recheck the original files.
+Incomplete listings and summary-only reports fail. The Rust API accepts the
+same data as `Vec<archive::Report>` in `archive::compare_reports`.
 
 ## Architectures
 

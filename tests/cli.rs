@@ -188,6 +188,53 @@ fn compare_reports_payload_metadata_and_links_across_package_directories() {
     assert_eq!(reports[1]["equivalent"], false);
     assert!(reports[1]["before"].is_null());
     assert!(reports[1]["after"]["verified"].as_bool().unwrap());
+    let save = |dir: &std::path::Path, file: &str| {
+        let args = [
+            "archive",
+            dir.to_str().unwrap(),
+            "--list",
+            "--verify",
+            "--json",
+        ];
+        let path = f.0.join(file);
+        fs::write(&path, f.run(&args, 0).0).unwrap();
+        path
+    };
+    let baseline = save(&old, "old.json");
+    let latest = save(&new, "new.json");
+    let baseline = baseline.to_str().unwrap();
+    let latest = latest.to_str().unwrap();
+    for (x, y, mode) in [
+        (baseline, new.to_str().unwrap(), "--before-json"),
+        (old.to_str().unwrap(), latest, "--after-json"),
+    ] {
+        assert_eq!(
+            f.run(&["compare", x, y, mode, "--ignore-mtime", "--json"], 3)
+                .0,
+            out
+        );
+    }
+    // Changing only the padding changes the archive digest, not the tree.
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&copy)
+        .unwrap()
+        .set_len(65537)
+        .unwrap();
+    let mut exact = vec!["compare", a.to_str().unwrap(), copy.to_str().unwrap()];
+    assert!(f.run(&exact, 0).0.contains("equivalent"));
+    exact.push("--require-identical");
+    f.run(&exact, 3);
+    f.run(
+        &[
+            "compare",
+            "--require-identical",
+            baseline,
+            old.to_str().unwrap(),
+            "--before-json",
+        ],
+        0,
+    );
     assert!(!f.0.join("recipes").exists());
     fs::write(&b, "bad").unwrap();
     let (out, err) = f.run(
@@ -200,6 +247,40 @@ fn compare_reports_payload_metadata_and_links_across_package_directories() {
         1,
     );
     assert!(out.is_empty() && err.contains("a.squashfs"), "{err}");
+    fs::remove_file(a).unwrap();
+    let saved = [
+        "compare",
+        baseline,
+        latest,
+        "--before-json",
+        "--after-json",
+        "--ignore-mtime",
+        "--json",
+    ];
+    let from_disk: serde_json::Value = serde_json::from_str(&f.run(&saved, 3).0).unwrap();
+    assert_eq!(from_disk, reports);
+    let data: serde_json::Value = serde_json::from_slice(&fs::read(baseline).unwrap()).unwrap();
+    for key in [
+        "verified",
+        "entries",
+        "sha256",
+        "order",
+        "duplicate",
+        "hash",
+    ] {
+        let mut bad = data.clone();
+        match key {
+            "verified" => bad[0][key] = false.into(),
+            "entries" => bad[0][key] = serde_json::Value::Null,
+            "sha256" => bad[0][key] = "broken".into(),
+            "order" => bad[0]["entries"].as_array_mut().unwrap().swap(1, 2),
+            "duplicate" => bad.as_array_mut().unwrap().push(data[0].clone()),
+            "hash" => bad[0]["entries"][1]["sha256"] = serde_json::Value::Null,
+            _ => unreachable!(),
+        }
+        fs::write(baseline, bad.to_string()).unwrap();
+        assert!(f.run(&saved, 1).0.is_empty(), "{key}");
+    }
 }
 
 #[test]

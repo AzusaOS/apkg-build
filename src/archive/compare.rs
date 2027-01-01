@@ -60,7 +60,7 @@ pub fn compare(
         }
         _ => return Err("compare requires two files or two directories".into()),
     }
-    crate::parallel::map(
+    crate::parallel::try_map(
         &pairs,
         jobs,
         |pair| {
@@ -73,8 +73,6 @@ pub fn compare(
         },
         |[before, after]| compare_pair(before.as_deref(), after.as_deref(), ignore_mtime),
     )
-    .into_iter()
-    .collect()
 }
 
 fn compare_pair(
@@ -82,8 +80,8 @@ fn compare_pair(
     after: Option<&Path>,
     ignore_mtime: bool,
 ) -> Result<Comparison, String> {
-    let mut before = before.map(|path| inspect(path, true, true)).transpose()?;
-    let mut after = if let Some(path) = after {
+    let before = before.map(|path| inspect(path, true, true)).transpose()?;
+    let after = if let Some(path) = after {
         let (mut dev, fs) = super::open(path)?;
         let mut report = super::fingerprint(path, &mut dev, &fs)?;
         // Read from the same open file even if a build replaces the path.
@@ -97,6 +95,85 @@ fn compare_pair(
     } else {
         None
     };
+    compare_verified(before, after, ignore_mtime)
+}
+
+/// Compare two sets of trusted inventories from `archive --list --verify --json`.
+/// Pair archives by filename, even for one-element sets. No paths are opened.
+/// Reports describe the bytes at the time of inspection.
+///
+/// # Errors
+/// An inventory is incomplete, contains duplicate filenames or unsupported
+/// entries, or both sets are empty.
+pub fn compare_reports(
+    before: Vec<Report>,
+    after: Vec<Report>,
+    ignore_mtime: bool,
+) -> Result<Vec<Comparison>, String> {
+    let mut pairs = BTreeMap::new();
+    for (index, reports) in [before, after].into_iter().enumerate() {
+        for report in reports {
+            let name = report
+                .path
+                .file_name()
+                .ok_or_else(|| format!("invalid archive path: {}", report.path.display()))?
+                .to_owned();
+            let pair = pairs.entry(name.clone()).or_insert([None, None]);
+            if pair[index].is_some() {
+                return Err(format!(
+                    "duplicate inventory filename: {}",
+                    name.to_string_lossy()
+                ));
+            }
+            check_inventory(&report).map_err(|e| format!("{}: {e}", report.path.display()))?;
+            pair[index] = Some(report);
+        }
+    }
+    if pairs.is_empty() {
+        return Err("both inventories are empty".into());
+    }
+    pairs
+        .into_values()
+        .map(|[a, b]| compare_verified(a, b, ignore_mtime))
+        .collect()
+}
+
+fn check_inventory(report: &Report) -> Result<(), String> {
+    let digest = |s: &str| {
+        s.len() == 64
+            && s.bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    };
+    let entries = report.entries.as_deref().unwrap_or_default();
+    if !report.verified
+        || !entries
+            .first()
+            .is_some_and(|e| e.path == "/" && e.kind == "dir")
+    {
+        return Err("expected a verified inventory from archive --list --verify --json".into());
+    }
+    if !digest(&report.sha256) || report.used < 96 || report.used > report.size {
+        return Err("invalid archive digest or length".into());
+    }
+    validate(entries)?;
+    for e in entries {
+        if !e.path.starts_with('/')
+            || (e.kind == "symlink") != e.target.is_some()
+            || (e.kind == "file") != e.sha256.is_some()
+            || e.sha256.as_deref().is_some_and(|s| !digest(s))
+            || e.xattrs.values().any(|s| !digest(s))
+        {
+            return Err(format!("invalid inventory entry: {}", e.path));
+        }
+    }
+    Ok(())
+}
+
+fn compare_verified(
+    mut before: Option<Report>,
+    mut after: Option<Report>,
+    ignore_mtime: bool,
+) -> Result<Comparison, String> {
     let left = before.as_mut().and_then(|r| r.entries.take());
     let right = after.as_mut().and_then(|r| r.entries.take());
     let both = before.as_ref().zip(after.as_ref());
@@ -109,6 +186,9 @@ fn compare_pair(
         }
         _ => Vec::new(),
     };
+    if byte_identical && !changes.is_empty() {
+        return Err("different inventories for the same archive digest".into());
+    }
     Ok(Comparison {
         byte_identical,
         equivalent: both.is_some() && changes.is_empty(),
@@ -127,6 +207,9 @@ fn validate(entries: &[Entry]) -> Result<(), String> {
         }
         if previous == Some(path) {
             return Err(format!("duplicate archive path: {path}"));
+        }
+        if previous.is_some_and(|p| p > path) {
+            return Err(format!("unsorted archive path: {path}"));
         }
         previous = Some(path);
     }

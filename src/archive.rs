@@ -1,10 +1,10 @@
 //! Inspect exported SquashFS packages in place, without mounting or extracting them.
 mod compare;
-pub use compare::{Change, Comparison, compare};
+pub use compare::{Change, Comparison, compare, compare_reports};
 
 use fstool::block::{BlockDevice, FileBackend};
 use fstool::fs::{EntryKind, squashfs::Squashfs};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{self, Seek};
@@ -26,7 +26,7 @@ pub fn files(dir: &Path) -> Result<Vec<PathBuf>, String> {
 }
 
 /// A package fingerprint and optionally its directory tree.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct Report {
     pub path: PathBuf,
@@ -43,12 +43,17 @@ pub struct Report {
     pub entries: Option<Vec<Entry>>,
 }
 
+// A kind comes from our static vocabulary, never a borrow from JSON.
+// The alias prevents Serde from inferring a borrow of the input.
+type KindName = &'static str;
+
 /// One archive path. Hard links share an inode number and digest.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct Entry {
     pub path: String,
-    pub kind: &'static str,
+    #[serde(deserialize_with = "read_kind")]
+    pub kind: KindName,
     pub inode: u32,
     pub mode: u16,
     pub uid: u32,
@@ -61,8 +66,20 @@ pub struct Entry {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sha256: Option<String>,
     /// SHA-256 of each extended attribute value, when present and verified.
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub xattrs: BTreeMap<String, String>,
+}
+
+fn read_kind<'de, D: serde::Deserializer<'de>>(d: D) -> Result<&'static str, D::Error> {
+    let name = String::deserialize(d)?;
+    const KINDS: &[&str] = &[
+        "dir", "file", "symlink", "fifo", "socket", "block", "char", "unknown",
+    ];
+    KINDS
+        .iter()
+        .copied()
+        .find(|&k| k == name)
+        .ok_or_else(|| serde::de::Error::unknown_variant(&name, KINDS))
 }
 
 pub(crate) fn open(path: &Path) -> Result<(FileBackend, Squashfs), String> {

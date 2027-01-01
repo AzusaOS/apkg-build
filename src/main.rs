@@ -345,6 +345,15 @@ impl ArchiveOpts {
 struct CompareOpts {
     before: PathBuf,
     after: PathBuf,
+    /// Read BEFORE from a saved archive --list --verify --json inventory.
+    #[arg(long)]
+    before_json: bool,
+    /// Read AFTER from a saved archive --list --verify --json inventory.
+    #[arg(long)]
+    after_json: bool,
+    /// Exit 3 for different archive bytes even when the contents are equivalent.
+    #[arg(long)]
+    require_identical: bool,
     /// Ignore differences in file and directory modification times.
     #[arg(long)]
     ignore_mtime: bool,
@@ -357,13 +366,40 @@ struct CompareOpts {
 }
 
 impl CompareOpts {
+    fn inventory(
+        &self,
+        path: &std::path::Path,
+        saved: bool,
+    ) -> Result<Vec<apkg_build::archive::Report>, String> {
+        if saved {
+            let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+            return serde_json::from_slice(&bytes).map_err(|e| format!("{}: {e}", path.display()));
+        }
+        let paths = if path.is_dir() {
+            apkg_build::archive::files(path)?
+        } else {
+            vec![path.to_owned()]
+        };
+        apkg_build::archive::inspect_many(&paths, true, true, self.jobs.into())
+            .into_iter()
+            .collect()
+    }
+
     fn run(self) -> Result<i32, String> {
-        let reports = apkg_build::archive::compare(
-            &self.before,
-            &self.after,
-            self.ignore_mtime,
-            usize::from(self.jobs),
-        )?;
+        let reports = if self.before_json || self.after_json {
+            apkg_build::archive::compare_reports(
+                self.inventory(&self.before, self.before_json)?,
+                self.inventory(&self.after, self.after_json)?,
+                self.ignore_mtime,
+            )?
+        } else {
+            apkg_build::archive::compare(
+                &self.before,
+                &self.after,
+                self.ignore_mtime,
+                usize::from(self.jobs),
+            )?
+        };
         if self.json {
             json_stdout(&reports, false)?;
         } else {
@@ -396,11 +432,10 @@ impl CompareOpts {
                 Ok(())
             })?;
         }
-        Ok(if reports.iter().all(|r| r.equivalent) {
-            0
-        } else {
-            3
-        })
+        let success = reports
+            .iter()
+            .all(|r| r.equivalent && (!self.require_identical || r.byte_identical));
+        Ok(if success { 0 } else { 3 })
     }
 }
 
