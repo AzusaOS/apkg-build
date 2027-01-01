@@ -468,6 +468,9 @@ echo "$APKG_STAGE" >"$D$core/generation"
     next.out_dir = f.root.join("another");
     manifest.run(&next, 1, false).unwrap();
     manifest.run(&next, 1, true).unwrap();
+    if arch == "amd64" {
+        check_unsigned_providers(&mut f, next.clone());
+    }
     let extra = next
         .out_dir
         .join(format!("stage1/untracked.linux.{arch}.squashfs"));
@@ -491,6 +494,51 @@ echo "$APKG_STAGE" >"$D$core/generation"
             .unwrap_err()
             .contains("digest mismatch")
     );
+}
+
+fn check_unsigned_providers(f: &mut Fixture, mut settings: Settings) {
+    settings.out_dir = f.root.join("providers");
+    let previous = std::mem::replace(&mut f.settings, settings);
+    for name in ["tool", "extra"] {
+        f.write(
+            &format!("fixture/{name}/build.toml"),
+            r#"
+[[build]]
+version = "*"
+script = '''
+mkdir -p "$D/pkg/main/$PKG.core.$PVRF"/{bin,include/shared/nested}
+echo "$PV" > "$D/pkg/main/$PKG.core.$PVRF/bin/$PN"
+echo "$PV" > "$D/pkg/main/$PKG.core.$PVRF/include/shared/nested/$PN"
+'''
+"#,
+        );
+    }
+    let mut providers = Vec::new();
+    for (pkg, v) in [("tool", "1.9"), ("tool", "1.10"), ("extra", "1")] {
+        f.settings.version = Some(v.into());
+        providers.extend(f.build(pkg).unwrap());
+    }
+    f.write("fixture/client/build.toml",r#"
+[[build]]
+version = "*"
+script = '''
+mkdir -p "$D/pkg/main/$PKG.core.$PVRF"
+for path in /bin/tool /pkg/main/fixture.tool.core/bin/tool /pkg/main/fixture.tool.core.1.9/bin/tool /include/shared/nested/{tool,extra}; do
+    read -r version < "$path"
+    echo "$version" >> "$D/pkg/main/$PKG.core.$PVRF/report"
+done
+'''
+"#);
+    for _ in 0..2 {
+        f.settings.unsigned.truncate(1);
+        f.settings.unsigned.extend(providers.clone());
+        assert_eq!(
+            file(&f.one("client"), "report"),
+            b"1.10\n1.10\n1.9\n1.10\n1\n"
+        );
+        providers.reverse();
+    }
+    f.settings = previous;
 }
 
 #[test]

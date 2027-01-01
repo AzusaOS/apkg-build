@@ -377,7 +377,9 @@ pub fn aliases(name: &str) -> Option<[String; 2]> {
 
 /// Resolve every version prefix against the whole set, regardless of
 /// directory order. Sort by the version without its OS and architecture.
-fn alias_targets<'a>(names: impl IntoIterator<Item = &'a str>) -> BTreeMap<String, &'a str> {
+pub(crate) fn alias_targets<'a>(
+    names: impl IntoIterator<Item = &'a str>,
+) -> BTreeMap<String, &'a str> {
     let mut packages = Vec::new();
     for name in names {
         let Some([base, qualified]) = aliases(name) else {

@@ -291,6 +291,12 @@ apkg-build shell --bootstrap
   are errors and packages for other platforms are skipped. Pass an earlier
   build's output directory as `--unsigned` to make it available. These local
   packages carry no signature verification.
+- **Unsigned roots.** Global paths such as `/bin` use the same newest
+  version as the unqualified package alias. Older versions remain available
+  by their explicit paths. Shared directories merge recursively. Directories
+  take precedence over files, real files over symlinks and otherwise the
+  first package wins (argument order, sorted by filename within a directory).
+  A current package with `.skipsymlinks` contributes no global paths.
 - **Shim.** Recipes and the build steps expect some Azusa paths. Bootstrap mode
   points them at the distribution's files when no unsigned package provides
   them: `azusa.symlinks.core` (its pkg-config files, unsigned packages' first,
