@@ -100,6 +100,7 @@ apkg-build build --script sys-libs/zlib   # use the .sh even if there's a build.
 apkg-build shell sys-libs/zlib            # interactive shell in the build sandbox
 apkg-build outdated sys-libs/ jq          # compare with upstream (Repology)
 apkg-build outdated --offline --json jq   # use the local 24-hour cache
+apkg-build outdated --fail-on-outdated --max-age 3600 sys-libs/
 apkg-build check sys-libs/zlib
 apkg-build plan --arch arm64 sys-libs/zlib
 apkg-build convert --dry-run sys-apps/sed
@@ -156,9 +157,18 @@ Invalid arguments exit with status 2. A failed command exits with status 1.
 Bulk conversion reports failures even when other packages succeed. `outdated`
 reports unknown upstream versions separately and fails on query errors.
 It caches Repology results for 24 hours in the checkout's `.repology_cache.json`.
-`--offline` fails on missing or expired entries. `--json` prints one array
+Change the age limit with `--max-age SECONDS`. Zero requests fresh results.
+`--offline` fails on missing or expired entries and cannot force a refresh.
+`--fail-on-outdated` returns exit status 3 after a successful report with
+at least one newer upstream version. A failed query still returns 1.
+Overlapping runs merge their cache updates. If the cache is malformed,
+the command warns and leaves the file in place for inspection.
+
+`--json` prints one array
 with `package`, `local`, `upstream` and `status` (`current`, `ahead`, `outdated`,
-`not_found` or `error`). A missing upstream version is `null`. Invalid local
+`not_found` or `error`). A missing upstream version is `null`. Failed queries
+also include an `error` message. Rust callers can use `repology::compare`
+for the same rows without printing a report. Invalid local
 recipes and filters matching no packages fail before any queries. An old
 script never substitutes for a broken declarative recipe.
 An interactive shell returns the guest's exit status.

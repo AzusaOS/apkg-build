@@ -1046,6 +1046,18 @@ fn outdated_reports_local_errors_and_checks_the_cache_without_network() {
     assert!(f.run(&args, 1).1.contains("no versions"));
     fs::remove_file(recipe).unwrap();
     let report: serde_json::Value = serde_json::from_str(&f.run(&args, 0).0).unwrap();
+    let mut ci = args.to_vec();
+    ci.push("--fail-on-outdated");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&f.run(&ci, 3).0).unwrap(),
+        report
+    );
+    let mut opts = apkg_build::repology::Options::default();
+    opts.offline = true;
+    let rows = apkg_build::repology::compare(&f.0.join("recipes"), &[], &opts).unwrap();
+    assert_eq!(rows[0].status, apkg_build::repology::Status::Outdated);
+    assert_eq!(rows[0].upstream.as_deref(), Some("2"));
+    assert!(rows[0].error.is_none());
     assert_eq!(
         report,
         serde_json::json!([{"package":"demo/pkg","local":"1","upstream":"2","status":"outdated"}])
@@ -1060,12 +1072,21 @@ fn outdated_reports_local_errors_and_checks_the_cache_without_network() {
         r#"{"entries":{"pkg":{"timestamp":0,"newest":"2"}}}"#,
     )
     .unwrap();
-    let (out, err) = f.run(&args, 1);
+    let (out, err) = f.run(&ci, 1);
     assert!(err.contains("no fresh cached result"), "{err}");
-    assert_eq!(
-        serde_json::from_str::<serde_json::Value>(&out).unwrap()[0]["status"],
-        "error"
+    let result: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(result[0]["status"], "error");
+    assert!(
+        result[0]["error"]
+            .as_str()
+            .unwrap()
+            .contains("no fresh cached result")
     );
+    assert!(result[0]["upstream"].is_null());
+    ci.extend(["--max-age", "4294967295"]);
+    f.run(&ci, 3);
+    *ci.last_mut().unwrap() = "0";
+    assert!(f.run(&ci, 1).1.contains("--offline"));
 }
 
 #[test]

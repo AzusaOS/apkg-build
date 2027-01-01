@@ -106,9 +106,15 @@ enum Cmd {
     /// List newer upstream versions via Repology. Filter by category/, category/name or name.
     Outdated {
         filters: Vec<String>,
-        /// Use the local 24-hour Repology cache only.
+        /// Use the local Repology cache only.
         #[arg(long)]
         offline: bool,
+        /// Accept entries younger than this age (default 86400). Zero forces refresh.
+        #[arg(long, value_name = "SECONDS")]
+        max_age: Option<u64>,
+        /// Exit 3 if newer versions were found. Errors take precedence.
+        #[arg(long)]
+        fail_on_outdated: bool,
         /// Print a JSON array of package version comparisons.
         #[arg(long)]
         json: bool,
@@ -938,12 +944,17 @@ fn run(cmd: Cmd) -> Result<i32, String> {
         Cmd::Outdated {
             filters,
             offline,
+            max_age,
+            fail_on_outdated,
             json,
         } => {
             let mut options = repology::Options::default();
             options.offline = offline;
             options.json = json;
-            repology::run_with(&repo, &filters, options)?;
+            options.max_age = max_age;
+            if repology::run_count(&repo, &filters, options)? != 0 && fail_on_outdated {
+                return Ok(3);
+            }
         }
     }
     Ok(0)

@@ -85,14 +85,29 @@ impl Cache {
     }
 }
 
-#[derive(Serialize, PartialEq, Eq)]
+/// A local version's relationship to the newest upstream version.
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-enum Status {
+#[non_exhaustive]
+pub enum Status {
     Outdated,
     Current,
     Ahead,
     NotFound,
     Error,
+}
+
+/// One selected recipe, including failed queries and missing projects.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Comparison {
+    pub local: String,
+    pub package: String,
+    pub status: Status,
+    pub upstream: Option<String>,
+    /// Explanation for [`Status::Error`]. No version is available on failure.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 fn now() -> u64 {
@@ -153,11 +168,7 @@ fn lookup(
     mut fetch: impl FnMut(&str) -> Result<String, String>,
 ) -> Result<String, String> {
     let name = repology_name(pkg);
-    if let Some(cached) = cache
-        .entries
-        .get(&name)
-        .filter(|e| now().saturating_sub(e.timestamp) < CACHE_MAX_AGE)
-    {
+    if let Some(cached) = cache.entries.get(&name) {
         return Ok(cached.newest.clone());
     }
     let mut newest = fetch(&name)?;
@@ -198,13 +209,34 @@ pub struct Options {
     pub offline: bool,
     /// Write one JSON array to standard output.
     pub json: bool,
+    /// Maximum cache age in seconds. By default, use entries younger than
+    /// 24 hours. Zero forces a fresh query and conflicts with offline mode.
+    pub max_age: Option<u64>,
 }
 
-/// Check local recipes before making any queries.
+/// Print a report and return an error if any query failed.
 ///
 /// # Errors
 /// A selected recipe is invalid, a filter matches nothing or a query fails.
 pub fn run_with(repo: &Path, filters: &[String], options: Options) -> Result<(), String> {
+    run_count(repo, filters, options).map(drop)
+}
+
+/// Check local recipes before making any queries. Return rows in package
+/// order without writing to stdout. Inspect [`Comparison::error`] for failed
+/// queries. Use [`Options::offline`] for a read-only report from the cache.
+///
+/// # Errors
+/// A selected recipe or cache option is invalid or a filter matches nothing.
+pub fn compare(
+    repo: &Path,
+    filters: &[String],
+    options: &Options,
+) -> Result<Vec<Comparison>, String> {
+    let max_age = options.max_age.unwrap_or(CACHE_MAX_AGE);
+    if options.offline && max_age == 0 {
+        return Err("--max-age 0 cannot refresh the cache with --offline".into());
+    }
     let mut packages = BTreeMap::new();
     let mut issues = Vec::new();
     for p in discover(repo, filters)? {
@@ -231,11 +263,8 @@ pub fn run_with(repo: &Path, filters: &[String], options: Options) -> Result<(),
         }
     }
     if packages.is_empty() {
-        if options.json {
-            crate::util::json_stdout(&Vec::<String>::new(), false)?;
-        }
         info!("No packages found.");
-        return Ok(());
+        return Ok(Vec::new());
     }
     info!(
         "Found {} packages. Checking upstream versions via Repology...",
@@ -246,17 +275,23 @@ pub fn run_with(repo: &Path, filters: &[String], options: Options) -> Result<(),
         info!("Cannot read {}: {e}", repo.join(CACHE_FILE).display());
         Cache::default()
     });
+    // Apply the policy once, so even a forced refresh shares the result
+    // between multiple recipes that use the same Repology project.
+    let start = now();
+    cache
+        .entries
+        .retain(|_, entry| start.saturating_sub(entry.timestamp) < max_age);
     let save = |cache: &mut Cache| {
         if let Err(e) = cache.save(repo) {
             info!("Cannot update {}: {e}", repo.join(CACHE_FILE).display());
         }
     };
 
-    let mut results: Vec<(String, String, String, Status)> = Vec::new();
+    let mut results = Vec::with_capacity(packages.len());
     let mut fetched = 0usize;
     let mut saved = 0;
-    for (pkg, local) in &packages {
-        let upstream = match lookup(&mut cache, pkg, |name| {
+    for (pkg, local) in packages {
+        let upstream = match lookup(&mut cache, &pkg, |name| {
             if options.offline {
                 return Err(format!("no fresh cached result for {name} (--offline)"));
             }
@@ -269,7 +304,13 @@ pub fn run_with(repo: &Path, filters: &[String], options: Options) -> Result<(),
             Ok(v) => v,
             Err(e) => {
                 info!("  [?] {pkg}: error querying repology: {e}");
-                results.push((pkg.clone(), local.clone(), String::new(), Status::Error));
+                results.push(Comparison {
+                    package: pkg,
+                    local,
+                    upstream: None,
+                    status: Status::Error,
+                    error: Some(e),
+                });
                 continue;
             }
         };
@@ -280,33 +321,38 @@ pub fn run_with(repo: &Path, filters: &[String], options: Options) -> Result<(),
         let status = if upstream.is_empty() {
             Status::NotFound
         } else {
-            match compare_versions(local, &upstream) {
+            match compare_versions(&local, &upstream) {
                 Ordering::Less => Status::Outdated,
                 Ordering::Equal => Status::Current,
                 Ordering::Greater => Status::Ahead,
             }
         };
-        results.push((pkg.clone(), local.clone(), upstream, status));
+        results.push(Comparison {
+            package: pkg,
+            local,
+            upstream: (!upstream.is_empty()).then_some(upstream),
+            status,
+            error: None,
+        });
     }
     if fetched != saved {
         save(&mut cache);
     }
 
-    let count = |s: Status| results.iter().filter(|r| r.3 == s).count();
+    Ok(results)
+}
+
+/// Print a report and return the number of outdated packages.
+///
+/// # Errors
+/// Any error from [`compare`], a failed query or an output failure.
+pub fn run_count(repo: &Path, filters: &[String], options: Options) -> Result<usize, String> {
+    let results = compare(repo, filters, &options)?;
+    let count = |s: Status| results.iter().filter(|r| r.status == s).count();
     let errors = count(Status::Error);
     if options.json {
-        let rows: Vec<_> = results
-            .iter()
-            .map(|(pkg, local, upstream, status)| {
-                serde_json::json!({
-                    "package": pkg, "local": local,
-                    "upstream": (!upstream.is_empty()).then_some(upstream),
-                    "status": status,
-                })
-            })
-            .collect();
-        crate::util::json_stdout(&rows, false)?;
-    } else {
+        crate::util::json_stdout(&results, false)?;
+    } else if !results.is_empty() {
         crate::util::stdout(|out| {
             let bar = "=".repeat(70);
             writeln!(out, "\n{bar}")?;
@@ -320,7 +366,10 @@ pub fn run_with(repo: &Path, filters: &[String], options: Options) -> Result<(),
                 count(Status::Error)
             )?;
             writeln!(out, "{bar}\n")?;
-            let outdated: Vec<_> = results.iter().filter(|r| r.3 == Status::Outdated).collect();
+            let outdated: Vec<_> = results
+                .iter()
+                .filter(|r| r.status == Status::Outdated)
+                .collect();
             if outdated.is_empty() {
                 if errors + count(Status::NotFound) == 0 {
                     writeln!(out, "All packages are up to date!")?;
@@ -332,10 +381,16 @@ pub fn run_with(repo: &Path, filters: &[String], options: Options) -> Result<(),
                 }
             } else {
                 writeln!(out, "Outdated packages ({}):\n", outdated.len())?;
-                let wp = outdated.iter().map(|r| r.0.len()).max().unwrap_or(0);
-                let wl = outdated.iter().map(|r| r.1.len()).max().unwrap_or(0);
-                for (pkg, local, up, _) in outdated {
-                    writeln!(out, "  {pkg:<wp$}  {local:>wl$}  ->  {up}")?;
+                let wp = outdated.iter().map(|r| r.package.len()).max().unwrap_or(0);
+                let wl = outdated.iter().map(|r| r.local.len()).max().unwrap_or(0);
+                for row in outdated {
+                    writeln!(
+                        out,
+                        "  {:<wp$}  {:>wl$}  ->  {}",
+                        row.package,
+                        row.local,
+                        row.upstream.as_deref().unwrap_or_default()
+                    )?;
                 }
                 writeln!(out)?;
             }
@@ -345,7 +400,7 @@ pub fn run_with(repo: &Path, filters: &[String], options: Options) -> Result<(),
     if errors > 0 {
         return Err(format!("Repology check incomplete ({errors} errors)"));
     }
-    Ok(())
+    Ok(count(Status::Outdated))
 }
 
 #[cfg(test)]
