@@ -492,3 +492,82 @@ echo "$APKG_STAGE" >"$D$core/generation"
             .contains("digest mismatch")
     );
 }
+
+#[test]
+#[ignore = "requires a cached Debian amd64 bootstrap"]
+fn invalid_exports_preserve_the_previous_set() {
+    let f = Fixture::new("rejected");
+    let script = "fixture/demo/demo-1.sh";
+    let core = "fixture.demo.core.1.linux.amd64.squashfs";
+    let dev = "fixture.demo.dev.1.linux.amd64.squashfs";
+    let out = &f.settings.out_dir;
+    fs::create_dir_all(out).unwrap();
+    fs::write(out.join(core), b"previous").unwrap();
+    for (cmd, expected) in [
+        (format!("touch /tmp/apkg/{core}"), "invalid SquashFS"),
+        (
+            format!("touch /tmp/apkg/{core}.linux.arm.squashfs"),
+            "unexpected script output",
+        ),
+        (
+            format!(
+                "source ../../common/init.sh\nmkdir -p \"$D/pkg/main/${{core%.squashfs}}\"\nfinalize\nhead -c 96 /tmp/apkg/{core} >/tmp/apkg/{dev}"
+            ),
+            "invalid SquashFS",
+        ),
+    ] {
+        f.write(script, &format!("set -e\ncore={core}\n{cmd}\n"));
+        let err = f.build("demo").unwrap_err();
+        assert!(err.contains(expected), "{err}");
+        assert_eq!(fs::read(out.join(core)).unwrap(), b"previous");
+        assert_eq!(fs::read_dir(out).unwrap().count(), 1);
+    }
+    fs::create_dir(out.join(dev)).unwrap();
+    f.write("fixture/demo/build.toml", r#"
+[versions]
+list = ["1"]
+[[build]]
+version = "*"
+script = 'mkdir -p "$D/pkg/main/$PKG."{core,dev}".$PVRF" && touch "$D/pkg/main/$PKG."{core,dev}".$PVRF/file"'
+"#);
+    let err = f.build("demo").unwrap_err();
+    assert!(err.contains(dev), "{err}");
+    assert_eq!(fs::read(out.join(core)).unwrap(), b"previous");
+    assert_eq!(fs::read_dir(out).unwrap().count(), 2);
+}
+
+#[test]
+#[ignore = "requires a cached Debian amd64 bootstrap"]
+fn strict_staging_checks_foreign_content_and_ignores_empty_parents() {
+    let mut f = Fixture::new("foreign");
+    let recipe = "fixture/demo/build.toml";
+    let head = "[versions]\nlist=['1']\n[[build]]\nversion='*'\n";
+    let lost = "mkdir -p $D/usr/lib && touch $D/usr/lib/needed.so";
+    f.settings.allow_empty = true;
+    f.write(recipe, &format!("{head}script='{lost}'"));
+    let err = f.build("demo").unwrap_err();
+    assert!(err.contains("$D/usr/lib/needed.so"), "{err}");
+    f.settings.allow_empty = false;
+    f.settings.strict = true;
+    let install = r#"
+tree="$D/pkg/main/media-fonts.font-util.core.$PVRF"
+mkdir -p "$tree/share/fonts" "$D/usr/lib"
+echo sample > "$tree/share/fonts/sample.ttf"
+"#;
+    for (extra, expected) in [
+        (lost, "$D/usr/lib/needed.so"),
+        ("touch $tree/extra", "unexpected package output"),
+    ] {
+        f.write(
+            recipe,
+            &format!("{head}outputs=['fonts']\nscript='''{install}{extra}'''"),
+        );
+        let err = f.build("demo").unwrap_err();
+        assert!(err.contains(expected), "{err}");
+    }
+    f.write(
+        recipe,
+        &format!("{head}outputs=['fonts']\nscript='''{install}'''"),
+    );
+    assert_eq!(file(&f.one("demo"), "sample.ttf"), b"sample\n");
+}

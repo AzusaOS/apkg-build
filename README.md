@@ -687,6 +687,12 @@ Imports are done by the scripts' `importpkg`: they add to `CPPFLAGS`,
 ## Output Structure
 
 A successful build normally exports at least one matching SquashFS file.
+Before replacing any output, the builder stages all the files and checks
+each archive's superblock, length and root directory. Script outputs must
+match the selected platform or use `any`. Exports to the same directory
+are serialized. If a rename fails, the builder rolls back earlier replacements
+and reports any recovery errors. Readers may see individual replacements
+during publication. Local daemon publication starts after the set is exported.
 Use `--allow-empty` for an intentional no-output job. This exception applies
 only to an empty output area. It cannot bypass declared outputs, strict mode
 or `archive_load`.
@@ -714,7 +720,9 @@ When present and nonempty after filtering, the list must match the produced
 subpackage IDs. A single `mod` covers the Python or Perl runtime variants.
 Without a declaration, normal builds discover the set. Strict mode requires
 a nonempty list, rejects unrelated staged entries, and checks the selected
-version, operating system and architecture. With `archive_load`, the builder
+version, operating system and architecture. Files left outside `$D/pkg/main`
+after organization cause a warning, or an error in strict mode or for a job
+permitted to be empty. With `archive_load`, the builder
 refreshes package aliases before running `post_load`.
 
 ## Architectures

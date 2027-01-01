@@ -77,7 +77,7 @@ pub fn build(
             .read_dir(IMAGE_OUT)
             .map_err(|e| format!("{GUEST_OUT}: {e}"))?;
         if settings.allow_empty && entries.is_empty() {
-            return crate::build::export(img, &[], settings);
+            return crate::export::export(img, &[], settings);
         }
         let made: Vec<String> = crate::finalize::select_packages(
             pkg,
@@ -88,7 +88,20 @@ pub fn build(
         .into_iter()
         .map(|n| format!("{IMAGE_OUT}/{n}"))
         .collect();
-        crate::build::export(img, &made, settings)
+        let target = settings.target()?;
+        for path in &made {
+            let suffix = path.trim_end_matches(".squashfs");
+            let mut parts = suffix.rsplit('.');
+            let arch = parts.next().unwrap_or("");
+            let os = parts.next().unwrap_or("");
+            if !(arch == target.name || arch == "any") || !matches!(os, "linux" | "any") {
+                return Err(format!(
+                    "unexpected script output {path} for {}",
+                    target.platform
+                ));
+            }
+        }
+        crate::export::export(img, &made, settings)
     });
     vm.cleanup(settings.keep);
     res

@@ -437,33 +437,6 @@ fn multilib_compilers(image: &Image, chost: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Copy packages from the image into the configured host output directory.
-pub(crate) fn export(
-    image: &Image,
-    made: &[String],
-    settings: &Settings,
-) -> Result<Vec<PathBuf>, String> {
-    if made.is_empty() {
-        if !settings.allow_empty || settings.strict {
-            return Err("build did not produce any matching .squashfs packages".into());
-        }
-        info!("No packages produced (--allow-empty)");
-    }
-    let mut out = Vec::new();
-    for p in made {
-        let name = p.rsplit('/').next().unwrap_or(p);
-        let host = settings.out_dir.join(name);
-        image
-            .copy_out(p, &host)
-            .map_err(|e| format!("{}: {e}", host.display()))?;
-        if settings.stage.is_none() {
-            crate::finalize::publish_unsigned(&host);
-        }
-        out.push(host);
-    }
-    Ok(out)
-}
-
 /// `~/.cache/apkg-build` (`$XDG_CACHE_HOME/apkg-build`).
 fn default_cache_dir() -> PathBuf {
     std::env::var_os("XDG_CACHE_HOME")
@@ -903,7 +876,7 @@ impl<'a> BuildEnv<'a> {
     /// Copy the packages `made` (image paths) to [`Settings::out_dir`];
     /// returns their host paths.
     pub fn export(&self, made: &[String]) -> Result<Vec<PathBuf>, String> {
-        export(self.img(), made, self.settings)
+        crate::export::export(self.img(), made, self.settings)
     }
 
     /// `/pkg/main/{category}.{name}.{kind}.{pvrf}`.

@@ -421,7 +421,9 @@ impl BuildEnv<'_> {
             return Ok(());
         };
         for (name, _) in rd {
-            if !name.starts_with("media-fonts.font-util.core") {
+            if name != "media-fonts.font-util.core"
+                && !name.starts_with("media-fonts.font-util.core.")
+            {
                 continue;
             }
             let fonts = format!("{main}/{name}/share/fonts");
@@ -431,6 +433,22 @@ impl BuildEnv<'_> {
             let tgt = self.d(&self.dir("fonts"));
             img.mkdir_all(&tgt, 0o755).map_err(|e| e.to_string())?;
             move_contents(img, &fonts, &tgt)?;
+            // Remove only the empty scaffolding left by font-util. Any
+            // additional payload must remain visible to strict selection.
+            for dir in [
+                fonts,
+                format!("{main}/{name}/share"),
+                format!("{main}/{name}"),
+            ] {
+                if !img
+                    .read_dir(&dir)
+                    .map_err(|e| format!("{dir}: {e}"))?
+                    .is_empty()
+                {
+                    break;
+                }
+                img.remove(&dir).map_err(|e| format!("{dir}: {e}"))?;
+            }
         }
         Ok(())
     }
@@ -506,6 +524,13 @@ impl BuildEnv<'_> {
         let optional =
             self.settings.allow_empty && self.i.outputs.is_empty() && !self.i.archive_load;
         let path = self.d("/pkg/main");
+        if let Some(file) = unclaimed_file(self.img(), &self.img_path(&self.dist))? {
+            let msg = format!("unpackaged file $D/{file} outside $D/pkg/main");
+            if self.settings.strict || optional {
+                return Err(msg);
+            }
+            info!("WARNING: {msg}");
+        }
         let entries = match self.img().read_dir(&path) {
             Ok(entries) if optional && entries.is_empty() => return Ok(Vec::new()),
             Ok(entries) => entries,
@@ -652,6 +677,28 @@ impl BuildEnv<'_> {
         }
         self.vm.register_archives(&loaded)
     }
+}
+
+/// Search only outside the package tree. Empty installation prefixes left
+/// after moving files are harmless. Do not follow symlinks.
+fn unclaimed_file(img: &Image, dist: &str) -> Result<Option<String>, String> {
+    let mut stack = vec![String::new()];
+    while let Some(prefix) = stack.pop() {
+        let dir = format!("{dist}/{prefix}");
+        for (name, kind) in img
+            .read_dir(&dir)
+            .map_err(|e| format!("$D/{prefix}: {e}"))?
+        {
+            let rel = format!("{prefix}{name}");
+            if kind != Kind::Dir {
+                return Ok(Some(rel));
+            }
+            if rel != "pkg/main" {
+                stack.push(format!("{rel}/"));
+            }
+        }
+    }
+    Ok(None)
 }
 
 /// Check the complete output set before creating or loading any archives.

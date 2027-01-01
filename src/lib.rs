@@ -57,6 +57,7 @@ mod util;
 mod bootstrap;
 mod build;
 pub mod convert;
+mod export;
 mod fetch;
 mod finalize;
 mod image;
