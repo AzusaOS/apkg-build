@@ -7,6 +7,9 @@ the binary. A build needs neither Git nor an Azusa package database.
 **Verification status** — Short three-stage tests have run on all five
 built-in targets. Tests rebuilt zlib on amd64 KVM and 32-bit ARM under
 emulation. The runtime tests use small preassembled unsigned seeds.
+Cold Debian installs for ARMv7 and 386 also compiled and ran a 32-bit
+C program from the warmed cache offline. The manual guest workflow
+can repeat that check with `extra_target`.
 The complete 30-package GCC and glibc profile
 is experimental and has yet to finish all three passes in testing.
 

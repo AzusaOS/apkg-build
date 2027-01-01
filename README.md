@@ -951,9 +951,12 @@ cargo test --locked --offline --test guest -- --ignored --test-threads=1
 GitHub Actions runs the [guest suite](.github/workflows/guest.yml) weekly,
 rebuilds zlib in [three stages](bootstrap/README.md#short-integration-test)
 and checks the frozen manifest against the recipes repository.
-Use **Debian guest tests → Run workflow** to run it manually. The ordinary
-CI jobs cover unit tests, CLI tests, documentation, Rust 1.95 and all four
-static binary targets.
+Use **Debian guest tests → Run workflow** to run it manually. Select
+`arm` or `386` in `extra_target` to also install a fresh 32-bit Debian
+toolchain, compare the cached seed reports, and compile and execute a
+32-bit C program offline. Emulated ARM setup can take well over an hour.
+The ordinary CI jobs cover unit tests, CLI tests, documentation, Rust 1.95
+and all four static binary targets.
 
 ## License
 

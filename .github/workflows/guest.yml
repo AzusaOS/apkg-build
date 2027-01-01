@@ -6,6 +6,15 @@ on:
   schedule:
     - cron: '27 4 * * 3'
   workflow_dispatch:
+    inputs:
+      extra_target:
+        description: Also install a cold 32-bit toolchain and test offline reuse
+        type: choice
+        options:
+          - none
+          - arm
+          - '386'
+        default: none
 
 permissions:
   contents: read
@@ -15,6 +24,36 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  cold:
+    if: github.event_name == 'workflow_dispatch' && (inputs.extra_target == 'arm' || inputs.extra_target == '386')
+    name: Cold Debian seed (${{ inputs.extra_target }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    env:
+      ARCH: ${{ inputs.extra_target }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build optimized CPU emulator
+        run: cargo build --locked --release --bin apkg-build
+      - name: Prepare from scratch and compile with only the cached tools
+        run: |
+          export XDG_CACHE_HOME=$(mktemp -d) APKG_RECIPES=$(mktemp -d)
+          bin=target/release/apkg-build
+          args=(bootstrap --arch "$ARCH" --prepare-only --json)
+          "$bin" "${args[@]}" > "$RUNNER_TEMP/cold.json"
+          "$bin" "${args[@]}" --offline | diff -u "$RUNNER_TEMP/cold.json" -
+          "$bin" shell --arch "$ARCH" --offline --bootstrap --disk-size 1 -j2 <<'GUEST'
+          set -e
+          uname -m
+          gcc -dumpmachine
+          printf 'int main(void) {return sizeof(void *) != 4;}\n' >/tmp/check.c
+          gcc /tmp/check.c -o /tmp/check
+          readelf -h /tmp/check | grep ELF32
+          /tmp/check
+          GUEST
+
   pins:
     name: Compare bootstrap sources with apkg-recipes
     runs-on: ubuntu-latest
