@@ -99,8 +99,12 @@ a fresh Debian build omit `--offline`, `--unsigned-root` and `--unsigned
 including `--status` and `--resume`. The shorter default remains unchanged.
 
 The extended guest check imports `_crypt`, compiles a message catalog and
-generates an Info document. From stage 2 it also checks for GCC and glibc
-manuals and a glibc message catalog. You can select a subset with
+generates an Info document. From stage 2 it also checks the glibc manual,
+a glibc message catalog and all six GCC manuals and their menu entries.
+GCC installs several manuals in parallel. With Texinfo in the seed, its
+recipe rebuilds the menu once after installation to avoid losing entries.
+
+You can select a subset with
 `bootstrap export --extended sys-libs/zlib sys-libs/libxcrypt dev-lang/python`.
 This builds both required libraries before Python. A Python-only subset needs
 their headers and libraries in the seed. The build checks both imports
@@ -115,8 +119,8 @@ An ordered run of all 99 jobs remains experimental.
 
 The Rust API is `stages::Manifest::extended()`. This profile uses
 [extra package definitions](extra-packages.toml) embedded alongside the
-base manifest. That fragment supplies a Python build script and additional
-guest checks. Use the exported TOML as `--manifest`. The extra packages
+base manifest. That fragment supplies the GCC menu step, a Python build
+script and additional guest checks. Use the exported TOML as `--manifest`. The extra packages
 currently have shell recipes upstream, so `bootstrap freeze` cannot
 refresh the extended file. Refresh the base pins as usual and check
 the extra source sizes and SHA-256 digests separately when updating them.

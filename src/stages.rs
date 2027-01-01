@@ -217,6 +217,7 @@ impl Manifest {
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
         struct Extras {
+            gcc_post_install: String,
             python_script: String,
             verify: String,
             package: Vec<Entry>,
@@ -224,6 +225,13 @@ impl Manifest {
         let extra: Extras = toml::from_str(include_str!("../bootstrap/extra-packages.toml"))
             .map_err(|e| format!("bootstrap extras: {e}"))?;
         let mut manifest = Self::parse(BASE)?;
+        let gcc = manifest
+            .package
+            .iter_mut()
+            .find(|p| p.name == "sys-devel/gcc")
+            .ok_or("missing GCC recipe")?;
+        gcc.script.push('\n');
+        gcc.script.push_str(&extra.gcc_post_install);
         let index = manifest
             .package
             .iter()

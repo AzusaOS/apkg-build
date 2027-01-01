@@ -1,6 +1,19 @@
 # Built into 'bootstrap export --extended'. Keep the default 30 recipes
 # independent of these additional pins and their build requirements.
 # Add the tools after Perl (needed for Texinfo and libxcrypt), before Python.
+gcc_post_install = '''
+# Parallel GCC install targets race to update the same Info menu. Rebuild
+# it once from every installed manual when the seed includes Texinfo.
+install_info=/pkg/main/sys-apps.texinfo.core/bin/install-info
+if test -x "$install_info"; then
+    info="$D$core/share/info"
+    rm -f "$info/dir"
+    for manual in "$info"/*.info; do
+        "$install_info" --dir-file="$info/dir" "$manual"
+    done
+fi
+'''
+
 python_script = '''
 crypt=/pkg/main/sys-libs.libxcrypt.core
 test -f "$crypt/include/crypt.h" || { echo "Python requires libxcrypt headers" >&2; exit 1; }
@@ -25,7 +38,11 @@ grep -q 'Bootstrap manual' test.info
 if test "$APKG_STAGE" -gt 1; then
     test -s /pkg/main/sys-libs.glibc.core/share/info/libc.info
     test -s /pkg/main/sys-libs.glibc.core/share/locale/fr/LC_MESSAGES/libc.mo
-    test -s /pkg/main/sys-devel.gcc.core/share/info/gcc.info
+    info=/pkg/main/sys-devel.gcc.core/share/info
+    for manual in cpp cppinternals gcc gccinstall gccint libitm; do
+        test -s "$info/$manual.info"
+        grep -Fq "($manual)" "$info/dir" || { echo "GCC Info menu missing $manual" >&2; exit 1; }
+    done
 fi
 '''
 

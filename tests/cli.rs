@@ -1012,6 +1012,19 @@ fn extended_profile_reuses_the_base_pins_and_exports_individual_tools() {
     assert!(python.contains("import _crypt, zlib"));
     assert!(python.contains("$zdev/include/zlib.h"));
     entries[py - 3]["script"] = original[py - 3]["script"].clone();
+    let gcc = entries
+        .iter()
+        .position(|p| p["name"].as_str() == Some("sys-devel/gcc"))
+        .unwrap();
+    let post_install = entries[gcc]["script"]
+        .as_str()
+        .unwrap()
+        .strip_prefix(original[gcc]["script"].as_str().unwrap())
+        .unwrap();
+    assert!(post_install.contains("install-info"));
+    assert!(post_install.contains(r#"for manual in "$info"/*.info"#));
+    assert!(check.contains("GCC Info menu missing"));
+    entries[gcc]["script"] = original[gcc]["script"].clone();
     assert_eq!(&entries, original);
     let mut args = vec!["bootstrap", "export", "--extended"];
     args.extend(tools);
