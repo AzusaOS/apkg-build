@@ -93,9 +93,12 @@ This builds both required libraries before Python. A Python-only subset needs
 their headers and libraries in the seed. The build checks both imports
 before installing Python.
 
-The extra recipes and Python have been tested separately on amd64.
-An assembled unsigned root passed the first-stage guest check. An
-ordered build of all 99 jobs remains experimental.
+In separate amd64 tests, the extended tools rebuilt all 67 paths missing
+from the minimal unsigned generation. The 37 archives assembled from
+these tests passed the stage 2 and stage 3 guest checks. Compared with
+the corresponding Debian-built packages, this set added a `share/info/dir`
+index in GCC and glibc. File contents also differed across the two builds.
+An ordered run of all 99 jobs remains experimental.
 
 The Rust API is `stages::Manifest::extended()`. This profile uses
 [extra package definitions](extra-packages.toml) embedded alongside the
