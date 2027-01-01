@@ -768,6 +768,33 @@ autoconf passes the standard Azusa paths (`--prefix`, `--sysconfdir=/etc`,
 `--datarootdir`, `--mandir`, `--docdir`), as `doconf` does, and replaces
 `config.sub`/`config.guess` with current ones first.
 
+### Selecting Python and Perl runtimes
+
+By default the helper in `common/python.sh` or `common/perl.sh` chooses
+the active versions. To build a module for exact versions without editing
+those helpers, set `runtimes` on the rule.
+
+```toml
+[[build]]
+version = "*"
+engine = "python"
+source = ["pypi"]
+outputs = ["mod"]
+runtimes = ["3.11.8", "3.12.8"]
+```
+
+Use an explicit `python` or `perl` engine and list `mod` in `outputs`.
+Versions have three numeric components and must be unique. They must
+already be available in the guest. After `inherit`, the builder sets
+`PYTHON_VERSIONS` or `PERL_VERSIONS` in the listed order. For Python
+the last entry also becomes `PYTHON_LATEST`. Conditions that exclude
+all selected runtimes are an error.
+
+Each selected version must produce one matching `mod` archive. With
+`engine = "perl"` and `outputs = ["mod", "doc"]` it must also produce
+one `doc` archive. Missing, extra and unversioned runtime outputs fail the
+build even without `--strict`. Omit `runtimes` to use the helper defaults.
+
 ### auto
 
 With no `engine` (or `auto`), it is picked from the files in `$S`: cmake
@@ -998,6 +1025,19 @@ against the resulting static library. It checks the target's pointer size,
 ELF class and dynamic loader. Emulated ARM setup can take well over an hour.
 The ordinary CI jobs cover unit tests, CLI tests, documentation, Rust 1.95
 and all four static binary targets.
+
+The optional Azusa test builds and imports six on Python 3.11.8 and
+3.12.8 and Algorithm::Diff on Perl 5.34.0 and 5.40.0. It uses the
+checkout's unchanged helpers in a temporary directory and the indexed
+amd64 packages, including pip, wheel and ExtUtils::MakeMaker. Run it
+as a regular user with the same cache for both commands.
+
+```bash
+cargo build --release --locked
+export APKG_RECIPES="$PWD/../apkg-recipes"
+bash tests/azusa-runtimes.sh
+bash tests/azusa-runtimes.sh --offline
+```
 
 ## License
 

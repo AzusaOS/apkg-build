@@ -25,6 +25,8 @@ pub struct CheckResult {
 pub struct Selection {
     pub recipe: PathBuf,
     pub engine: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub runtimes: Vec<String>,
     pub rule: Option<String>,
     pub outputs: Vec<String>,
     pub options: Vec<String>,
@@ -63,6 +65,7 @@ impl Selection {
         Self {
             recipe: pkg.dir.join(def.file),
             engine: i.engine.clone(),
+            runtimes: i.runtimes.clone(),
             rule: Some(i.version.clone()),
             outputs: i.outputs.clone(),
             options: i.options.clone(),
@@ -77,6 +80,7 @@ impl Selection {
         Self {
             recipe: script.path.clone(),
             engine: "script".into(),
+            runtimes: vec![],
             rule: None,
             outputs: vec![],
             options: vec![],

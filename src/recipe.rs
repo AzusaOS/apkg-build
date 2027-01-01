@@ -105,6 +105,10 @@ pub struct Instructions {
     /// `none`, or `auto`/empty to detect.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub engine: String,
+    /// Exact Python or Perl versions to build modules for, in helper order.
+    /// An empty list keeps the checkout's defaults.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub runtimes: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub options: Vec<String>,
     /// Extra arguments for the engine's configure step (`make`: for both

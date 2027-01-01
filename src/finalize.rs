@@ -724,6 +724,15 @@ fn select_staged_packages(
     let prefix = format!("{}.{}.", pkg.category(), pkg.name());
     let platform = format!(".{os}.{arch}");
     let mut produced = std::collections::HashSet::new();
+    let mut required = std::collections::BTreeSet::new();
+    let perl = instructions.engine == "perl";
+    let runtime_output = |id: &str| id == "mod" || (perl && id == "doc");
+    let tag = if perl { "perl" } else { "py" };
+    for runtime in &instructions.runtimes {
+        for id in instructions.outputs.iter().filter(|id| runtime_output(id)) {
+            required.insert(format!("{id}.{tag}{runtime}"));
+        }
+    }
     for name in &packages {
         let Some((id, _)) = name.strip_prefix(&prefix).and_then(|s| s.split_once('.')) else {
             return Err(format!("{}: invalid package output {name}", pkg.full_name));
@@ -734,21 +743,38 @@ fn select_staged_packages(
                 pkg.full_name
             ));
         }
-        if strict {
+        let pinned = !instructions.runtimes.is_empty() && runtime_output(id);
+        if strict || pinned {
             let full = package_name(name, os, arch);
             let expected = format!("{prefix}{id}.{version}");
-            let valid = full
+            let Some(rest) = full
                 .strip_suffix(&platform)
                 .and_then(|bare| bare.strip_prefix(&expected))
-                .is_some_and(|rest| rest.is_empty() || runtime_variant(id, rest, &platform));
-            if !valid {
+                .filter(|rest| rest.is_empty() || runtime_variant(id, rest, &platform))
+            else {
                 return Err(format!(
                     "{}: unexpected package output {name} (expected version {version} on {os}.{arch})",
                     pkg.full_name
                 ));
+            };
+            if pinned {
+                let runtime = rest.strip_prefix(&platform).unwrap_or(rest);
+                if !required.remove(&format!("{id}{runtime}")) {
+                    return Err(format!(
+                        "{}: unexpected runtime output {name}",
+                        pkg.full_name
+                    ));
+                }
             }
         }
         produced.insert(id);
+    }
+    if !required.is_empty() {
+        return Err(format!(
+            "{}: missing runtime outputs: {}",
+            pkg.full_name,
+            required.into_iter().collect::<Vec<_>>().join(", ")
+        ));
     }
     for id in &instructions.outputs {
         if !produced.contains(id.as_str()) {
@@ -1027,6 +1053,34 @@ mod tests {
         ] {
             assert!(select(&["mod"], &[wrong], true).is_err());
         }
+    }
+
+    #[test]
+    fn every_pinned_runtime_requires_its_own_module_and_perl_docs() {
+        let pkg = Package {
+            full_name: "cat/foo".into(),
+            dir: Default::default(),
+        };
+        let i = Instructions {
+            engine: "perl".into(),
+            outputs: vec!["mod".into(), "doc".into()],
+            runtimes: vec!["5.34.0".into(), "5.40.0".into()],
+            ..Instructions::default()
+        };
+        let select = |outputs: &[&str]| {
+            let entries = outputs
+                .iter()
+                .map(|s| (format!("cat.foo.{s}.linux.amd64"), Kind::Dir))
+                .collect();
+            select_staged_packages(&pkg, &i, entries, false, "1", "linux", "amd64")
+        };
+        let mut outputs = vec!["mod.1.perl5.34.0", "doc.1.perl5.34.0"];
+        let missing = select(&outputs).unwrap_err();
+        assert!(missing.contains("doc.perl5.40.0") && missing.contains("mod.perl5.40.0"));
+        outputs.extend(["mod.1.perl5.40.0", "doc.1.perl5.40.0"]);
+        assert_eq!(select(&outputs).unwrap().len(), 4);
+        outputs.push("mod.1.py3.12.8");
+        assert!(select(&outputs).unwrap_err().contains("unexpected runtime"));
     }
 
     #[test]

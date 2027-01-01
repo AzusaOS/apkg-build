@@ -656,7 +656,11 @@ impl Inputs {
         if settings.unsigned_root {
             vars.insert("LD_LIBRARY_PATH".into(), "/lib64:/lib".into());
         }
+        let requested_runtimes = !i.runtimes.is_empty();
         apply_conditionals(&mut i, &vars);
+        if requested_runtimes && i.runtimes.is_empty() {
+            return Err("no runtimes selected after applying conditions".into());
+        }
         if i.engine.is_empty() {
             i.engine = if i.script.is_empty() { "auto" } else { "none" }.into();
         }
@@ -744,6 +748,29 @@ fn validate_engine_fields(i: &Instructions) -> Result<(), String> {
         return Err("post_load requires archive_load = true".into());
     }
     let engine = i.engine.as_str();
+    if !i.runtimes.is_empty() {
+        if !matches!(engine, "perl" | "python") {
+            return Err("runtimes requires an explicit python or perl engine".into());
+        }
+        if !i.outputs.iter().any(|id| id == "mod") {
+            return Err("runtimes requires mod in outputs".into());
+        }
+        let mut seen = std::collections::HashSet::new();
+        for version in &i.runtimes {
+            if version.split('.').count() != 3
+                || !version
+                    .split('.')
+                    .all(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+            {
+                return Err(format!(
+                    "invalid runtime {version:?}, expected a numeric version like 3.12.8"
+                ));
+            }
+            if !seen.insert(version) {
+                return Err(format!("duplicate runtime {version}"));
+            }
+        }
+    }
     if engine != "none" && !i.script.is_empty() {
         return Err(format!("script requires engine none, got {engine}"));
     }
@@ -858,7 +885,7 @@ pub(crate) fn apply_env(vars: &mut HashMap<String, String>, env: &[String]) {
     }
 }
 
-fn instruction_lists(i: &mut Instructions) -> [&mut Vec<String>; 19] {
+fn instruction_lists(i: &mut Instructions) -> [&mut Vec<String>; 20] {
     [
         &mut i.env,
         &mut i.source,
@@ -866,6 +893,7 @@ fn instruction_lists(i: &mut Instructions) -> [&mut Vec<String>; 19] {
         &mut i.patches,
         &mut i.options,
         &mut i.outputs,
+        &mut i.runtimes,
         &mut i.arguments,
         &mut i.compile_args,
         &mut i.install_args,

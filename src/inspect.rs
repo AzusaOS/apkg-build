@@ -297,6 +297,7 @@ pub fn plan(repo: &Path, name: &str, settings: &Settings) -> Result<String, Stri
 
     lines.push("\nBuild steps using initial values".into());
     for (field, values) in [
+        ("runtimes", &i.runtimes),
         ("arguments", &i.arguments),
         ("compile_args", &i.compile_args),
         ("install_args", &i.install_args),

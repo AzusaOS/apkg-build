@@ -203,6 +203,51 @@ fn compare_reports_payload_metadata_and_links_across_package_directories() {
 }
 
 #[test]
+fn runtime_lists_are_validated_and_visible_in_both_plans_and_checks() {
+    let f = Fixture::new();
+    let rule = "[versions]\nlist=['1']\n[[build]]\nversion='*'\n";
+    for (fields, error) in [
+        ("engine='auto'\nruntimes=['3.12.8']", "explicit"),
+        ("engine='python'\nruntimes=['3.12.8']", "mod in outputs"),
+        (
+            "engine='python'\noutputs=['mod']\nruntimes=['ARCH:386?3.12.8']",
+            "no runtimes selected",
+        ),
+        (
+            "engine='python'\noutputs=['mod']\nruntimes=['3.2.1','3.2.1']",
+            "duplicate runtime",
+        ),
+        (
+            "engine='perl'\noutputs=['mod']\nruntimes=['5.40']",
+            "invalid runtime",
+        ),
+        (
+            "engine='python'\noutputs=['mod']\nruntimes=['3.12.0 $PV']",
+            "invalid runtime",
+        ),
+    ] {
+        f.write("build.toml", format!("{rule}{fields}"));
+        let msg = f.run(&["check", "pkg"], 1).1;
+        assert!(msg.contains(error), "{msg}");
+    }
+    f.write(
+        "build.toml",
+        format!("{rule}engine='python'\noutputs=['mod']\nruntimes=['3.11.8', '3.12.8']"),
+    );
+    for command in ["check", "plan"] {
+        let out = f.run(&[command, "--strict", "--json", "pkg"], 0).0;
+        let data: serde_json::Value = serde_json::from_str(&out).unwrap();
+        let report = if command == "check" { &data[0] } else { &data };
+        assert_eq!(report["runtimes"], serde_json::json!(["3.11.8", "3.12.8"]));
+    }
+    let plan = f.run(&["plan", "pkg"], 0).0;
+    assert!(
+        plan.contains("PYTHON_VERSIONS=") && plan.contains("PYTHON_LATEST="),
+        "{plan}"
+    );
+}
+
+#[test]
 fn closed_pipes_do_not_panic_or_mask_other_output_errors() {
     let f = Fixture::new();
     f.write(

@@ -876,7 +876,11 @@ fn helper_engines_emit_separate_runtime_packages() {
     f.write(
         "common/init.sh",
         r#"
-inherit() { test "$1" = "$ENGINE"; }
+inherit() {
+    test "$1" = "$ENGINE"
+    PYTHON_VERSIONS=3.9.1
+    PERL_VERSIONS=5.30.0
+}
 importpkg() { test "$1" = sys-libs/llvm-libunwind; }
 emit() {
     local output="$D/pkg/main/$PKG.$1.$PVR.$2.$OS.$ARCH"
@@ -884,12 +888,13 @@ emit() {
     printf '%s\n' "$2" "$3" > "$output/version"
 }
 pythonsetup() {
-    for runtime in py3.12.8 py3.13.1; do emit mod "$runtime" "$1"; done
+    test "$PYTHON_LATEST" = 3.13.1
+    for v in $PYTHON_VERSIONS; do emit mod "py$v" "$1"; done
 }
 perlsetup() {
-    for runtime in perl5.38.2 perl5.40.0; do
-        emit mod "$runtime" "$1"
-        emit doc "$runtime" "$1"
+    for v in $PERL_VERSIONS; do
+        emit mod "perl$v" "$1"
+        emit doc "perl$v" "$1"
     done
 }
 "#,
@@ -898,6 +903,7 @@ perlsetup() {
         ("python", ["py3.12.8", "py3.13.1"], vec!["mod"]),
         ("perl", ["perl5.38.2", "perl5.40.0"], vec!["mod", "doc"]),
     ] {
+        let versions = runtimes.map(|r| r.trim_start_matches(char::is_alphabetic));
         f.write(
             "fixture/demo/build.toml",
             &format!(
@@ -907,6 +913,7 @@ list=["2"]
 [[build]]
 version="*"
 engine="{engine}"
+runtimes={versions:?}
 arguments=["value $PV"]
 env=["ENGINE={engine}"]
 outputs={outputs:?}

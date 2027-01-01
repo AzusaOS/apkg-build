@@ -162,9 +162,9 @@ impl Layout<'_> {
     /// Resolve only the current phase against the latest exported environment.
     pub fn phase(&self, engine: &str, phase: Phase) -> Result<Vec<Step>, String> {
         let helper = match engine {
-            "python" => Some("inherit python\npythonsetup"),
-            "perl" => Some("inherit perl\nperlsetup"),
-            "waf" => Some("inherit waf\ndowaf"),
+            "python" => Some("pythonsetup"),
+            "perl" => Some("perlsetup"),
+            "waf" => Some("dowaf"),
             "autoconf" | "cmake" | "meson" | "make" | "none" => None,
             e => {
                 return Err(format!(
@@ -174,7 +174,7 @@ impl Layout<'_> {
             }
         };
         if let Some(call) = helper {
-            return Ok(self.helper(phase, call));
+            return Ok(self.helper(phase, engine, call));
         }
         let i = self.i;
         let ninja = matches!(engine, "cmake" | "meson");
@@ -391,7 +391,7 @@ set(BUILD_SHARED_LIBS ON CACHE BOOL \"\")\n"
     }
 
     /// Helper engines have one command, after all three pre-hooks.
-    fn helper(&self, phase: Phase, call: &str) -> Vec<Step> {
+    fn helper(&self, phase: Phase, engine: &str, call: &str) -> Vec<Step> {
         let (i, dir) = (self.i, self.src);
         let mut steps = Vec::new();
         match phase {
@@ -401,7 +401,19 @@ set(BUILD_SHARED_LIBS ON CACHE BOOL \"\")\n"
                 }
             }
             Phase::Configure => {
-                let mut script = call.to_string();
+                let mut script = format!("inherit {engine}\n");
+                // The inherited module sets its own defaults, overriding env.
+                if let Some(latest) = i.runtimes.last() {
+                    let key = engine.to_ascii_uppercase();
+                    script.push_str(&format!(
+                        "{key}_VERSIONS={}\n",
+                        shell_quote(&i.runtimes.join(" "))
+                    ));
+                    if engine == "python" {
+                        script.push_str(&format!("PYTHON_LATEST={}\n", shell_quote(latest)));
+                    }
+                }
+                script.push_str(call);
                 for a in self.expanded(&i.arguments) {
                     script.push(' ');
                     script.push_str(&shell_quote(&a));
