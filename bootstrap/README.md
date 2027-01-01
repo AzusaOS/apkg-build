@@ -27,9 +27,9 @@ The minimal seed has fewer optional build tools than Debian. In the
 amd64 comparison the unsigned rebuild lacked 39 glibc message catalogs,
 27 GCC and glibc Info paths and Python's optional `_crypt` extension.
 The seed lacks `msgfmt`, `makeinfo` and libxcrypt development files.
-Include these dependencies in the package list if your later stages
-require those outputs. Adding Debian packages with `--bootstrap-pkg`
-only affects stage 1.
+Select the [extended toolchain](#extended-toolchain) if your later stages
+require those outputs. Adding Debian packages with `--bootstrap-pkg` only
+affects stage 1.
 
 ## Exporting the manifest or individual recipes
 
@@ -63,6 +63,45 @@ apkg-build bootstrap --manifest gcc.toml --arch amd64 --through 1 --offline \
 
 Each subset needs its own workspace. Keep the original manifest for
 resumes. The Rust API is `stages::Manifest::export(text, names)`.
+
+## Extended toolchain
+
+Use `bootstrap export --extended` to generate a standalone manifest with
+33 packages, 42 source files and 99 jobs. It adds libxcrypt, Texinfo
+and gettext after Perl, before Python. Python uses the matching libxcrypt
+headers and library. Stage 2 and stage 3 use the preceding generation's
+`makeinfo` and `msgfmt` to build manuals and translations.
+
+```bash
+apkg-build bootstrap export --extended -o extended.toml
+apkg-build bootstrap --manifest extended.toml --dry-run --json
+apkg-build bootstrap --manifest extended.toml --fetch-only -j4
+apkg-build bootstrap --manifest extended.toml --offline --out-dir ./extended \
+    --arch amd64 --unsigned-root --unsigned ./base/stage3 --package-jobs 2 -j4
+```
+
+The last command assumes an existing unsigned amd64 toolchain. For
+a fresh Debian build omit `--offline`, `--unsigned-root` and `--unsigned
+./base/stage3`. Use the exported file for all commands on this workspace,
+including `--status` and `--resume`. The shorter default remains unchanged.
+
+The extended guest check imports `_crypt`, compiles a message catalog and
+generates an Info document. From stage 2 it also checks for GCC and glibc
+manuals and a glibc message catalog. You can select a subset with
+`bootstrap export --extended sys-libs/libxcrypt dev-lang/python`.
+As with other subsets, supply missing tools and libraries in the seed.
+
+The extra recipes and Python have been tested separately on amd64.
+An assembled unsigned root passed the first-stage guest check. An
+ordered build of all 99 jobs remains experimental.
+
+The Rust API is `stages::Manifest::extended()`. This profile uses
+[extra package definitions](extra-packages.toml) embedded alongside the
+base manifest. That fragment supplies a Python build script and additional
+guest checks. Use the exported TOML as `--manifest`. The extra packages
+currently have shell recipes upstream, so `bootstrap freeze` cannot
+refresh the extended file. Refresh the base pins as usual and check
+the extra source sizes and SHA-256 digests separately when updating them.
 
 ## Refreshing from apkg-recipes
 

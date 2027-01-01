@@ -90,6 +90,7 @@ all four archives are present
 apkg-build bootstrap --dry-run            # preview the standalone three-stage build
 apkg-build bootstrap export -o base.toml  # save this binary's pinned manifest
 apkg-build bootstrap freeze --check       # compare embedded pins with local recipes
+apkg-build bootstrap export --extended -o extended.toml  # add libxcrypt, Texinfo and gettext
 apkg-build compare ./base/stage2 ./base/stage3  # compare two sets of packages
 apkg-build update                         # git pull the recipes repository
 apkg-build build zlib                     # by name...
@@ -376,7 +377,8 @@ are outside this package list.
 
 Stage 1 runs in order. To rebuild multiple packages at a time in stages
 2 and 3, use `--package-jobs 3 -j4` for three guests with four CPUs each.
-The default is one guest.
+The default is one guest. To rebuild manuals, translations and Python's
+optional `_crypt` module, see the [extended toolchain](bootstrap/README.md#extended-toolchain).
 
 Use `--through 1` or `--through 2` to stop after a stage, or `--max-builds 5`
 to pause after five new package builds. Continue an interrupted

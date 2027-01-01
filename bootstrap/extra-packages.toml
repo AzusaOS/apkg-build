@@ -1,0 +1,68 @@
+# Built into 'bootstrap export --extended'. Keep the default 30 recipes
+# independent of these additional pins and their build requirements.
+# Add the tools after Perl (needed for Texinfo and libxcrypt), before Python.
+python_script = '''
+crypt=/pkg/main/sys-libs.libxcrypt.core
+test -f "$crypt/include/crypt.h"
+export CPPFLAGS="-I$zdev/include -I$crypt/include" LDFLAGS="-L$zlibs/$libdir -L$crypt/$libdir"
+./configure --prefix="$core" --without-ensurepip --disable-test-modules
+make -j"$NPROC"
+./python -c 'import _crypt'
+make -j"$NPROC" DESTDIR="$D" install
+'''
+
+verify = '''
+cd /tmp
+python3 -c 'import _crypt'
+printf '%s\n' 'msgid "hello"' 'msgstr "bonjour"' > hello.po
+msgfmt -o hello.mo hello.po
+test -s hello.mo
+printf '%s\n' '@node Top' '@top Test' 'Bootstrap manual' '@bye' > test.texi
+makeinfo --no-split -o test.info test.texi
+grep -q 'Bootstrap manual' test.info
+# The first seed may not have included the documentation tools.
+if test "$APKG_STAGE" -gt 1; then
+    test -s /pkg/main/sys-libs.glibc.core/share/info/libc.info
+    test -s /pkg/main/sys-libs.glibc.core/share/locale/fr/LC_MESSAGES/libc.mo
+    test -s /pkg/main/sys-devel.gcc.core/share/info/gcc.info
+fi
+'''
+
+[[package]]
+name = "sys-libs/libxcrypt"
+version = "4.5.2"
+source = "https://github.com/besser82/libxcrypt/releases/download/v4.5.2/libxcrypt-4.5.2.tar.xz"
+size = 669820
+sha256 = "71513a31c01a428bccd5367a32fd95f115d6dac50fb5b60c779d5c7942aec071"
+outputs = ["core"]
+script = '''
+gnu --disable-werror --disable-static --libdir="$core/$libdir"
+'''
+
+[[package]]
+name = "sys-apps/texinfo"
+version = "7.3"
+source = "https://ftp.iij.ad.jp/pub/gnu/texinfo/texinfo-7.3.tar.xz"
+size = 6940392
+sha256 = "51f74eb0f51cfa9873b85264dfdd5d46e8957ec95b88f0fb762f63d9e164c72e"
+outputs = ["core"]
+script = '''
+gnu --disable-perl-xs
+'''
+
+[[package]]
+name = "sys-devel/gettext"
+version = "0.23"
+source = "https://ftp.iij.ad.jp/pub/gnu/gettext/gettext-0.23.tar.gz"
+size = 28615385
+sha256 = "945dd7002a02dd7108ad0510602e13416b41d327898cf8522201bc6af10907a6"
+outputs = ["core"]
+script = '''
+cd "$T"
+"$S/configure" --prefix="$core" --build="$CHOST" --disable-nls \
+    --disable-shared --disable-java --disable-csharp --disable-openmp \
+    --disable-libasprintf --with-included-libxml
+# gettext 0.23 leaves this C string empty with --disable-nls, even
+# though its tools still pass the definition to bindtextdomain().
+build_install 'BISON_LOCALEDIR_c_make=$(localedir_c_make)'
+'''

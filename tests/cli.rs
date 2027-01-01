@@ -867,6 +867,52 @@ fn new_port_uses_its_own_namespace_without_a_database() {
 }
 
 #[test]
+fn extended_profile_reuses_the_base_pins_and_exports_individual_tools() {
+    let f = Fixture::new();
+    let text = f.run(&["bootstrap", "export", "--extended"], 0).0;
+    let profile: toml::Value = toml::from_str(&text).unwrap();
+    let base: toml::Value = toml::from_str(apkg_build::stages::BASE).unwrap();
+    assert_eq!(profile["epoch"], base["epoch"]);
+    let check = profile["verify"].as_str().unwrap();
+    assert!(check.starts_with(base["verify"].as_str().unwrap()));
+    for tool in ["msgfmt", "makeinfo", "import _crypt"] {
+        assert!(check.contains(tool));
+    }
+    let mut entries = profile["package"].as_array().unwrap().clone();
+    let py = entries
+        .iter()
+        .position(|p| p["name"].as_str() == Some("dev-lang/python"))
+        .unwrap();
+    let tools = [
+        "sys-libs/libxcrypt",
+        "sys-apps/texinfo",
+        "sys-devel/gettext",
+    ];
+    let extra = entries.drain(py - 3..py).collect::<Vec<_>>();
+    for (p, name) in extra.iter().zip(tools) {
+        assert_eq!(p["name"].as_str(), Some(name));
+    }
+    let original = base["package"].as_array().unwrap();
+    entries[py - 3]["script"] = original[py - 3]["script"].clone();
+    assert_eq!(&entries, original);
+    let mut args = vec!["bootstrap", "export", "--extended"];
+    args.extend(tools);
+    let part: toml::Value = toml::from_str(&f.run(&args, 0).0).unwrap();
+    assert_eq!(part["package"].as_array().unwrap(), &extra);
+    assert_eq!(part["verify"].as_str(), Some(""));
+    for args in [
+        ["bootstrap", "--manifest", "unused", "export", "--extended"],
+        ["bootstrap", "export", "--manifest", "unused", "--extended"],
+    ] {
+        assert!(
+            f.run(&args, 1)
+                .1
+                .contains("--extended cannot be combined with --manifest")
+        );
+    }
+}
+
+#[test]
 fn export_keeps_the_order_and_pins_without_a_checkout() {
     let f = Fixture::new();
     let output = f.0.join("part.toml");

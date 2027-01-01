@@ -4,6 +4,5 @@
   manifest on amd64 KVM and repeat with an unsigned ARMv7 seed.
   The [bootstrap guide](bootstrap/README.md) records stage 1, individual
   offline rebuilds and the short three-stage tests.
-- Decide whether to include gettext, Texinfo and libxcrypt in the
-  bootstrap. The minimal unsigned toolchain omits some translations,
-  manuals and Python's optional `_crypt` extension on rebuild.
+- Run all 99 jobs of the optional [extended toolchain](bootstrap/README.md#extended-toolchain)
+  in order and compare the verified stage 2 and stage 3 inventories.

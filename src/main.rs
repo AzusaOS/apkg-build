@@ -149,6 +149,9 @@ impl Architecture {
 enum BootstrapAction {
     /// Copy the pinned manifest without a checkout. Subsets omit the full guest check.
     Export {
+        /// Include libxcrypt, Texinfo and gettext in the embedded toolchain.
+        #[arg(long)]
+        extended: bool,
         /// Exact category/name entries in the manifest. Default to the entire manifest.
         #[arg(value_name = "PACKAGE")]
         packages: Vec<String>,
@@ -442,15 +445,24 @@ impl CompareOpts {
 impl BootstrapOpts {
     fn run(self) -> Result<i32, String> {
         use apkg_build::stages::{BASE, Manifest};
-        let input = self
-            .manifest
-            .as_ref()
-            .map(|path| {
-                std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))
-            })
-            .transpose()?;
+        let extended = matches!(
+            self.action,
+            Some(BootstrapAction::Export { extended: true, .. })
+        );
+        let input = match (&self.manifest, extended) {
+            // Global --manifest can appear either side of the subcommand.
+            (Some(_), true) => return Err("--extended cannot be combined with --manifest".into()),
+            (None, true) => Some(Manifest::extended()?),
+            (Some(path), false) => Some(
+                std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?,
+            ),
+            (None, false) => None,
+        };
         let text = input.as_deref().unwrap_or(BASE);
-        if let Some(BootstrapAction::Export { packages, output }) = self.action {
+        if let Some(BootstrapAction::Export {
+            packages, output, ..
+        }) = self.action
+        {
             let exported = Manifest::export(text, &packages)?;
             return write_manifest(output, &exported);
         }

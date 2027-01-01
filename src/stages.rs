@@ -205,6 +205,43 @@ impl Manifest {
         Ok(manifest)
     }
 
+    /// Generate a standalone version of [`BASE`] with libxcrypt, Texinfo and
+    /// gettext, plus Python's optional `_crypt` extension and guest checks.
+    /// Pass the text to [`Self::parse`] or [`Self::export`].
+    ///
+    /// # Errors
+    /// An embedded recipe, source pin or package order is invalid.
+    pub fn extended() -> Result<String, String> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Extras {
+            python_script: String,
+            verify: String,
+            package: Vec<Entry>,
+        }
+        let extra: Extras = toml::from_str(include_str!("../bootstrap/extra-packages.toml"))
+            .map_err(|e| format!("bootstrap extras: {e}"))?;
+        let mut manifest = Self::parse(BASE)?;
+        let index = manifest
+            .package
+            .iter()
+            .position(|p| p.name == "dev-lang/python")
+            .ok_or("missing Python recipe")?;
+        if !manifest.package[..index]
+            .iter()
+            .any(|p| p.name == "dev-lang/perl")
+        {
+            return Err("the extended toolchain requires Perl before Python".into());
+        }
+        // Reuse the same Python version, sources and outputs as the base.
+        manifest.package[index].script = extra.python_script;
+        manifest.package.splice(index..index, extra.package);
+        manifest.verify.push('\n');
+        manifest.verify.push_str(&extra.verify);
+        manifest.validate_entries()?;
+        toml::to_string_pretty(&manifest).map_err(|e| e.to_string())
+    }
+
     /// Export a validated manifest, optionally selecting exact package names
     /// in the original build order. An empty selection exports the full text.
     /// A partial selection omits the full toolchain's guest verification.

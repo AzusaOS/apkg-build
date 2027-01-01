@@ -91,7 +91,7 @@ jobs:
         run: |
           mkdir -p staging/bootstrap staging/tests/fixtures dist
           cp target/${{ matrix.target }}/release/apkg-build README.md LICENSE staging/
-          cp bootstrap/{README.md,base.toml,init.sh} staging/bootstrap/
+          cp bootstrap/{README.md,base.toml,extra-packages.toml,init.sh} staging/bootstrap/
           cp tests/fixtures/bootstrap-smoke.toml staging/tests/fixtures/
           # Keep local guides usable offline and link to the matching source tag.
           source_url="https://github.com/$GITHUB_REPOSITORY/blob/$TAG"
