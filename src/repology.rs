@@ -9,7 +9,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-use crate::recipe::all_packages;
+use crate::recipe::discover;
 use crate::util::compare_versions;
 use crate::{fetch, info};
 
@@ -48,7 +48,8 @@ struct CacheEntry {
     timestamp: u64,
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
 enum Status {
     Outdated,
     Current,
@@ -148,12 +149,53 @@ pub fn run(repo: &Path, filters: &[String]) {
 
 /// Print an upstream version report and return an error if any query failed.
 pub fn run_checked(repo: &Path, filters: &[String]) -> Result<(), String> {
-    let packages: BTreeMap<String, String> = all_packages(repo)
-        .into_iter()
-        .filter(|p| filters.is_empty() || matches_filter(&p.full_name, filters))
-        .filter_map(|p| Some((p.full_name.clone(), p.current_version()?)))
-        .collect();
+    run_with(repo, filters, Options::default())
+}
+
+/// Options for a Repology report.
+#[derive(Default)]
+#[non_exhaustive]
+pub struct Options {
+    /// Use fresh cache entries only, never contact Repology.
+    pub offline: bool,
+    /// Write one JSON array to standard output.
+    pub json: bool,
+}
+
+/// Check local recipes before making any queries.
+///
+/// # Errors
+/// A selected recipe is invalid, a filter matches nothing or a query fails.
+pub fn run_with(repo: &Path, filters: &[String], options: Options) -> Result<(), String> {
+    let mut packages = BTreeMap::new();
+    let mut issues = Vec::new();
+    for p in discover(repo, filters)? {
+        if !filters.is_empty() && !matches_filter(&p.full_name, filters) {
+            continue;
+        }
+        match p.current_version_checked() {
+            Ok(Some(version)) => {
+                packages.insert(p.full_name, version);
+            }
+            Ok(None) => {}
+            Err(e) => issues.push(format!("{}: {e}", p.full_name)),
+        }
+    }
+    if !issues.is_empty() {
+        return Err(issues.join("\n"));
+    }
+    for f in filters {
+        if !packages
+            .keys()
+            .any(|pkg| matches_filter(pkg, std::slice::from_ref(f)))
+        {
+            return Err(format!("no packages matched {f:?}"));
+        }
+    }
     if packages.is_empty() {
+        if options.json {
+            println!("[]");
+        }
         info!("No packages found.");
         return Ok(());
     }
@@ -178,6 +220,9 @@ pub fn run_checked(repo: &Path, filters: &[String]) -> Result<(), String> {
     let mut saved = 0;
     for (pkg, local) in &packages {
         let upstream = match lookup(&mut cache, pkg, |name| {
+            if options.offline {
+                return Err(format!("no fresh cached result for {name} (--offline)"));
+            }
             if fetched > 0 {
                 std::thread::sleep(RATE_LIMIT);
             }
@@ -211,33 +256,47 @@ pub fn run_checked(repo: &Path, filters: &[String]) -> Result<(), String> {
     }
 
     let count = |s: Status| results.iter().filter(|r| r.3 == s).count();
-    let bar = "=".repeat(70);
-    println!("\n{bar}");
-    println!(
-        "Results: {} current, {} outdated, {} ahead, {} not found, {} errors",
-        count(Status::Current),
-        count(Status::Outdated),
-        count(Status::Ahead),
-        count(Status::NotFound),
-        count(Status::Error)
-    );
-    println!("{bar}\n");
-    let outdated: Vec<_> = results.iter().filter(|r| r.3 == Status::Outdated).collect();
     let errors = count(Status::Error);
-    if outdated.is_empty() {
-        if errors + count(Status::NotFound) == 0 {
-            println!("All packages are up to date!");
-        } else {
-            println!("No newer versions found. Some upstream versions are unknown.");
-        }
+    if options.json {
+        let rows: Vec<_> = results
+            .iter()
+            .map(|(pkg, local, upstream, status)| {
+                serde_json::json!({
+                    "package": pkg, "local": local,
+                    "upstream": (!upstream.is_empty()).then_some(upstream),
+                    "status": status,
+                })
+            })
+            .collect();
+        println!("{}", serde_json::Value::Array(rows));
     } else {
-        println!("Outdated packages ({}):\n", outdated.len());
-        let wp = outdated.iter().map(|r| r.0.len()).max().unwrap_or(0);
-        let wl = outdated.iter().map(|r| r.1.len()).max().unwrap_or(0);
-        for (pkg, local, up, _) in outdated {
-            println!("  {pkg:<wp$}  {local:>wl$}  ->  {up}");
+        let bar = "=".repeat(70);
+        println!("\n{bar}");
+        println!(
+            "Results: {} current, {} outdated, {} ahead, {} not found, {} errors",
+            count(Status::Current),
+            count(Status::Outdated),
+            count(Status::Ahead),
+            count(Status::NotFound),
+            count(Status::Error)
+        );
+        println!("{bar}\n");
+        let outdated: Vec<_> = results.iter().filter(|r| r.3 == Status::Outdated).collect();
+        if outdated.is_empty() {
+            if errors + count(Status::NotFound) == 0 {
+                println!("All packages are up to date!");
+            } else {
+                println!("No newer versions found. Some upstream versions are unknown.");
+            }
+        } else {
+            println!("Outdated packages ({}):\n", outdated.len());
+            let wp = outdated.iter().map(|r| r.0.len()).max().unwrap_or(0);
+            let wl = outdated.iter().map(|r| r.1.len()).max().unwrap_or(0);
+            for (pkg, local, up, _) in outdated {
+                println!("  {pkg:<wp$}  {local:>wl$}  ->  {up}");
+            }
+            println!();
         }
-        println!();
     }
     if errors > 0 {
         return Err(format!("Repology check incomplete ({errors} errors)"));

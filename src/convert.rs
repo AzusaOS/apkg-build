@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use crate::info;
 use crate::recipe::{
     BUILD_TOML, BUILD_YAML, BuildConfig, FileInfo, Instructions, METADATA_TOML, METADATA_YAML,
-    Metadata, Package, PendingWrite, Script, Versions, all_packages, strip_revision, write_atomic,
+    Metadata, Package, PendingWrite, Script, Versions, discover, strip_revision, write_atomic,
 };
 use crate::shconv::{self, Kind};
 
@@ -287,7 +287,14 @@ fn convert_batch(repo: &Path, limit: usize, mut options: Options) -> (usize, usi
         options.force = false;
     }
     let (mut converted, mut declarative, mut failed) = (0, 0, 0);
-    for pkg in all_packages(repo) {
+    let packages = match discover(repo, &[]) {
+        Ok(packages) => packages,
+        Err(e) => {
+            info!("Reading packages: {e}");
+            return (0, 1);
+        }
+    };
+    for pkg in packages {
         if pkg.has_config() || pkg.scripts().is_empty() {
             if options.dry_run {
                 if pkg.has_config() {
@@ -638,7 +645,14 @@ pub fn migrate_all(repo: &Path) -> (usize, usize) {
 /// Migrate (or preview) all YAML recipes and return (done, failed).
 pub fn migrate_all_with(repo: &Path, options: Options) -> (usize, usize) {
     let (mut ok, mut failed) = (0, 0);
-    for pkg in all_packages(repo) {
+    let packages = match discover(repo, &[]) {
+        Ok(packages) => packages,
+        Err(e) => {
+            info!("Reading packages: {e}");
+            return (0, 1);
+        }
+    };
+    for pkg in packages {
         if !pkg.dir.join(BUILD_YAML).exists() {
             if options.dry_run && pkg.dir.join(METADATA_YAML).exists() {
                 info!(

@@ -442,18 +442,32 @@ impl Package {
         write_atomic(&self.dir.join(METADATA_TOML), s.as_bytes())
     }
 
-    /// The version to compare with upstream: the stable (or latest)
-    /// version, else the newest script's (without revision).
+    /// The version to compare with upstream, or `None` on a recipe error.
+    /// Use [`Self::current_version_checked`] to distinguish the two.
     pub fn current_version(&self) -> Option<String> {
-        if let Ok(c) = self.read_config()
-            && let Some(v) = c.versions
-            && let Some(version) = v.preferred()
-        {
-            return Some(version.to_owned());
+        self.current_version_checked().ok().flatten()
+    }
+
+    /// The stable or latest declarative version. Only script-only packages
+    /// use their newest script's version without its revision.
+    ///
+    /// # Errors
+    /// A declarative recipe is unreadable or has no upstream version.
+    pub fn current_version_checked(&self) -> Result<Option<String>, String> {
+        if self.has_config() {
+            let config = self.read_config()?;
+            let version = config
+                .versions
+                .as_ref()
+                .and_then(Versions::preferred)
+                .filter(|v| !v.is_empty())
+                .ok_or_else(|| format!("{}: no versions defined", self.full_name))?;
+            return Ok(Some(version.to_owned()));
         }
-        self.scripts()
+        Ok(self
+            .scripts()
             .last()
-            .map(|s| strip_revision(&s.version).to_string())
+            .map(|s| strip_revision(&s.version).to_string()))
     }
 
     /// `SOURCE_DATE_EPOCH` for a build from `file`: its last commit's time,
@@ -530,21 +544,32 @@ pub fn write_atomic(path: &Path, data: &[u8]) -> io::Result<()> {
     PendingWrite::new(path, data)?.commit()
 }
 
-/// Every `category/name` directory of the repo.
+/// Package directories in the standard bulk categories.
 pub fn all_packages(repo: &Path) -> Vec<Package> {
+    discover(repo, &[]).unwrap_or_default()
+}
+
+/// Include normally skipped categories when explicitly requested by name.
+pub(crate) fn discover(repo: &Path, filters: &[String]) -> Result<Vec<Package>, String> {
     let mut res = Vec::new();
-    let Ok(cats) = fs::read_dir(repo) else {
-        return res;
-    };
-    for cat in cats.flatten() {
+    let dirs = |path: &Path| fs::read_dir(path).map_err(|e| format!("{}: {e}", path.display()));
+    for cat in dirs(repo)? {
+        let cat = cat.map_err(|e| format!("{}: {e}", repo.display()))?;
         let cname = cat.file_name().to_string_lossy().into_owned();
-        if cname.starts_with('.') || SKIP_DIRS.contains(&cname.as_str()) || !cat.path().is_dir() {
+        let explicit = filters
+            .iter()
+            .any(|f| f.split_once('/').is_some_and(|(c, _)| c == cname));
+        if cname.starts_with('.')
+            || (!explicit && SKIP_DIRS.contains(&cname.as_str()))
+            || !cat.path().is_dir()
+        {
             continue;
         }
-        let Ok(pkgs) = fs::read_dir(cat.path()) else {
+        if !filters.is_empty() && !explicit && filters.iter().all(|f| f.contains('/')) {
             continue;
-        };
-        for p in pkgs.flatten() {
+        }
+        for p in dirs(&cat.path())? {
+            let p = p.map_err(|e| format!("{}: {e}", cat.path().display()))?;
             let pname = p.file_name().to_string_lossy().into_owned();
             if pname.starts_with('.') || !p.path().is_dir() {
                 continue;
@@ -556,7 +581,7 @@ pub fn all_packages(repo: &Path) -> Vec<Package> {
         }
     }
     res.sort_by(|a, b| a.full_name.cmp(&b.full_name));
-    res
+    Ok(res)
 }
 
 #[cfg(test)]

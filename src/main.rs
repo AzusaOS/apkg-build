@@ -56,7 +56,15 @@ enum Cmd {
     /// Migrate build.yaml and metadata.yaml to TOML for one or all packages.
     Migrate(ConvertOpts),
     /// List newer upstream versions via Repology. Filter by category/, category/name or name.
-    Outdated { filters: Vec<String> },
+    Outdated {
+        filters: Vec<String>,
+        /// Use the local 24-hour Repology cache only.
+        #[arg(long)]
+        offline: bool,
+        /// Print a JSON array of package version comparisons.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Args)]
@@ -393,6 +401,7 @@ fn run(cmd: Cmd) -> Result<i32, String> {
     let local_only = match &cmd {
         Cmd::Build { opts, .. } | Cmd::Shell { opts, .. } => opts.offline,
         Cmd::Check(_) | Cmd::Plan(_) => true,
+        Cmd::Outdated { offline, .. } => *offline,
         Cmd::Convert(opts) | Cmd::Migrate(opts) => opts.dry_run,
         _ => false,
     };
@@ -431,7 +440,16 @@ fn run(cmd: Cmd) -> Result<i32, String> {
         }
         Cmd::Convert(opts) => run_conversion(&repo, opts, false)?,
         Cmd::Migrate(opts) => run_conversion(&repo, opts, true)?,
-        Cmd::Outdated { filters } => repology::run_checked(&repo, &filters)?,
+        Cmd::Outdated {
+            filters,
+            offline,
+            json,
+        } => {
+            let mut options = repology::Options::default();
+            options.offline = offline;
+            options.json = json;
+            repology::run_with(&repo, &filters, options)?;
+        }
     }
     Ok(0)
 }

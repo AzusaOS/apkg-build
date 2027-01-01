@@ -569,3 +569,44 @@ fn inspect_unsigned_and_explicit_shell_checkout() {
     args.push("--bootstrap");
     f.run(&args, 2);
 }
+
+#[test]
+fn outdated_reports_local_errors_and_checks_the_cache_without_network() {
+    let f = Fixture::new();
+    let args = ["outdated", "--offline", "--json", "pkg"];
+    let recipe = f.write("build.toml", "bad syntax");
+    f.write("pkg-1-r2.sh", ":");
+    let cache = f.0.join("recipes/.repology_cache.json");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let data = serde_json::json!({"entries":{"pkg":{"timestamp":now,"newest":"2"}}});
+    fs::write(&cache, data.to_string()).unwrap();
+    let (out, err) = f.run(&args, 1);
+    assert!(out.is_empty() && err.contains("build.toml"), "{err}");
+    f.write("build.toml", "[[build]]\nversion='*'\n");
+    assert!(f.run(&args, 1).1.contains("no versions"));
+    fs::remove_file(recipe).unwrap();
+    let report: serde_json::Value = serde_json::from_str(&f.run(&args, 0).0).unwrap();
+    assert_eq!(
+        report,
+        serde_json::json!([{"package":"demo/pkg","local":"1","upstream":"2","status":"outdated"}])
+    );
+    assert!(
+        f.run(&["outdated", "--offline", "demo/", "missing"], 1)
+            .1
+            .contains("missing")
+    );
+    fs::write(
+        &cache,
+        r#"{"entries":{"pkg":{"timestamp":0,"newest":"2"}}}"#,
+    )
+    .unwrap();
+    let (out, err) = f.run(&args, 1);
+    assert!(err.contains("no fresh cached result"), "{err}");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&out).unwrap()[0]["status"],
+        "error"
+    );
+}
