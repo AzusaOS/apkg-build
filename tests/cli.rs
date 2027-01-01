@@ -200,6 +200,26 @@ fn bootstrap_inspection_never_starts_a_run() {
     f.run(&["bootstrap", "--json"], 2);
     f.run(&["bootstrap", "--status", "--verify-only"], 2);
     f.run(&["bootstrap", "--status", "--through", "1"], 2);
+    f.run(&["bootstrap", "--test-root", "1"], 2);
+    for option in [
+        "--dry-run",
+        "--verify-only",
+        "--resume",
+        "--status",
+        "--fetch-only",
+    ] {
+        f.run(
+            &[
+                "bootstrap",
+                "--test-root",
+                "1",
+                "--unsigned",
+                "test",
+                option,
+            ],
+            2,
+        );
+    }
 }
 
 #[test]

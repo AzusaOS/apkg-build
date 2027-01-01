@@ -207,6 +207,11 @@ struct BootstrapOpts {
     /// Check completed jobs and archive hashes offline, without running guest scripts.
     #[arg(long, conflicts_with_all = ["dry_run", "resume", "fetch_only"])]
     verify_only: bool,
+    /// Run the manifest's guest verification offline on --unsigned inputs, without a checkpoint.
+    #[arg(long, value_name = "STAGE", requires = "unsigned",
+        value_parser = clap::value_parser!(u8).range(1..=3),
+        conflicts_with_all = ["report", "verify_only", "resume", "through", "image", "bootstrap_pkg", "distfiles"])]
+    test_root: Option<u8>,
     /// Require cached sources and a cached initial seed.
     #[arg(long)]
     offline: bool,
@@ -361,7 +366,10 @@ impl BootstrapOpts {
         if let Some(gib) = self.disk_size {
             s.disk_size = gib << 30;
         }
-        if self.prepare_only {
+        if let Some(stage) = self.test_root {
+            manifest.test_root(&s, stage)?;
+            info!("Stage {stage} guest verification passed");
+        } else if self.prepare_only {
             let root = s.prepare_bootstrap()?;
             if self.json {
                 json_stdout(&root, true)?;

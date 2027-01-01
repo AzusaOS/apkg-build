@@ -273,6 +273,22 @@ distfiles, network or VM. To run the manifest's guest verification again,
 use `--resume` with the appropriate `--through` value. Keep the original
 checkpoint with the archives. These checks assume a trusted checkpoint.
 
+To test an independent toolchain, run the manifest's `verify` script on
+the unsigned packages alone. This works after transferring a single stage
+to a new machine, without `bootstrap.json` or the other generations.
+
+```bash
+"$bin" bootstrap --arch arm --test-root 3 --unsigned ./base/stage3
+```
+
+`--test-root N` sets `APKG_STAGE=N` for the guest. Specify the target and
+any custom manifest or port. Only use trusted inputs. The guest runs offline
+with no distribution, source downloads or checkout. Its scratch disk uses
+the usual `--build-dir` and `--disk-size` options. This checks the commands
+in the manifest, independently of file hashes or how the tools were built.
+For the default profile this includes running newly compiled C and C++
+programs and creating a SquashFS image.
+
 A checkpoint is written after each successful package. Repeat the original
 target and seed options when resuming. The builder checks the package
 architecture, ABI, compiler options, seed identity, helper and epoch,

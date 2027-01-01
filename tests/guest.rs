@@ -527,6 +527,14 @@ echo "$APKG_STAGE" >"$D$core/generation"
     next.bootstrap = None;
     next.unsigned = vec![f.settings.out_dir.join("stage3")];
     next.out_dir = f.root.join("another");
+    manifest.test_root(&next, 3).unwrap();
+    assert!(
+        manifest
+            .test_root(&next, 1)
+            .unwrap_err()
+            .contains("self-host check")
+    );
+    assert!(!next.out_dir.exists());
     manifest.run(&next, 1, false).unwrap();
     manifest.run(&next, 1, true).unwrap();
     if arch == "amd64" {

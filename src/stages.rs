@@ -343,6 +343,7 @@ impl Manifest {
                 produced.extend(files);
                 index += 1;
             }
+            Self::check_files(stage, &dir, &produced)?;
             self.check_stage(settings, &repo, stage, &dir, &produced)?;
             info!(
                 "stage{stage} complete: {} unsigned packages in {}",
@@ -467,6 +468,26 @@ impl Manifest {
         Ok(())
     }
 
+    /// Run this manifest's guest verification script against an independent
+    /// set of [`Settings::unsigned`] images. The stage number sets `APKG_STAGE`.
+    /// This runs offline without a checkpoint, distribution or recipes checkout.
+    /// It does not check provenance, completeness or archive digests.
+    ///
+    /// # Errors
+    /// Invalid stage or settings, no verification script, unusable package
+    /// set or failed guest verification.
+    pub fn test_root(&self, settings: &Settings, stage: u8) -> Result<(), String> {
+        let mut s = settings.clone();
+        s.unsigned_root = true;
+        self.validate(&s, stage)?;
+        if self.verify.trim().is_empty() {
+            return Err("bootstrap manifest has no guest verification script".into());
+        }
+        let repo = s.cache_dir.join("empty-recipes");
+        mkdir(&repo)?;
+        self.check_stage(&s, &repo, stage, &repo, &s.unsigned)
+    }
+
     fn check_stage(
         &self,
         settings: &Settings,
@@ -475,7 +496,6 @@ impl Manifest {
         dir: &Path,
         produced: &[PathBuf],
     ) -> Result<(), String> {
-        Self::check_files(stage, dir, produced)?;
         if !self.verify.is_empty() {
             let mut s = settings.clone();
             s.stage = Some((stage, self.epoch));
