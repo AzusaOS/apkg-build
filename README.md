@@ -358,6 +358,9 @@ The experimental `bootstrap` command builds a base system without an Azusa
 database, signed packages or a recipes checkout. It uses the
 [embedded package list](bootstrap/base.toml) and emits unsigned SquashFS
 packages into a new workspace. It never publishes to the local daemon.
+The [amd64 verification run](bootstrap/README.md) completed all 90 jobs.
+Rebuilding the 30 recipes once more from stage 3 reproduced all 34
+archives byte for byte on that target.
 
 Versions, source URLs, sizes and SHA-256 checksums come from a snapshot
 of `apkg-recipes`. Use [`bootstrap freeze`](bootstrap/README.md#refreshing-from-apkg-recipes)

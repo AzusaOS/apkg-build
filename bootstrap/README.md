@@ -24,6 +24,12 @@ example, the stage 2 `find` executable still recorded Debian GCC 14 from
 the stage 1 glibc startup objects. Stage 3 recorded only GCC 15.2.
 The executable code in `find` matched across those stages.
 
+A [further rebuild from stage 3](#rebuilding-from-a-fixed-seed) on amd64
+reproduced **all 34 archives byte for byte**. This included GCC 15.2,
+glibc 2.41, binutils 2.45 and both language runtimes. The new generation
+passed the same guest checks. These results apply to this manifest,
+target and seed.
+
 Short three-stage tests have run on all five built-in targets with small
 seeds. Separate tests built zlib and ran both static and shared zlib clients
 on each target. The full ARMv7 toolchain remains unverified. The manual
@@ -387,13 +393,15 @@ sees the same original seed, even if a replacement has finished or the
 build has been resumed. By default a stage 1 replacement is visible to
 all subsequent builds in that stage.
 
-For example, after a completed amd64 run in `./base`, build one more
-generation and test for byte-identical packages.
+After a completed amd64 run in `./base`, build one more generation and
+test for byte-identical packages. Use the same saved `run-1.toml` as
+the original build. The verified run used four workers and seven CPUs
+per guest.
 
 ```bash
 seed=(bootstrap --arch amd64 --manifest run-1.toml --offline --unsigned-root
       --unsigned ./base/stage3 --fixed-seed --through 1 --out-dir ./rebuild)
-"$bin" "${seed[@]}" --package-jobs 4 -j4
+"$bin" "${seed[@]}" --package-jobs 4 -j7
 "$bin" "${seed[@]}" --verify-only --json -j4 >rebuild.json
 "$bin" compare --require-identical -j4 ./base/stage3 ./rebuild/stage1
 ```
