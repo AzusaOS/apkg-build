@@ -88,8 +88,10 @@ including `--status` and `--resume`. The shorter default remains unchanged.
 The extended guest check imports `_crypt`, compiles a message catalog and
 generates an Info document. From stage 2 it also checks for GCC and glibc
 manuals and a glibc message catalog. You can select a subset with
-`bootstrap export --extended sys-libs/libxcrypt dev-lang/python`.
-As with other subsets, supply missing tools and libraries in the seed.
+`bootstrap export --extended sys-libs/zlib sys-libs/libxcrypt dev-lang/python`.
+This builds both required libraries before Python. A Python-only subset needs
+their headers and libraries in the seed. The build checks both imports
+before installing Python.
 
 The extra recipes and Python have been tested separately on amd64.
 An assembled unsigned root passed the first-stage guest check. An

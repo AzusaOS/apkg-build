@@ -893,6 +893,9 @@ fn extended_profile_reuses_the_base_pins_and_exports_individual_tools() {
         assert_eq!(p["name"].as_str(), Some(name));
     }
     let original = base["package"].as_array().unwrap();
+    let python = entries[py - 3]["script"].as_str().unwrap();
+    assert!(python.contains("import _crypt, zlib"));
+    assert!(python.contains("$zdev/include/zlib.h"));
     entries[py - 3]["script"] = original[py - 3]["script"].clone();
     assert_eq!(&entries, original);
     let mut args = vec!["bootstrap", "export", "--extended"];

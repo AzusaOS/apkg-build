@@ -3,11 +3,12 @@
 # Add the tools after Perl (needed for Texinfo and libxcrypt), before Python.
 python_script = '''
 crypt=/pkg/main/sys-libs.libxcrypt.core
-test -f "$crypt/include/crypt.h"
+test -f "$crypt/include/crypt.h" || { echo "Python requires libxcrypt headers" >&2; exit 1; }
+test -f "$zdev/include/zlib.h" || { echo "Python requires zlib headers" >&2; exit 1; }
 export CPPFLAGS="-I$zdev/include -I$crypt/include" LDFLAGS="-L$zlibs/$libdir -L$crypt/$libdir"
 ./configure --prefix="$core" --without-ensurepip --disable-test-modules
 make -j"$NPROC"
-./python -c 'import _crypt'
+./python -c 'import _crypt, zlib'
 make -j"$NPROC" DESTDIR="$D" install
 '''
 
