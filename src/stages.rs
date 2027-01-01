@@ -129,6 +129,8 @@ impl Entry {
 #[serde(deny_unknown_fields)]
 struct State {
     identity: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    image_digest: Option<String>,
     completed: Vec<Completed>,
 }
 
@@ -332,6 +334,7 @@ impl Manifest {
             .map_err(|e| e.to_string())?,
         );
         let mut state = self.open_state(root, &path, identity, resume)?;
+        let mut stage_root = None;
         let repo = root.join(".recipes");
         mkdir(&repo.join("common"))?;
         write(&repo.join("common/init.sh"), INIT.as_bytes())?;
@@ -357,6 +360,30 @@ impl Manifest {
                     s.stage = Some((stage, self.epoch));
                     s.unsigned_root = settings.unsigned_root || stage != 1;
                     s.bootstrap = (!s.unsigned_root).then(|| seed.clone());
+                    if !s.unsigned_root {
+                        if stage_root.is_none() {
+                            let image = state.seed_reference(&seed)?;
+                            let prepared = bootstrap::prepare_with_offline(
+                                &image,
+                                target.abi.name,
+                                &s.bootstrap_packages,
+                                &s.cache_dir,
+                                s.offline,
+                            )?;
+                            if state
+                                .image_digest
+                                .as_ref()
+                                .is_some_and(|d| *d != prepared.manifest_digest)
+                            {
+                                return Err("bootstrap image digest changed".into());
+                            }
+                            info!("Stage 1 image: {}", prepared.manifest_digest);
+                            state.image_digest = Some(prepared.manifest_digest.clone());
+                            state.save(&path)?;
+                            stage_root = Some(prepared);
+                        }
+                        s.stage_root.clone_from(&stage_root);
+                    }
                     s.unsigned.clone_from(&previous);
                     if stage == 1 {
                         // A seed may itself be an earlier bootstrap. Replace
@@ -439,6 +466,7 @@ impl Manifest {
             }
             let state = State {
                 identity,
+                image_digest: None,
                 completed: Vec::new(),
             };
             state.save(path)?;
@@ -543,6 +571,25 @@ impl Manifest {
 }
 
 impl State {
+    // The identity already checks the original user-facing reference.
+    // Resolve a tag once. On resume, bypass even an updated local tag cache.
+    fn seed_reference(&self, seed: &str) -> Result<String, String> {
+        use nixvm::oci::Reference;
+        let reference = Reference::parse(seed).map_err(|e| e.to_string())?;
+        if reference.is_digest() {
+            return Ok(seed.to_string());
+        }
+        if let Some(pin) = &self.image_digest {
+            let pinned = Reference::parse(&format!("{seed}@{pin}"))
+                .map_err(|e| format!("invalid checkpoint image digest: {e}"))?;
+            return Ok(pinned.to_string());
+        }
+        if !self.completed.is_empty() {
+            return Err("cannot resume incomplete stage 1 from a tag without a checkpoint image digest, use a fresh output directory".into());
+        }
+        Ok(seed.to_string())
+    }
+
     fn save(&self, path: &Path) -> Result<(), String> {
         write(
             path,

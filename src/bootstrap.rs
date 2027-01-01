@@ -122,6 +122,8 @@ pub fn image_ref(name: &str) -> String {
 /// the tools installed (an ext4 image, read-only from now on).
 #[derive(Debug, Clone)]
 pub struct DistroRoot {
+    /// The platform-specific manifest, even for a tag or multi-platform index.
+    pub manifest_digest: String,
     /// The image's root, a squashfs file in nixvm's image cache.
     pub lower: PathBuf,
     /// The tools layer.
@@ -191,6 +193,7 @@ pub fn prepare_with_offline(
             .map_err(|e| format!("caching the digest of {image}: {e}"))?;
     }
     let root = DistroRoot {
+        manifest_digest: pulled.manifest_digest.clone(),
         lower: pulled.path.clone(),
         tools: PathBuf::new(),
         cpu: platform.arch(),

@@ -78,6 +78,8 @@ pub struct Settings {
     pub distfiles: Option<PathBuf>,
     /// Stage number and source epoch set by the three-stage builder. Keeps exports private.
     pub(crate) stage: Option<(u8, u64)>,
+    /// One resolved image and tool layer shared by all stage 1 jobs.
+    pub(crate) stage_root: Option<crate::bootstrap::DistroRoot>,
     /// Bootstrap mode: more of the distribution's packages to install with
     /// the build tools.
     pub bootstrap_packages: Vec<String>,
@@ -185,6 +187,7 @@ impl Settings {
             unsigned_root: false,
             distfiles: None,
             stage: None,
+            stage_root: None,
             bootstrap_packages: Vec::new(),
         }
     }
@@ -244,13 +247,16 @@ impl Settings {
         let mut run = RunPaths::reserve(self, pkg_tag, arch)?;
         let root = match &self.bootstrap {
             Some(image) => {
-                let root = crate::bootstrap::prepare_with_offline(
-                    &crate::bootstrap::image_ref(image),
-                    target.abi.name,
-                    &self.bootstrap_packages,
-                    &self.cache_dir,
-                    self.offline,
-                )?;
+                let root = match &self.stage_root {
+                    Some(root) => root.clone(),
+                    None => crate::bootstrap::prepare_with_offline(
+                        &crate::bootstrap::image_ref(image),
+                        target.abi.name,
+                        &self.bootstrap_packages,
+                        &self.cache_dir,
+                        self.offline,
+                    )?,
+                };
                 let tools = Image::open_read_only(&root.tools)
                     .map_err(|e| format!("{}: {e}", root.tools.display()))?;
                 let unsigned = self.local_packages(&target.platform)?;

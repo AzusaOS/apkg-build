@@ -204,6 +204,14 @@ A checkpoint is written after each successful package. Repeat the original
 target and seed options when resuming. The builder checks the package
 architecture, ABI, compiler options, seed identity, helper and epoch,
 completed recipe order, source pins and exported package digests.
+The first distribution job records its platform-specific image digest in
+`bootstrap.json`. All jobs in stage 1 reuse that root and tool layer. When
+resuming an incomplete stage 1 with a tag, supply the original tag. The
+builder uses its recorded digest even if the tag has moved. Older checkpoints
+with an unpinned tag and partially completed stage 1 need a fresh workspace.
+Completed stage 1 jobs can still be verified without the distribution cache.
+Keep the tool cache too. Package manager repositories can change if tools
+have to be reinstalled.
 Use a fresh workspace for checkpoints from the earlier amd64-only runner.
 A change to a completed recipe requires a new workspace. You can correct a
 pending recipe in a custom manifest and retry. A failed package starts

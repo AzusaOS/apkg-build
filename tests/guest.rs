@@ -682,3 +682,66 @@ install:
         b"sys-devel/lld:16\nsys-devel/clang:16\n"
     );
 }
+
+#[test]
+#[ignore = "requires a cached Debian amd64 bootstrap"]
+fn partial_bootstrap_resumes_the_recorded_image_after_a_tag_moves() {
+    use apkg_build::stages::Manifest;
+    let mut f = Fixture::new("tag");
+    let first = r#"
+epoch=1
+[[package]]
+name='fixture/first'
+version='1'
+outputs=['core']
+script='mkdir -p "$D$core" && echo first > "$D$core/probe"'
+"#;
+    let checkpoint = |s: &Settings| {
+        let data = fs::read(s.out_dir.join("bootstrap.json")).unwrap();
+        let state: serde_json::Value = serde_json::from_slice(&data).unwrap();
+        state["image_digest"].as_str().unwrap().to_owned()
+    };
+    Manifest::parse(first)
+        .unwrap()
+        .run(&f.settings, 1, false)
+        .unwrap();
+    let digest = checkpoint(&f.settings);
+    let cache = f.settings.cache_dir.join("images");
+    let original = fs::read_link(&cache).unwrap();
+    fs::remove_file(&cache).unwrap();
+    fs::create_dir(&cache).unwrap();
+    for name in ["blobs", "roots"] {
+        symlink(original.join(name), cache.join(name)).unwrap();
+    }
+    let tag = "docker.io/library/debian:fixture";
+    let key = hex::encode(Sha256::digest(format!("{tag} amd64")));
+    let marker = cache.join(format!("{key}.digest"));
+    fs::write(&marker, &digest).unwrap();
+    f.settings.bootstrap = Some(tag.to_string());
+    f.settings.out_dir = f.root.join("tagged");
+    let partial = format!(
+        r#"{first}
+[[package]]
+name='fixture/second'
+version='1'
+outputs=['core']
+script='exit 7'
+"#
+    );
+    let err = Manifest::parse(&partial)
+        .unwrap()
+        .run(&f.settings, 1, false)
+        .unwrap_err();
+    assert!(err.contains("fixture/second"), "{err}");
+    assert_eq!(checkpoint(&f.settings), digest);
+    fs::write(marker, format!("sha256:{}", "0".repeat(64))).unwrap();
+    let fixed = partial.replace(
+        "exit 7",
+        "mkdir -p $D$core && cp /pkg/main/fixture.first.core/probe $D$core/",
+    );
+    Manifest::parse(&fixed)
+        .unwrap()
+        .run(&f.settings, 1, true)
+        .unwrap();
+    assert_eq!(checkpoint(&f.settings), digest);
+}
