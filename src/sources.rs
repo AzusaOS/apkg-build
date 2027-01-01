@@ -76,7 +76,9 @@ pub(crate) fn verify(
             record.hashes.insert(algorithm.to_owned(), digest);
         }
     }
-    record.added.get_or_insert_with(util::rfc3339_now);
+    if populate {
+        record.added.get_or_insert_with(util::rfc3339_now);
+    }
     Ok(record)
 }
 
@@ -433,8 +435,11 @@ mod tests {
             record.hashes.insert(algorithm.into(), digest);
         }
         record.hashes.retain(|k, _| k == "sha256");
+        assert!(record.added.is_some());
         let strict = verify(&path, "test", Some(&record), false).unwrap();
         assert_eq!(strict, record);
+        record.added = None;
+        assert_eq!(verify(&path, "test", Some(&record), false).unwrap(), record);
         assert_eq!(
             verify(&path, "test", Some(&record), true)
                 .unwrap()

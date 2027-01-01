@@ -27,6 +27,20 @@ pub struct Distfile {
 /// Missing digests, conflicting filenames, modified data or filesystem errors.
 /// Already exported files remain available if a later copy fails.
 pub fn export_distfiles(files: &[Distfile], dir: &Path) -> Result<Vec<Distfile>, String> {
+    export_distfiles_with_jobs(files, dir, 1)
+}
+
+/// As [`export_distfiles`], using up to `jobs` concurrent copies and
+/// verifications (1–16). Validate all names before starting any copies.
+///
+/// # Errors
+/// The same errors as [`export_distfiles`]. Concurrent exports may finish
+/// after a failure. Successfully verified files can be reused on retry.
+pub fn export_distfiles_with_jobs(
+    files: &[Distfile],
+    dir: &Path,
+    jobs: usize,
+) -> Result<Vec<Distfile>, String> {
     let mut names = BTreeMap::new();
     for file in files {
         let name = file.name.as_str();
@@ -46,17 +60,20 @@ pub fn export_distfiles(files: &[Distfile], dir: &Path) -> Result<Vec<Distfile>,
         }
     }
     fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    files
-        .iter()
-        .map(|file| {
-            let path = dir.join(&file.name);
-            copy_verified(file, dir, &path)?;
-            Ok(Distfile {
-                name: file.name.clone(),
-                path,
-                info: file.info.clone(),
-            })
+    let export = |file: &Distfile| {
+        let path = dir.join(&file.name);
+        copy_verified(file, dir, &path)?;
+        Ok(Distfile {
+            name: file.name.clone(),
+            path,
+            info: file.info.clone(),
         })
+    };
+    if jobs <= 1 {
+        return files.iter().map(export).collect();
+    }
+    crate::parallel::map(files, jobs, |file| file.info.size, export)
+        .into_iter()
         .collect()
 }
 
@@ -91,6 +108,8 @@ fn copy_verified(file: &Distfile, dir: &Path, dest: &Path) -> Result<(), String>
 /// Obtain the selected version's static downloads without executing any
 /// recipe code. An ordinary online fetch records hashes after the full set
 /// succeeds. Offline and strict checks leave the checkout unchanged.
+/// [`Settings::jobs`] controls parallel downloads and verification (default
+/// one, capped at 16). The result follows declaration order.
 ///
 /// # Errors
 /// Invalid selection, shell-generated or Git sources, or any download or
@@ -112,7 +131,12 @@ pub fn fetch_sources(
         ));
     }
     let def = Inputs::read(&pkg)?.resolve(&pkg, settings, true)?;
-    obtain(&pkg, settings, &def, sources::Mode::Normal)
+    let mode = if settings.offline {
+        sources::Mode::Check
+    } else {
+        sources::Mode::Normal
+    };
+    obtain(&pkg, settings, &def, mode)
 }
 
 #[derive(Eq, Hash, PartialEq)]
@@ -173,26 +197,57 @@ fn obtain(
         settings,
         mode,
     };
-    let mut updates = Metadata::default();
-    let mut files = Vec::with_capacity(def.sources.len());
-    let mut errors = Vec::new();
     let mut vars = def.vars.clone();
     apply_env(&mut vars, &def.i.env);
+    // Resolve actual PyPI filenames before starting concurrent transfers.
+    // Two different declarations can resolve to the same local filename.
+    let mut names = std::collections::HashSet::new();
+    let mut tasks = Vec::with_capacity(def.sources.len());
     for (source, _) in &def.sources {
-        match cache.get(source, &vars["PV"], &def.meta, &mut updates) {
-            Ok((name, path)) => files.push(Distfile {
-                info: updates.files[&name].clone(),
-                name,
-                path,
-            }),
-            Err(e) if settings.offline => errors.push(e),
-            Err(e) => return Err(e),
+        let (url, name) = cache.resolve_source(source, &vars["PV"], &def.meta)?;
+        if !names.insert(name.clone()) {
+            return Err(format!(
+                "{name}: duplicate download name, use `URL -> name`"
+            ));
         }
+        tasks.push((url, name));
     }
-    if !errors.is_empty() {
-        return Err(errors.join("\n"));
-    }
+    let get = |(url, name): &(String, String)| {
+        let file = cache.obtain(url, name, def.meta.files.get(name))?;
+        Ok(Distfile {
+            info: file.info,
+            name: name.clone(),
+            path: file.path,
+        })
+    };
+    let jobs = settings.jobs.unwrap_or(1);
+    let files = if jobs <= 1 && !settings.offline {
+        tasks.iter().map(get).collect::<Result<Vec<_>, String>>()?
+    } else {
+        let results = crate::parallel::map(
+            &tasks,
+            jobs,
+            |(_, name)| def.meta.files.get(name).map_or(0, |info| info.size),
+            get,
+        );
+        let mut files = Vec::with_capacity(results.len());
+        let mut errors = Vec::new();
+        for result in results {
+            match result {
+                Ok(file) => files.push(file),
+                Err(e) => errors.push(e),
+            }
+        }
+        if !errors.is_empty() {
+            return Err(errors.join("\n"));
+        }
+        files
+    };
     if !settings.offline && !settings.strict {
+        let mut updates = Metadata::default();
+        for file in &files {
+            updates.files.insert(file.name.clone(), file.info.clone());
+        }
         sources::commit(pkg, &def.meta, updates)?;
     }
     Ok(files)

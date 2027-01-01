@@ -83,7 +83,7 @@ use std::path::{Path, PathBuf};
 pub use bootstrap::PreparedRoot;
 use build::{BuildEnv, GUEST_RECIPES};
 pub use build::{Settings, refresh_hashes};
-pub use distfiles::{Distfile, export_distfiles, fetch_sources};
+pub use distfiles::{Distfile, export_distfiles, export_distfiles_with_jobs, fetch_sources};
 pub use port::{Port, TargetInfo};
 /// The serde the recipe types and [`stages::Manifest`] implement.
 pub use serde;

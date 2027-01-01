@@ -1489,6 +1489,23 @@ impl sources::Cache<'_> {
         meta: &Metadata,
         updates: &mut Metadata,
     ) -> Result<(String, PathBuf), String> {
+        let (url, name) = self.resolve_source(source, pv, meta)?;
+        if updates.files.contains_key(&name) {
+            return Err(format!(
+                "{name}: duplicate download name, use `URL -> name`"
+            ));
+        }
+        let downloaded = self.obtain(&url, &name, meta.files.get(&name))?;
+        updates.files.insert(name.clone(), downloaded.info);
+        Ok((name, downloaded.path))
+    }
+
+    pub(crate) fn resolve_source(
+        &self,
+        source: &str,
+        pv: &str,
+        meta: &Metadata,
+    ) -> Result<(String, String), String> {
         let (url, name) = if source == "pypi" || source.starts_with("pypi:") {
             self.pypi_source(
                 source.strip_prefix("pypi:").unwrap_or(self.pkg.name()),
@@ -1499,14 +1516,7 @@ impl sources::Cache<'_> {
             split_source(source)
         };
         validate_source_name(source, &name)?;
-        if updates.files.contains_key(&name) {
-            return Err(format!(
-                "{name}: duplicate download name, use `URL -> name`"
-            ));
-        }
-        let downloaded = self.obtain(&url, &name, meta.files.get(&name))?;
-        updates.files.insert(name.clone(), downloaded.info);
-        Ok((name, downloaded.path))
+        Ok((url, name))
     }
 
     /// The source release of PyPI project `name` at `$PV`: (URL, file).

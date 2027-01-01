@@ -1310,17 +1310,23 @@ source=["https://example.invalid/a -> demo-$PV", "pypi:test"]
         err.contains("demo-1") && err.contains("test-1.tar.gz"),
         "{err}"
     );
+    let mut parallel = fetch.to_vec();
+    parallel.push("-j4");
+    let missing = f.run(&parallel, 1).1;
+    assert!(missing.find("demo-1").unwrap() < missing.find("test-1.tar.gz").unwrap());
     assert!(f.run(&check, 1).1.contains("2 of 2"));
     fs::write(data.join("demo-1"), b"abc").unwrap();
     fs::write(data.join("test-1.tar.gz"), b"xyz").unwrap();
     assert!(f.run(&fetch, 1).1.contains("sha256 mismatch"));
     fs::write(data.join("test-1.tar.gz"), b"abc").unwrap();
     f.run(&check, 0);
-    let out: serde_json::Value = serde_json::from_str(&f.run(&fetch, 0).0).unwrap();
+    let serial = f.run(&fetch, 0).0;
+    assert_eq!(f.run(&parallel, 0).0, serial);
+    let out: serde_json::Value = serde_json::from_str(&serial).unwrap();
     assert_eq!(out[0]["hashes"]["sha256"], sha);
     assert_eq!(out[1]["name"], "test-1.tar.gz");
     let export = f.0.join("export");
-    let mut copy = fetch.to_vec();
+    let mut copy = parallel;
     copy.extend(["--export-dir", export.to_str().unwrap()]);
     f.run(&copy, 0);
     let dst = export.join("demo-1");
@@ -1331,7 +1337,12 @@ source=["https://example.invalid/a -> demo-$PV", "pypi:test"]
     settings.distfiles = Some(data.clone());
     let mut files = apkg_build::fetch_sources(&f.0.join("recipes"), "pkg", &settings).unwrap();
     let second = f.0.join("again");
+    let repeated = f.0.join("repeat");
     files[1].name = "demo-1".into();
+    let results = apkg_build::export_distfiles_with_jobs(&files, &repeated, 2).unwrap();
+    assert_eq!(results.len(), 2);
+    assert_eq!(results[0].path, results[1].path);
+    assert_eq!(fs::read_dir(repeated).unwrap().count(), 1);
     files[1].info.hashes.insert("sha256".into(), "0".repeat(64));
     assert!(
         apkg_build::export_distfiles(&files, &second)

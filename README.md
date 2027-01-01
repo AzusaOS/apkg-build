@@ -274,10 +274,19 @@ apkg-build build --offline --distfiles /mnt/sources sys-libs/zlib
 extraction. Online it records hashes after all downloads succeed, like a
 build. `--strict` requires strong recorded hashes and declared outputs.
 Neither strict nor offline fetches edit the checkout. `--json` lists the
-verified files, paths, sizes and digests. `check --verify-cache` performs
+verified files, paths, sizes and digests. Read-only fetches compute
+SHA-256 and verify every recorded supported digest. They report `added`
+only when the metadata includes it. `check --verify-cache` performs
 the same offline source checks for each selected recipe. Both accept
 `--distfiles DIR`. Missing files fall back to the cache. A supplied file
 with an incorrect hash fails immediately.
+
+For recipes with multiple sources use `fetch -j4` or
+`check --verify-cache -j4` to process up to four files at once.
+The default is one and the limit is 16. PyPI filenames are resolved
+first, and the results stay in recipe order. A failed parallel fetch can
+warm the cache for other inputs. Recipe metadata is updated only after
+all files pass verification.
 
 `--export-dir DIR` copies verified files under their recipe filenames.
 It also works with `bootstrap --fetch-only`. Each copy is checked before
@@ -286,6 +295,8 @@ files and refuses to replace mismatched ones. Use a filesystem supporting
 hard links for the export directory. With `--json` the paths refer to
 the exported copies. The Rust API provides `export_distfiles` for the
 results of `fetch_sources` and `stages::Manifest::fetch_sources`.
+`-j` also controls parallel exports for both commands. In Rust use
+`export_distfiles_with_jobs(&files, dir, jobs)` for the same behavior.
 
 These commands reject raw scripts, `source_script` and Git checkouts
 because they cannot verify the entire download list as local files. They

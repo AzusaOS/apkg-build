@@ -501,7 +501,7 @@ impl BootstrapOpts {
             stdout(|out| writeln!(out, "{plan}"))?;
         } else if self.fetch_only {
             let files = manifest.fetch_sources(&s)?;
-            report_sources(files, self.export_dir, self.json)?;
+            report_sources(files, self.export_dir, self.json, s.jobs)?;
         } else {
             manifest.run_with_jobs(
                 &s,
@@ -528,9 +528,10 @@ fn report_sources(
     files: Vec<apkg_build::Distfile>,
     export: Option<PathBuf>,
     json: bool,
+    jobs: Option<usize>,
 ) -> Result<(), String> {
     let files = if let Some(dir) = export {
-        apkg_build::export_distfiles(&files, &dir)?
+        apkg_build::export_distfiles_with_jobs(&files, &dir, jobs.unwrap_or(1))?
     } else {
         files
     };
@@ -575,7 +576,7 @@ struct TargetOpts {
     version: Option<String>,
     #[command(flatten)]
     architecture: Architecture,
-    /// Guest CPUs (default: all).
+    /// Guest CPUs (default all). For fetch and cache checks, parallel files (default 1, maximum 16).
     #[arg(short, long)]
     jobs: Option<usize>,
     /// Use a distribution root without apkg. Use --bootstrap=IMAGE for alpine
@@ -910,7 +911,7 @@ fn run(cmd: Cmd) -> Result<i32, String> {
             settings.strict = strict;
             settings.distfiles = distfiles;
             let files = apkg_build::fetch_sources(&repo, &package, &settings)?;
-            report_sources(files, export_dir, json)?;
+            report_sources(files, export_dir, json, settings.jobs)?;
         }
         Cmd::Plan {
             package,
