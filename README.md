@@ -1086,7 +1086,10 @@ The optional Azusa test builds and imports six on Python 3.11.8 and
 3.12.8 and Algorithm::Diff on Perl 5.34.0 and 5.40.0. It uses the
 checkout's unchanged helpers in a temporary directory and the indexed
 amd64 packages, including pip, wheel and ExtUtils::MakeMaker. Run it
-as a regular user with the same cache for both commands.
+as a regular user with the same cache for both commands. The optional
+`azusa_runtimes` checkbox in the manual guest workflow runs both checks
+on a fresh runner. With a binary release, set `APKG_BUILD="$PWD/apkg-build"`
+in the environment and skip the Cargo build.
 
 ```bash
 cargo build --release --locked

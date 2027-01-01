@@ -78,4 +78,3 @@ done
 packages=("$dir/out"/*.squashfs)
 test "${#packages[@]}" -eq 6
 "$bin" archive --verify "$dir/out"
-

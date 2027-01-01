@@ -7,6 +7,10 @@ on:
     - cron: '27 4 * * 3'
   workflow_dispatch:
     inputs:
+      azusa_runtimes:
+        description: Build Python and Perl packages on two Azusa runtimes each, then repeat offline
+        type: boolean
+        default: false
       extra_target:
         description: Also install a fresh target toolchain and test offline reuse
         type: choice
@@ -26,6 +30,31 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  runtimes:
+    if: github.event_name == 'workflow_dispatch' && inputs.azusa_runtimes
+    name: Azusa module builds on multiple runtimes
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7
+        with:
+          repository: AzusaOS/azusa-opensource-recipes
+          ref: master
+          path: apkg-recipes
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build the package builder
+        run: cargo build --locked --release --bin apkg-build
+      - name: Load packages from the Azusa index, then require cached inputs
+        run: |
+          export APKG_RECIPES="$PWD/apkg-recipes"
+          export XDG_CACHE_HOME="$RUNNER_TEMP/runtime-cache"
+          export NIXVM_CACHE="$RUNNER_TEMP/runtime-nixvm"
+          bash tests/azusa-runtimes.sh
+          bash tests/azusa-runtimes.sh --offline
+
   cold:
     if: github.event_name == 'workflow_dispatch' && inputs.extra_target != 'none'
     name: Cold Debian seed (${{ inputs.extra_target }})
