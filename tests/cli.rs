@@ -101,6 +101,99 @@ fn local_archive_inspection_reports_missing_and_invalid_inputs() {
 }
 
 #[test]
+fn compare_reports_payload_metadata_and_links_across_package_directories() {
+    use fstool::block::FileBackend;
+    use fstool::fs::{
+        FileSource,
+        squashfs::{EntryMeta, Squashfs, Xattr},
+    };
+
+    let f = Fixture::new();
+    let old = f.0.join("old");
+    let new = f.0.join("new");
+    for (dir, changed) in [(&old, false), (&new, true)] {
+        fs::create_dir(dir).unwrap();
+        let mut dev = FileBackend::create(dir.join("a.squashfs"), 65536).unwrap();
+        let mut image = Squashfs::format(&mut dev, &Default::default()).unwrap();
+        let mut file = |path: &str, value: u8, mode| {
+            image
+                .create_file(
+                    &mut dev,
+                    path,
+                    FileSource::Reader {
+                        reader: Box::new(std::io::Cursor::new([value])),
+                        len: 1,
+                    },
+                    EntryMeta {
+                        mode,
+                        mtime: if changed { 2 } else { 1 },
+                        ..Default::default()
+                    },
+                    vec![Xattr {
+                        key: "user.test".into(),
+                        value: vec![value],
+                    }],
+                )
+                .unwrap();
+        };
+        file(
+            "/data",
+            u8::from(changed),
+            if changed { 0o755 } else { 0o644 },
+        );
+        file("/first", 0, 0o644);
+        if changed {
+            file("/second", 0, 0o644);
+        } else {
+            image
+                .create_hardlink(&mut dev, "/first", "/second")
+                .unwrap();
+        }
+        image.flush(&mut dev).unwrap();
+    }
+    let a = old.join("a.squashfs");
+    let b = new.join("a.squashfs");
+    let (out, _) = f.run(&["compare", a.to_str().unwrap(), b.to_str().unwrap()], 3);
+    assert!(out.contains("mtime, content, xattrs  /data"), "{out}");
+    f.run(&["compare", a.to_str().unwrap(), a.to_str().unwrap()], 0);
+    fs::copy(&a, new.join("extra.squashfs")).unwrap();
+    let (out, _) = f.run(
+        &[
+            "compare",
+            old.to_str().unwrap(),
+            new.to_str().unwrap(),
+            "-j2",
+            "--ignore-mtime",
+            "--json",
+        ],
+        3,
+    );
+    let reports: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(
+        reports[0]["changes"],
+        serde_json::json!([
+            {"path": "/data", "fields": ["mode","content","xattrs"]},
+            {"path": "/second", "fields": ["hardlink"]}
+        ])
+    );
+    assert_eq!(reports[1]["equivalent"], false);
+    assert!(reports[1]["before"].is_null());
+    assert!(reports[1]["after"]["verified"].as_bool().unwrap());
+    assert!(!f.0.join("recipes").exists());
+    fs::write(&b, "bad").unwrap();
+    let (out, err) = f.run(
+        &[
+            "compare",
+            old.to_str().unwrap(),
+            new.to_str().unwrap(),
+            "--json",
+        ],
+        1,
+    );
+    assert!(out.is_empty() && err.contains("a.squashfs"), "{err}");
+}
+
+#[test]
 fn closed_pipes_do_not_panic_or_mask_other_output_errors() {
     let f = Fixture::new();
     f.write(

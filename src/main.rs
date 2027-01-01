@@ -23,6 +23,8 @@ enum Cmd {
     Bootstrap(BootstrapOpts),
     /// Inspect SquashFS files or a package directory without a VM or checkout.
     Archive(ArchiveOpts),
+    /// Compare two SquashFS files or package directories. Exit 3 for tree differences.
+    Compare(CompareOpts),
     /// Describe supported package targets without a checkout or guest.
     Targets {
         /// Show a single architecture or alias.
@@ -256,18 +258,11 @@ impl ArchiveOpts {
         let mut paths = Vec::new();
         for path in self.paths {
             if path.is_dir() {
-                let err = |e| format!("{}: {e}", path.display());
-                let start = paths.len();
-                for entry in std::fs::read_dir(&path).map_err(err)? {
-                    let file = entry.map_err(err)?.path();
-                    if file.extension().is_some_and(|ext| ext == "squashfs") {
-                        paths.push(file);
-                    }
-                }
-                if paths.len() == start {
+                let files = apkg_build::archive::files(&path)?;
+                if files.is_empty() {
                     return Err(format!("{}: no .squashfs files", path.display()));
                 }
-                paths[start..].sort();
+                paths.extend(files);
             } else {
                 paths.push(path);
             }
@@ -318,6 +313,69 @@ impl ArchiveOpts {
             json_stdout(&reports, false)?;
         }
         Ok(0)
+    }
+}
+
+#[derive(Args)]
+struct CompareOpts {
+    before: PathBuf,
+    after: PathBuf,
+    /// Ignore differences in file and directory modification times.
+    #[arg(long)]
+    ignore_mtime: bool,
+    /// Number of archive pairs to compare concurrently.
+    #[arg(short, long, default_value_t = 1, value_parser = clap::value_parser!(u8).range(1..=16))]
+    jobs: u8,
+    /// Print a JSON array of archive summaries and changed paths.
+    #[arg(long)]
+    json: bool,
+}
+
+impl CompareOpts {
+    fn run(self) -> Result<i32, String> {
+        let reports = apkg_build::archive::compare(
+            &self.before,
+            &self.after,
+            self.ignore_mtime,
+            usize::from(self.jobs),
+        )?;
+        if self.json {
+            json_stdout(&reports, false)?;
+        } else {
+            stdout(|out| {
+                for r in &reports {
+                    match (&r.before, &r.after) {
+                        (None, Some(b)) => writeln!(out, "added  {}", b.path.display())?,
+                        (Some(a), None) => writeln!(out, "removed  {}", a.path.display())?,
+                        (Some(a), Some(b)) => {
+                            let result = if r.byte_identical {
+                                "identical"
+                            } else if r.equivalent {
+                                "equivalent"
+                            } else {
+                                "changed"
+                            };
+                            writeln!(
+                                out,
+                                "{result}  {} -> {}",
+                                a.path.display(),
+                                b.path.display()
+                            )?;
+                        }
+                        _ => unreachable!(),
+                    }
+                    for change in &r.changes {
+                        writeln!(out, "  {}  {}", change.fields.join(", "), change.path)?;
+                    }
+                }
+                Ok(())
+            })?;
+        }
+        Ok(if reports.iter().all(|r| r.equivalent) {
+            0
+        } else {
+            3
+        })
     }
 }
 
@@ -753,6 +811,9 @@ fn run(cmd: Cmd) -> Result<i32, String> {
     if let Cmd::Archive(opts) = cmd {
         return opts.run();
     }
+    if let Cmd::Compare(opts) = cmd {
+        return opts.run();
+    }
     if let Cmd::Bootstrap(opts) = cmd {
         return opts.run();
     }
@@ -782,7 +843,9 @@ fn run(cmd: Cmd) -> Result<i32, String> {
     };
     let repo = repo::ensure_with_offline(local_only)?;
     match cmd {
-        Cmd::Bootstrap(_) | Cmd::Archive(_) | Cmd::Targets { .. } => unreachable!(),
+        Cmd::Bootstrap(_) | Cmd::Archive(_) | Cmd::Compare(_) | Cmd::Targets { .. } => {
+            unreachable!()
+        }
         Cmd::Update => repo::update()?,
         Cmd::Build {
             package,

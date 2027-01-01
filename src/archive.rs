@@ -1,11 +1,29 @@
 //! Inspect exported SquashFS packages in place, without mounting or extracting them.
+mod compare;
+pub use compare::{Change, Comparison, compare};
+
 use fstool::block::{BlockDevice, FileBackend};
 use fstool::fs::{EntryKind, squashfs::Squashfs};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{self, Seek};
 use std::path::{Path, PathBuf};
+
+/// List direct children of a directory ending in `.squashfs`, in filename order.
+/// Empty directories yield an empty list. Does not open or verify the archives.
+pub fn files(dir: &Path) -> Result<Vec<PathBuf>, String> {
+    let err = |e| format!("{}: {e}", dir.display());
+    let mut paths = Vec::new();
+    for entry in std::fs::read_dir(dir).map_err(err)? {
+        let file = entry.map_err(err)?.path();
+        if file.extension().is_some_and(|ext| ext == "squashfs") {
+            paths.push(file);
+        }
+    }
+    paths.sort();
+    Ok(paths)
+}
 
 /// A package fingerprint and optionally its directory tree.
 #[derive(Debug, Serialize)]
@@ -42,6 +60,9 @@ pub struct Entry {
     /// Only present for regular files when verification was requested.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sha256: Option<String>,
+    /// SHA-256 of each extended attribute value, when present and verified.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub xattrs: BTreeMap<String, String>,
 }
 
 pub(crate) fn open(path: &Path) -> Result<(FileBackend, Squashfs), String> {
@@ -123,6 +144,17 @@ fn scan(
     while let Some((path, reference)) = pending.pop() {
         let err = |e| format!("{path}: {e}");
         let meta = fs.inode_meta_by_ref(dev, reference).map_err(err)?;
+        let mut xattrs = BTreeMap::new();
+        if verify && meta.xattr_index != u32::MAX {
+            for attr in fs.read_xattrs_by_ref(dev, reference).map_err(err)? {
+                if list {
+                    let digest = hex::encode(Sha256::digest(&attr.value));
+                    if xattrs.insert(attr.key, digest).is_some() {
+                        return Err(format!("{path}: repeated extended attribute"));
+                    }
+                }
+            }
+        }
         let mut target = None;
         let mut sha256 = None;
         let kind = match meta.kind {
@@ -187,6 +219,7 @@ fn scan(
                 size: meta.file_size,
                 target,
                 sha256,
+                xattrs,
             });
         }
     }

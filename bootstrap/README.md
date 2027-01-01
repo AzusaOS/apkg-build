@@ -334,6 +334,8 @@ search order with `gcc -H -E -x c -include stdatomic.h /dev/null`.
 The C++ compatibility header can hide the C header needed to rebuild glibc.
 Checkpoints identify the inputs used and the files actually produced. There
 is no requirement for byte-identical archives across generations.
+To investigate differences, [compare the package trees](../README.md#comparing-rebuilds)
+using `"$bin" compare ./base/stage2 ./base/stage3 -j4`.
 
 ## Short integration test
 

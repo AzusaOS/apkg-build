@@ -1,0 +1,151 @@
+//! Compare package trees without unpacking them.
+use super::{Entry, Report, inspect};
+use serde::Serialize;
+use std::collections::{BTreeMap, HashMap};
+use std::path::Path;
+
+/// Verified archive summaries (without their full listings) and path differences.
+/// A missing summary denotes an added or removed package.
+#[derive(Debug, Serialize)]
+#[non_exhaustive]
+pub struct Comparison {
+    pub before: Option<Report>,
+    pub after: Option<Report>,
+    /// Both archives exist and have the same SHA-256.
+    pub byte_identical: bool,
+    /// Both archives exist and all compared tree properties match.
+    pub equivalent: bool,
+    pub changes: Vec<Change>,
+}
+
+/// One added, removed or modified path in a pair of packages.
+#[derive(Debug, Serialize)]
+#[non_exhaustive]
+pub struct Change {
+    pub path: String,
+    pub fields: Vec<&'static str>,
+}
+
+/// Compare two SquashFS files or two directories of packages by filename.
+/// Read and verify every archive. Ignore packing order and compression.
+/// Compare file data, kinds, modes, ownership, hard links, symlink targets,
+/// extended attributes and, unless `ignore_mtime`, modification times.
+/// Directory pairs are processed by up to `jobs` workers (1–16).
+///
+/// # Errors
+/// Invalid inputs, unreadable files, or trees containing device nodes whose
+/// major and minor numbers cannot be compared.
+pub fn compare(
+    before: &Path,
+    after: &Path,
+    ignore_mtime: bool,
+    jobs: usize,
+) -> Result<Vec<Comparison>, String> {
+    let mut pairs = Vec::new();
+    match (before.is_dir(), after.is_dir()) {
+        (false, false) => pairs.push([Some(before.to_owned()), Some(after.to_owned())]),
+        (true, true) => {
+            let mut by_name = BTreeMap::new();
+            for (index, dir) in [before, after].into_iter().enumerate() {
+                for path in super::files(dir)? {
+                    let name = path.file_name().unwrap().to_owned();
+                    by_name.entry(name).or_insert([None, None])[index] = Some(path);
+                }
+            }
+            if by_name.is_empty() {
+                return Err("neither directory contains .squashfs files".into());
+            }
+            pairs.extend(by_name.into_values());
+        }
+        _ => return Err("compare requires two files or two directories".into()),
+    }
+    crate::parallel::map(
+        &pairs,
+        jobs,
+        |pair| {
+            pair.iter()
+                .flatten()
+                .filter_map(|p| p.metadata().ok())
+                .map(|m| m.len())
+                .max()
+                .unwrap_or(0)
+        },
+        |[before, after]| compare_pair(before.as_deref(), after.as_deref(), ignore_mtime),
+    )
+    .into_iter()
+    .collect()
+}
+
+fn compare_pair(
+    before: Option<&Path>,
+    after: Option<&Path>,
+    ignore_mtime: bool,
+) -> Result<Comparison, String> {
+    let read = |path: &Path| inspect(path, true, true);
+    let mut before = before.map(read).transpose()?;
+    let mut after = after.map(read).transpose()?;
+    let left = before.as_mut().and_then(|r| r.entries.take());
+    let right = after.as_mut().and_then(|r| r.entries.take());
+    let both = before.as_ref().zip(after.as_ref());
+    let byte_identical = both.is_some_and(|(l, r)| l.sha256 == r.sha256);
+    let changes = match (left, right) {
+        (Some(left), Some(right)) => differences(&left, &right, ignore_mtime)?,
+        _ => Vec::new(),
+    };
+    Ok(Comparison {
+        byte_identical,
+        equivalent: both.is_some() && changes.is_empty(),
+        before,
+        after,
+        changes,
+    })
+}
+
+fn differences(left: &[Entry], right: &[Entry], ignore_mtime: bool) -> Result<Vec<Change>, String> {
+    let mut paths = BTreeMap::new();
+    for (index, entries) in [left, right].into_iter().enumerate() {
+        // Sorted paths let us compare hard-link groups by their first name,
+        // without assuming inode numbers are stable between builds.
+        let mut links = HashMap::new();
+        for entry in entries {
+            let path = entry.path.as_str();
+            if matches!(entry.kind, "block" | "char" | "unknown") {
+                return Err(format!("cannot compare {} entry {path}", entry.kind));
+            }
+            let first = *links.entry(entry.inode).or_insert(path);
+            let slot = &mut paths.entry(path).or_insert([None, None])[index];
+            if slot.replace((entry, first)).is_some() {
+                return Err(format!("duplicate archive path: {path}"));
+            }
+        }
+    }
+    let mut changes = Vec::new();
+    for (path, pair) in paths {
+        let fields = match pair {
+            [None, Some(_)] => vec!["added"],
+            [Some(_), None] => vec!["removed"],
+            [Some((a, link_a)), Some((b, link_b))] => [
+                ("kind", a.kind != b.kind),
+                ("mode", a.mode != b.mode),
+                ("uid", a.uid != b.uid),
+                ("gid", a.gid != b.gid),
+                ("mtime", !ignore_mtime && a.mtime != b.mtime),
+                ("target", a.target != b.target),
+                ("hardlink", link_a != link_b),
+                ("content", a.sha256 != b.sha256),
+                ("xattrs", a.xattrs != b.xattrs),
+            ]
+            .into_iter()
+            .filter_map(|(name, changed)| changed.then_some(name))
+            .collect(),
+            [None, None] => unreachable!(),
+        };
+        if !fields.is_empty() {
+            changes.push(Change {
+                path: path.to_owned(),
+                fields,
+            });
+        }
+    }
+    Ok(changes)
+}

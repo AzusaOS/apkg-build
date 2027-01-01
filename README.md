@@ -89,6 +89,7 @@ all four archives are present
 ```bash
 apkg-build bootstrap --dry-run            # preview the standalone three-stage build
 apkg-build bootstrap freeze --check       # compare embedded pins with local recipes
+apkg-build compare ./base/stage2 ./base/stage3  # compare two sets of packages
 apkg-build update                         # git pull the recipes repository
 apkg-build build zlib                     # by name...
 apkg-build build sys-libs/zlib            # ...or category/name
@@ -890,7 +891,8 @@ apkg-build archive --verify --list --json -j4 ./bootstrap-out/stage3 >inventory.
 The summary checks the header and root and reports the archive SHA-256,
 size and compression. `--list` adds the sorted paths and symlink targets.
 `--verify` reads every regular file and checks its length, reading hard
-links once. Combine both options for per-file SHA-256 digests. Compare
+links once. Combine both options for per-file SHA-256 digests and an
+`xattrs` map of extended attribute names to SHA-256 digests where present. Compare
 the archive digest with a trusted reference to detect changes that leave
 the package readable. Use `-j` to read up to 16 packages at once (default
 one). Reports stay in input order, sorted by filename within directories.
@@ -900,6 +902,34 @@ includes an inode, numeric permission bits, uid, gid and modification time
 in Unix seconds. Use `archive::inspect(path, list, verify)` in Rust or
 `archive::inspect_many(paths, list, verify, jobs)` to get a result for each
 file even if some fail.
+
+### Comparing rebuilds
+
+Use `compare` to see what changed between two SquashFS files or two
+directories. Directory comparisons pair files with the same name and
+report added and removed packages. A direct file comparison works even
+when the two filenames differ.
+
+```bash
+apkg-build compare old.squashfs new.squashfs
+apkg-build compare --ignore-mtime -j4 --json ./base/stage2 ./base/stage3 >changes.json
+```
+
+The command verifies each archive and compares paths, file contents,
+types, modes, owners, groups, link targets, hard links, extended attributes
+and modification times. `--ignore-mtime` skips the last check. Packing
+order, inode numbering and compression can change without affecting tree
+equivalence. Device nodes are unsupported because their device numbers
+are unavailable to the reader.
+
+The exit status is 0 for equivalent trees, 3 for differences, 1 for
+read or comparison errors and 2 for invalid arguments. JSON reports
+`byte_identical` for matching archive hashes and `equivalent` for matching
+trees. Each pair has `before` and `after` archive summaries (`null` for a
+missing package) and a list of changed paths and fields. For example,
+`{"path":"/bin/tool","fields":["mode","content"]}` identifies a file whose
+permissions and contents changed. The library function is
+`archive::compare(before, after, ignore_mtime, jobs)`.
 
 ## Architectures
 
