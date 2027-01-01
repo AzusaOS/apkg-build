@@ -16,6 +16,24 @@ fn valid_digest(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+pub(crate) fn validate_hashes(meta: &Metadata) -> Result<(), String> {
+    for (name, file) in &meta.files {
+        for (algorithm, value) in &file.hashes {
+            let len = match algorithm.as_str() {
+                "sha1" => 40,
+                "sha256" | "sha3-256" => 64,
+                _ => continue,
+            };
+            if value.len() != len || !value.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(format!(
+                    "{name}: invalid {algorithm} digest, expected {len} hexadecimal characters (use refresh-hashes to repair recorded hashes)"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn require_hash(name: &str, known: Option<&FileInfo>) -> Result<(), String> {
     if known.is_some_and(|f| {
         ["sha256", "sha3-256"]

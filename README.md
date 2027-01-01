@@ -435,6 +435,9 @@ and leaves metadata unchanged. Static sources are checked before VM startup.
 Dynamic entries are checked as they are produced. Strict builds also require
 `outputs` as described under [Output Structure](#output-structure). Raw
 script builds are excluded. These checks cover the builder's source entries.
+Local checks and builds validate the length and hexadecimal syntax of
+every recorded `sha1`, `sha256` and `sha3-256` value, including secondary
+hashes. `refresh-hashes` accepts malformed values so you can repair them.
 Hooks and helper scripts can perform their own downloads when online.
 
 Uploads are off by default. `--upload-sources` requires a recorded strong
@@ -474,6 +477,14 @@ and autoconf (`$T` for the compile and install hooks, the configure script's
 directory for `configure_post`).
 
 ### Options
+
+Use `script` only with `none` (the default when a script body is present),
+and `post_load` only with `archive_load = true`. The Python, Perl and waf
+helpers take `arguments` in a single call. Only Make, autoconf, CMake and
+Meson accept `compile_args`, `install_args`, `serial` and `no_install`.
+Omit `install_args` when skipping installation. The `none` engine runs
+shell bodies and has no argument lists. For `auto`, the builder checks
+engine-specific options after detection.
 
 | Option | Effect |
 |--------|--------|

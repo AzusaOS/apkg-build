@@ -610,3 +610,54 @@ fn outdated_reports_local_errors_and_checks_the_cache_without_network() {
         "error"
     );
 }
+
+#[test]
+fn strict_checks_every_supported_digest_and_explicit_refresh_can_repair_them() {
+    use std::io::{BufRead, BufReader, Write};
+    let f = Fixture::new();
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = server.local_addr().unwrap();
+    f.write(
+        "build.toml",
+        format!(
+            r#"
+[versions]
+list = ['1']
+[[build]]
+version = '*'
+outputs = ['core']
+source = ['http://{addr}/test']
+"#
+        ),
+    );
+    let check = ["check", "pkg", "--strict"];
+    for algo in ["sha1", "sha3-256"] {
+        f.write(
+            "metadata.toml",
+            format!(
+                "[files.test]\nsize=3\nhashes.sha256='{}'\nhashes.{algo}='bad'\n",
+                "f".repeat(64)
+            ),
+        );
+        let (out, err) = f.run(&check, 1);
+        assert!(
+            out.is_empty() && err.contains(&format!("invalid {algo}")),
+            "{err}"
+        );
+    }
+    let task = std::thread::spawn(move || {
+        let (mut conn, _) = server.accept().unwrap();
+        let mut lines = BufReader::new(&conn).lines();
+        assert!(lines.next().unwrap().unwrap().starts_with("GET /test "));
+        for line in lines {
+            if line.unwrap().is_empty() {
+                break;
+            }
+        }
+        conn.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 3\r\n\r\nabc")
+            .unwrap();
+    });
+    f.run(&["refresh-hashes", "pkg"], 0);
+    task.join().unwrap();
+    f.run(&check, 0);
+}

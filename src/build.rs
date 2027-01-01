@@ -504,6 +504,17 @@ pub(crate) fn version_vars(pkg: &Package, version: &str) -> HashMap<String, Stri
 
 impl Definition {
     pub fn new(pkg: &Package, settings: &Settings, config: BuildConfig) -> Result<Self, String> {
+        let meta = pkg.read_metadata()?;
+        sources::validate_hashes(&meta)?;
+        Self::resolve(pkg, settings, &config, meta)
+    }
+
+    fn resolve(
+        pkg: &Package,
+        settings: &Settings,
+        config: &BuildConfig,
+        meta: Metadata,
+    ) -> Result<Self, String> {
         let version = match &settings.version {
             Some(v) => v.clone(),
             None => config
@@ -527,7 +538,6 @@ impl Definition {
                 pkg.full_name
             )
         })?;
-        let meta = pkg.read_metadata()?;
         let ncpus = settings.jobs.map_or_else(
             || std::thread::available_parallelism().map_or(1, usize::from),
             |n| n.max(1),
@@ -673,6 +683,44 @@ fn add_python_import(i: &mut Instructions) {
     }
 }
 
+fn validate_engine_fields(i: &Instructions) -> Result<(), String> {
+    if !i.post_load.is_empty() && !i.archive_load {
+        return Err("post_load requires archive_load = true".into());
+    }
+    let engine = i.engine.as_str();
+    if engine != "none" && !i.script.is_empty() {
+        return Err(format!("script requires engine none, got {engine}"));
+    }
+    if engine == "auto" {
+        // Validate the engine-specific fields once detection has run.
+        return Ok(());
+    }
+    let helper = matches!(engine, "none" | "python" | "perl" | "waf");
+    for (invalid, field) in [
+        (engine == "none" && !i.arguments.is_empty(), "arguments"),
+        (helper && !i.compile_args.is_empty(), "compile_args"),
+        (helper && !i.install_args.is_empty(), "install_args"),
+        (helper && i.has_option("serial"), "serial"),
+        (helper && i.has_option("no_install"), "no_install"),
+    ] {
+        if invalid {
+            return Err(format!("{field} has no effect with engine {engine}"));
+        }
+    }
+    if i.has_option("no_install") && !i.install_args.is_empty() {
+        return Err("install_args has no effect with no_install".into());
+    }
+    if engine != "autoconf"
+        && let Some(option) = i
+            .options
+            .iter()
+            .find(|s| matches!(s.as_str(), "213" | "light" | "autoreconf" | "build_in_tree"))
+    {
+        return Err(format!("{option} requires engine autoconf, got {engine}"));
+    }
+    Ok(())
+}
+
 fn validate_instructions(i: &Instructions, vars: &HashMap<String, String>) -> Result<(), String> {
     const OPTIONS: &[&str] = &[
         "autoreconf",
@@ -702,6 +750,7 @@ fn validate_instructions(i: &Instructions, vars: &HashMap<String, String>) -> Re
             ));
         }
     }
+    validate_engine_fields(i)?;
     for value in [
         &i.source,
         &i.import,
@@ -1015,6 +1064,7 @@ impl<'a> BuildEnv<'a> {
             info!("detected build engine: {engine}");
             self.i.engine = engine.to_string();
             self.i.options.extend(opts.iter().map(|o| (*o).to_string()));
+            validate_engine_fields(&self.i)?;
             add_python_import(&mut self.i);
         }
         self.do_import()?;
@@ -1303,7 +1353,8 @@ pub fn refresh_hashes(repo: &Path, name: &str, settings: &Settings) -> Result<()
         return Err("refresh-hashes requires a build.toml or build.yaml recipe".into());
     }
     settings.target()?;
-    let mut def = Definition::new(&pkg, settings, pkg.read_config()?)?;
+    // A refresh must be able to repair malformed digest strings.
+    let mut def = Definition::resolve(&pkg, settings, &pkg.read_config()?, pkg.read_metadata()?)?;
     let (vars, meta, entries) = if def.i.source_script.is_empty() {
         apply_env(&mut def.vars, &def.i.env);
         (def.vars, def.meta, def.i.source)

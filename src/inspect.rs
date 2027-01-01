@@ -349,6 +349,21 @@ install_args = ["-j", "2"]
         assert!(f.check().unwrap_err().contains("no build rule"));
         for (rule, expected) in [
             ("engine='unknown'", "unsupported engine"),
+            ("engine='make'\nscript='false'", "script requires"),
+            ("engine='auto'\nscript='true'", "script requires"),
+            ("post_load='false'", "post_load requires"),
+            ("engine='python'\ncompile_args=['x']", "compile_args"),
+            ("engine='perl'\ninstall_args=['x']", "install_args"),
+            ("engine='waf'\noptions=['no_install']", "no_install"),
+            ("engine='none'\narguments=['x']", "arguments"),
+            (
+                "engine='make'\noptions=['light']",
+                "requires engine autoconf",
+            ),
+            (
+                "engine='meson'\noptions=['no_install']\ninstall_args=['x']",
+                "install_args",
+            ),
             ("options=['typo']", "unsupported option"),
             ("env=['invalid']", "invalid env"),
             ("env=['S=/tmp']", "cannot detect engine"),
