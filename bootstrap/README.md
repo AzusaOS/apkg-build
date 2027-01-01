@@ -11,17 +11,25 @@ Here is what the integration tests have covered so far.
   [manifest at ee9b4c5](https://github.com/AzusaOS/apkg-build/blob/ee9b4c5b0839e135ae577324e34bf20e8a250d27/bootstrap/base.toml).
   The resulting 34 unsigned archives passed hash verification and the
   guest checks, including C and C++ compilation, Python and Perl imports
-  and SquashFS creation. The GMP and glibc packaging scripts have since
+  and SquashFS creation. The GMP, glibc and binutils scripts have since
   changed. Keep the exact manifest for each run.
-* In separate offline builds, an unsigned amd64 toolchain rebuilt GCC
-  15.2 itself, binutils, Python, Perl and other tools. These individual
-  builds used a preassembled package set. An ordered run through all
-  90 jobs is still outstanding.
+* In separate offline builds, a preassembled unsigned amd64 toolchain
+  rebuilt all 30 recipes, including GCC 15.2 itself and glibc. The 34
+  resulting packages passed the guest checks together and rebuilt zlib
+  again. An ordered run through all 90 jobs is still outstanding.
 * Short three-stage tests have run on all five built-in targets with
   small seeds. Separate tests built zlib and ran both static and shared
   zlib clients on each target. The manual guest workflow can repeat the
   cold Debian install, static link and ELF loader checks for ARMv6,
   ARMv7, ARM64 and 386 with `extra_target`.
+
+The minimal seed has fewer optional build tools than Debian. In the
+amd64 comparison the unsigned rebuild lacked 39 glibc message catalogs,
+27 GCC and glibc Info paths and Python's optional `_crypt` extension.
+The seed lacks `msgfmt`, `makeinfo` and libxcrypt development files.
+Include these dependencies in the package list if your later stages
+require those outputs. Adding Debian packages with `--bootstrap-pkg`
+only affects stage 1.
 
 ## Exporting the manifest or individual recipes
 
@@ -375,6 +383,10 @@ rejected. Keep the workspace private to the run.
 The default verification runs in the new generation alone, including when
 stopping early. It checks tools, compiles and executes a C program using
 C11 atomics and zlib and a C++ program, and exercises patchelf and mksquashfs.
+It also runs `ar` and `ranlib` twice with different object modification
+times and compares the resulting static archives. The default binutils
+build enables deterministic archives. An older toolchain that records
+timestamps in the archive index can fail this check.
 If `memory_order_relaxed` is missing, check the C compiler's header
 search order with `gcc -H -E -x c -include stdatomic.h /dev/null`.
 The C++ compatibility header can hide the C header needed to rebuild glibc.
