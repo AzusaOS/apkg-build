@@ -92,27 +92,38 @@ pub fn gentoo_mirrors(fname: &str) -> Vec<String> {
     ]
 }
 
-/// The `sha1`, `sha256` and `sha3-256` of a file, hex.
-pub fn hash_file(path: &Path) -> io::Result<Vec<(&'static str, String)>> {
+/// SHA-256 (the cache key) and any required secondary hashes in one pass.
+pub fn hash_file(
+    path: &Path,
+    required: impl Fn(&str) -> bool,
+) -> io::Result<Vec<(&'static str, String)>> {
     let mut f = File::open(path)?;
-    let mut s1 = sha1::Sha1::new();
+    let mut s1 = required("sha1").then(sha1::Sha1::new);
     let mut s2 = sha2::Sha256::new();
-    let mut s3 = sha3::Sha3_256::new();
+    let mut s3 = required("sha3-256").then(sha3::Sha3_256::new);
     let mut buf = vec![0u8; 1 << 16];
     loop {
         let n = f.read(&mut buf)?;
         if n == 0 {
             break;
         }
-        s1.update(&buf[..n]);
+        if let Some(h) = &mut s1 {
+            h.update(&buf[..n]);
+        }
         s2.update(&buf[..n]);
-        s3.update(&buf[..n]);
+        if let Some(h) = &mut s3 {
+            h.update(&buf[..n]);
+        }
     }
-    Ok(vec![
-        ("sha1", hex::encode(s1.finalize())),
-        ("sha256", hex::encode(s2.finalize())),
-        ("sha3-256", hex::encode(s3.finalize())),
-    ])
+    let mut hashes = Vec::with_capacity(3);
+    if let Some(h) = s1 {
+        hashes.push(("sha1", hex::encode(h.finalize())));
+    }
+    hashes.push(("sha256", hex::encode(s2.finalize())));
+    if let Some(h) = s3 {
+        hashes.push(("sha3-256", hex::encode(h.finalize())));
+    }
+    Ok(hashes)
 }
 
 #[cfg(test)]
@@ -133,7 +144,9 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let f = dir.join("x");
         std::fs::write(&f, b"abc").unwrap();
-        let h = hash_file(&f).unwrap();
+        let h = hash_file(&f, |_| true).unwrap();
+        assert_eq!(hash_file(&f, |_| false).unwrap(), h[1..2]);
+        assert_eq!(hash_file(&f, |k| k == "sha3-256").unwrap(), h[1..]);
         assert_eq!(
             h[0],
             (

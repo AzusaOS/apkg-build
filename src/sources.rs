@@ -48,7 +48,12 @@ pub(crate) fn require_hash(name: &str, known: Option<&FileInfo>) -> Result<(), S
     }
 }
 
-fn verify(path: &Path, name: &str, expected: Option<&FileInfo>) -> Result<FileInfo, String> {
+fn verify(
+    path: &Path,
+    name: &str,
+    expected: Option<&FileInfo>,
+    populate: bool,
+) -> Result<FileInfo, String> {
     let size = fs::metadata(path)
         .map_err(|e| format!("{name}: {e}"))?
         .len();
@@ -59,7 +64,10 @@ fn verify(path: &Path, name: &str, expected: Option<&FileInfo>) -> Result<FileIn
     }
     let mut record = expected.cloned().unwrap_or_default();
     record.size = size;
-    for (algorithm, digest) in fetch::hash_file(path).map_err(|e| format!("{name}: {e}"))? {
+    let required = |key: &str| populate || record.hashes.contains_key(key);
+    for (algorithm, digest) in
+        fetch::hash_file(path, required).map_err(|e| format!("{name}: {e}"))?
+    {
         if let Some(old) = record.hashes.get(algorithm) {
             if !old.eq_ignore_ascii_case(&digest) {
                 return Err(format!("{name}: {algorithm} mismatch"));
@@ -177,12 +185,15 @@ impl Cache<'_> {
         let store = cache.join("sha256");
         let index = self.index(url, name);
         let mut failures = Vec::new();
+        // Strict mode never writes metadata. Verify every recorded digest,
+        // but don't compute additional hashes that would just be discarded.
+        let populate = !self.settings.strict;
         if !self.refresh {
             if let Some(dir) = &self.settings.distfiles {
                 let path = dir.join(name);
                 if path.is_file() {
                     require_hash(name, known)?;
-                    let info = verify(&path, name, known)
+                    let info = verify(&path, name, known, populate)
                         .map_err(|e| format!("{}: {e}", path.display()))?;
                     return Ok(Source { path, info });
                 }
@@ -192,7 +203,7 @@ impl Cache<'_> {
             if let Some(hex) = digest.filter(|s| valid_digest(s)) {
                 let path = store.join(hex.to_ascii_lowercase());
                 if path.is_file() {
-                    match verify(&path, name, known) {
+                    match verify(&path, name, known, populate) {
                         Ok(record) if record.hashes["sha256"].eq_ignore_ascii_case(&hex) => {
                             return Ok(Source { path, info: record });
                         }
@@ -211,7 +222,7 @@ impl Cache<'_> {
                         .any(|k| f.hashes.contains_key(*k))
                 })
             {
-                match verify(&legacy, name, known) {
+                match verify(&legacy, name, known, populate) {
                     Ok(info) => return Ok(Source { path: legacy, info }),
                     Err(e) => failures.push(e),
                 }
@@ -239,8 +250,14 @@ impl Cache<'_> {
         for (n, candidate) in urls.iter().enumerate() {
             let (pending, mut file) =
                 fetch::Pending::new(&store).map_err(|e| format!("{name}: {e}"))?;
-            let checked = download(candidate, &mut file)
-                .and_then(|()| verify(&pending.0, name, if self.refresh { None } else { known }));
+            let checked = download(candidate, &mut file).and_then(|()| {
+                verify(
+                    &pending.0,
+                    name,
+                    if self.refresh { None } else { known },
+                    populate,
+                )
+            });
             let mut info = match checked {
                 Ok(record) => record,
                 Err(e) => {
@@ -355,7 +372,7 @@ mod tests {
         let old = f.pkg.dir.join("distfiles/test");
         fs::create_dir_all(old.parent().unwrap()).unwrap();
         fs::write(&old, b"legacy").unwrap();
-        let known = verify(&old, "test", None).unwrap();
+        let known = verify(&old, "test", None, true).unwrap();
         f.settings.offline = true;
         assert!(f.cache().obtain("one", "test", None).is_err());
         assert_eq!(
@@ -388,11 +405,38 @@ mod tests {
     }
 
     #[test]
+    fn verification_checks_all_expected_hashes_even_when_not_populating() {
+        let f = Fixture::new();
+        let path = f.pkg.dir.join("seed");
+        fs::write(&path, b"example").unwrap();
+        let mut record = verify(&path, "test", None, true).unwrap();
+        for algorithm in ["sha1", "sha3-256", "sha256"] {
+            let digest = record.hashes[algorithm].clone();
+            record
+                .hashes
+                .insert(algorithm.into(), "0".repeat(digest.len()));
+            let err = verify(&path, "test", Some(&record), false).unwrap_err();
+            assert!(err.contains(&format!("{algorithm} mismatch")), "{err}");
+            record.hashes.insert(algorithm.into(), digest);
+        }
+        record.hashes.retain(|k, _| k == "sha256");
+        let strict = verify(&path, "test", Some(&record), false).unwrap();
+        assert_eq!(strict, record);
+        assert_eq!(
+            verify(&path, "test", Some(&record), true)
+                .unwrap()
+                .hashes
+                .len(),
+            3
+        );
+    }
+
+    #[test]
     fn retry_upload_for_the_same_destination_and_bytes_only() {
         let mut f = Fixture::new();
         let seed = f.pkg.dir.join("seed");
         fs::write(&seed, b"source").unwrap();
-        let expected = verify(&seed, "test", None).unwrap();
+        let expected = verify(&seed, "test", None, true).unwrap();
         f.settings.upload_sources = true;
         let fail = f.cache().obtain_with_upload(
             "url",
@@ -424,7 +468,7 @@ mod tests {
         f.settings.upload_sources = true;
         cache_hit(&f, "other", &expected);
         fs::write(&seed, b"new content").unwrap();
-        let other = verify(&seed, "test", None).unwrap();
+        let other = verify(&seed, "test", None, true).unwrap();
         f.cache()
             .obtain_with_upload(
                 "url",
@@ -461,7 +505,7 @@ mod tests {
         let mut f = Fixture::new();
         let seed = f.pkg.dir.join("seed");
         fs::write(&seed, b"good").unwrap();
-        let expected = verify(&seed, "test", None).unwrap();
+        let expected = verify(&seed, "test", None, true).unwrap();
         f.settings.strict = true;
         assert!(
             f.cache()
