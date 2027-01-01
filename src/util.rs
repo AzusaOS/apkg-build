@@ -345,78 +345,91 @@ fn conditional(item: &str) -> Option<(&str, bool, &str, &str)> {
 
 /// Shell-style glob match of a whole string (`*`, `?`, `[...]`, `[!...]`),
 /// as Go's `path.Match` without the special meaning of `/`.
-pub fn glob_match(pattern: &str, s: &str) -> bool {
-    fn class(p: &[char], c: char) -> Option<(bool, usize)> {
-        // p starts after '['; returns (matched, length consumed incl. ']')
-        let mut i = 0;
-        let negate = matches!(p.first(), Some('!' | '^'));
+pub fn glob_match(mut pattern: &str, mut s: &str) -> bool {
+    // Return the pattern remaining after this bracket expression, or
+    // None when the opening bracket should be interpreted literally.
+    fn class(mut p: &str, c: char) -> Option<(bool, &str)> {
+        let negate = p.starts_with(['!', '^']);
         if negate {
-            i += 1;
+            p = &p[1..];
         }
         let mut matched = false;
-        let start = i;
-        while i < p.len() {
-            if p[i] == ']' && i > start {
-                return Some((matched != negate, i + 1));
+        let mut first = true;
+        while let Some(ch) = p.chars().next() {
+            p = &p[ch.len_utf8()..];
+            if ch == ']' && !first {
+                return Some((matched != negate, p));
             }
-            if i + 2 < p.len() && p[i + 1] == '-' && p[i + 2] != ']' {
-                if p[i] <= c && c <= p[i + 2] {
-                    matched = true;
-                }
-                i += 3;
+            first = false;
+            if let Some(end) = p.strip_prefix('-').and_then(|r| r.chars().next())
+                && end != ']'
+            {
+                matched |= (ch..=end).contains(&c);
+                p = &p[1 + end.len_utf8()..];
             } else {
-                if p[i] == c {
-                    matched = true;
-                }
-                i += 1;
+                matched |= ch == c;
             }
         }
         None
     }
-    fn go(p: &[char], s: &[char]) -> bool {
-        match p.first() {
-            None => s.is_empty(),
-            Some('*') => (0..=s.len()).any(|k| go(&p[1..], &s[k..])),
-            Some('?') => !s.is_empty() && go(&p[1..], &s[1..]),
-            Some('[') => match (s.first(), class(&p[1..], *s.first().unwrap_or(&'\0'))) {
-                (Some(_), Some((true, n))) => go(&p[1 + n..], &s[1..]),
-                (Some(_), Some((false, _))) | (None, _) => false,
-                (Some(&c), None) => c == '[' && go(&p[1..], &s[1..]),
+
+    if pattern == "*" {
+        return true;
+    }
+    if !pattern.contains(['*', '?', '[', '\\']) {
+        return pattern == s;
+    }
+    // Only the most recent star needs a retry point. Any earlier star
+    // already matched the shortest prefix reaching this one.
+    let mut retry = None;
+    while let Some(c) = s.chars().next() {
+        let next = match pattern.as_bytes().first() {
+            Some(b'*') => {
+                pattern = pattern.trim_start_matches('*');
+                if pattern.is_empty() {
+                    return true;
+                }
+                retry = Some((pattern, s));
+                continue;
+            }
+            Some(b'?') => Some(&pattern[1..]),
+            Some(b'[') => match class(&pattern[1..], c) {
+                Some((hit, tail)) => hit.then_some(tail),
+                None => pattern.strip_prefix(c),
             },
-            Some('\\') if p.len() > 1 => s.first() == Some(&p[1]) && go(&p[2..], &s[1..]),
-            Some(&c) => s.first() == Some(&c) && go(&p[1..], &s[1..]),
+            Some(b'\\') if pattern.len() > 1 => pattern[1..].strip_prefix(c),
+            _ => pattern.strip_prefix(c),
+        };
+        if let Some(tail) = next {
+            pattern = tail;
+            s = &s[c.len_utf8()..];
+        } else if let Some((after, text)) = retry {
+            let Some(first) = text.chars().next() else {
+                return false;
+            };
+            s = &text[first.len_utf8()..];
+            pattern = after;
+            retry = Some((after, s));
+        } else {
+            return false;
         }
     }
-    let p: Vec<char> = pattern.chars().collect();
-    let s: Vec<char> = s.chars().collect();
-    go(&p, &s)
+    pattern.trim_start_matches('*').is_empty()
 }
 
-/// Split a version into components on `.`, `-`, `_` and digit/letter
-/// transitions (`3p9` is `3`, `p`, `9`).
-pub fn split_version(v: &str) -> Vec<String> {
-    let mut parts = Vec::new();
-    let mut cur = String::new();
-    let mut last_digit: Option<bool> = None;
-    for ch in v.chars() {
-        if matches!(ch, '.' | '-' | '_') {
-            if !cur.is_empty() {
-                parts.push(std::mem::take(&mut cur));
-            }
-            last_digit = None;
-            continue;
-        }
-        let d = ch.is_ascii_digit();
-        if last_digit.is_some_and(|l| l != d) && !cur.is_empty() {
-            parts.push(std::mem::take(&mut cur));
-        }
-        cur.push(ch);
-        last_digit = Some(d);
-    }
-    if !cur.is_empty() {
-        parts.push(cur);
-    }
-    parts
+/// Borrow components separated by punctuation or digit/letter transitions.
+fn split_version(mut v: &str) -> impl Iterator<Item = &str> {
+    std::iter::from_fn(move || {
+        v = v.trim_start_matches(['.', '-', '_']);
+        let numeric = v.as_bytes().first()?.is_ascii_digit();
+        let end = v
+            .bytes()
+            .position(|b| matches!(b, b'.' | b'-' | b'_') || b.is_ascii_digit() != numeric)
+            .unwrap_or(v.len());
+        let (part, rest) = v.split_at(end);
+        v = rest;
+        Some(part)
+    })
 }
 
 /// Separate the recipe's `-rN` revision from the upstream version. A
@@ -450,28 +463,43 @@ pub fn compare_versions(a: &str, b: &str) -> Ordering {
         (n.len(), n)
     }
     fn part(s: &str) -> Part<'_> {
-        match s.trim_start_matches('~').to_ascii_lowercase().as_str() {
-            "dev" | "snapshot" => Part::Dev,
-            "alpha" => Part::Alpha,
-            "beta" => Part::Beta,
-            "pre" | "preview" => Part::Preview,
-            "rc" => Part::Rc,
-            "" => Part::End,
-            _ if s.starts_with(|c: char| c.is_ascii_digit()) => {
-                let (len, n) = number(s);
-                Part::Number(len, n)
-            }
-            _ => Part::Other(s),
+        if s.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+            let (len, n) = number(s);
+            return Part::Number(len, n);
         }
+        let label = s.trim_start_matches('~');
+        if label.is_empty() {
+            Part::End
+        } else if label.eq_ignore_ascii_case("dev") || label.eq_ignore_ascii_case("snapshot") {
+            Part::Dev
+        } else if label.eq_ignore_ascii_case("alpha") {
+            Part::Alpha
+        } else if label.eq_ignore_ascii_case("beta") {
+            Part::Beta
+        } else if label.eq_ignore_ascii_case("pre") || label.eq_ignore_ascii_case("preview") {
+            Part::Preview
+        } else if label.eq_ignore_ascii_case("rc") {
+            Part::Rc
+        } else {
+            Part::Other(s)
+        }
+    }
+    if a == b {
+        return Ordering::Equal;
     }
     let (a, ra) = split_revision(a);
     let (b, rb) = split_revision(b);
-    let pa = split_version(a);
-    let pb = split_version(b);
-    for i in 0..pa.len().max(pb.len()) {
-        let va = pa.get(i).map_or(Part::End, |s| part(s));
-        let vb = pb.get(i).map_or(Part::End, |s| part(s));
-        let ord = va.cmp(&vb);
+    let mut pa = split_version(a);
+    let mut pb = split_version(b);
+    loop {
+        let (x, y) = (pa.next(), pb.next());
+        if x.is_none() && y.is_none() {
+            break;
+        }
+        if x == y {
+            continue;
+        }
+        let ord = x.map_or(Part::End, part).cmp(&y.map_or(Part::End, part));
         if ord != Ordering::Equal {
             return ord;
         }
@@ -617,6 +645,15 @@ mod tests {
 
     #[test]
     fn globs() {
+        assert!(!glob_match(
+            &format!("{}b", "*a".repeat(120)),
+            &"a".repeat(300)
+        ));
+        assert!(glob_match("*[α-ω]**β?", "prefixαβx"));
+        assert!(glob_match(r"*\*?[]]", "text*λ]"));
+        assert!(glob_match("*ab*ab?", "aaaabaaabz"));
+        assert!(!glob_match("*ab*ab?", "aaabaz"));
+        assert!(glob_match("[x", "[x"));
         assert!(glob_match("*.tar.*", "a-1.tar.gz"));
         assert!(glob_match("1.*", "1.2.3"));
         assert!(!glob_match("1.*", "2.1"));
@@ -652,7 +689,10 @@ mod tests {
             assert_eq!(compare_versions(a, b), Ordering::Less, "{a} < {b}");
             assert_eq!(compare_versions(b, a), Ordering::Greater, "{b} > {a}");
         }
-        assert_eq!(split_version("1.2-rc3"), ["1", "2", "rc", "3"]);
+        assert_eq!(
+            split_version("1.2-rc3").collect::<Vec<_>>(),
+            ["1", "2", "rc", "3"]
+        );
     }
 
     #[test]
