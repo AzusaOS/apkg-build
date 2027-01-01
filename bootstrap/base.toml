@@ -13,7 +13,9 @@ test "$(getconf LONG_BIT)" = "$BITS"
 getconf GNU_LIBC_VERSION
 make --version
 python3 -c 'import sys, zlib; print(sys.version, zlib.ZLIB_VERSION)'
-perl -MFile::Spec -MPOSIX -MEncode -e 'print "$^V\n"'
+perl -MFile::Spec -MPOSIX -MEncode -MConfig -e '
+    die "expected glibc LC_ALL syntax\n" unless $Config{d_perl_lc_all_uses_name_value_pairs} eq "define";
+    print "$^V\n"'
 # glibc's memusage.c needs the compiler's C atomics headers. A misordered
 # include path can silently select C++ headers for C and still build zlib.
 cat > hello.c <<'EOF'
@@ -442,6 +444,10 @@ size = 21486520
 sha256 = "c740348f357396327a9795d3e8323bafd0fe8a5c7835fc1cbaba0cc8dfe7161f"
 outputs = ["core"]
 script = '''
+# Perl 5.40 needs two locales to probe how glibc formats a mixed LC_ALL.
+# The unsigned root has only C. Provide glibc's NAME=value syntax through
+# Configure's post-probe override so locale.c can build on every pass.
+echo 'd_perl_lc_all_uses_name_value_pairs=define' > config.over
 sh Configure -des -Dprefix="$core" -Dman1dir=none -Dman3dir=none \
     -Uuseshrplib -Dlibs='-lm -ldl -lpthread -lc' -Uusequadmath -Ud_crypt
 make -j"$NPROC"
