@@ -3,5 +3,7 @@
 - Run all 90 bootstrap jobs on ARMv7 with an unsigned seed. The
   [bootstrap guide](bootstrap/README.md) records the full amd64 run
   and the shorter ARMv7 tests with a copied compiler.
-- Run all 99 jobs of the optional [extended toolchain](bootstrap/README.md#extended-toolchain)
-  in order and compare the verified stage 2 and stage 3 inventories.
+- Repeat the [extended toolchain](bootstrap/README.md#extended-toolchain)
+  run with the corrected GCC menu step throughout. The first 99-job
+  run used an unsigned seed. Try a Debian seed and compare stage 3
+  to one more generation built with `--fixed-seed`.

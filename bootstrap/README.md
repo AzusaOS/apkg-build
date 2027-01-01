@@ -110,12 +110,19 @@ This builds both required libraries before Python. A Python-only subset needs
 their headers and libraries in the seed. The build checks both imports
 before installing Python.
 
-In separate amd64 tests, the extended tools rebuilt all 67 paths missing
-from the minimal unsigned generation. The 37 archives assembled from
-these tests passed the stage 2 and stage 3 guest checks. Compared with
-the corresponding Debian-built packages, this set added a `share/info/dir`
-index in GCC and glibc. File contents also differed across the two builds.
-An ordered run of all 99 jobs remains experimental.
+An amd64 KVM run from an unsigned seed completed all 99 jobs offline
+with the [profile at bb1263f](https://github.com/AzusaOS/apkg-build/tree/bb1263f95c7a489c27ce1593995715338fda55f2/bootstrap).
+All 111 archives verified. Both later generations contained all 67 paths
+missing from the minimal rebuild. Of the 37 stage 2 and stage 3 archive
+pairs, 36 were byte-identical. The only difference was GCC's incomplete
+`share/info/dir` menu.
+
+After the menu fix, GCC was rebuilt separately against each preceding
+generation. Both compiler packages were byte-identical. With those
+packages in place, both sets passed the stronger guest checks and all 37
+pairs matched byte for byte. The full 99-job run predates the fix.
+Keep older exported manifests for existing workspaces. Export a fresh
+extended manifest for new builds to include the corrected GCC recipe.
 
 The Rust API is `stages::Manifest::extended()`. This profile uses
 [extra package definitions](extra-packages.toml) embedded alongside the
