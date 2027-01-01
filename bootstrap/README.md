@@ -4,24 +4,31 @@ The goal is a set of unsigned build packages that can rebuild itself. The
 default [manifest](base.toml) and [shell helpers](init.sh) are embedded in
 the binary. A build needs neither Git nor an Azusa package database.
 
-**Verification status** — The full three-pass profile remains experimental.
-Here is what the integration tests have covered so far.
+**Verification status** — All 90 jobs completed offline on amd64 KVM
+with the [manifest at 0f46298](https://github.com/AzusaOS/apkg-build/blob/0f462989ceb44e0368920fdc178dfad9c15eaa94/bootstrap/base.toml).
+The first stage used a cached Debian toolchain. The next two stages used
+only the preceding unsigned packages, with four concurrent package jobs.
+All three guest checks passed, including C and C++ compilation, Python
+and Perl imports and SquashFS creation. All 102 archives passed checkpoint
+verification and a full read of their contents.
 
-* On amd64 KVM, all 30 stage 1 jobs completed in order with the
-  [manifest at ee9b4c5](https://github.com/AzusaOS/apkg-build/blob/ee9b4c5b0839e135ae577324e34bf20e8a250d27/bootstrap/base.toml).
-  The resulting 34 unsigned archives passed hash verification and the
-  guest checks, including C and C++ compilation, Python and Perl imports
-  and SquashFS creation. The GMP, glibc and binutils scripts have since
-  changed. Keep the exact manifest for each run.
-* In separate offline builds, a preassembled unsigned amd64 toolchain
-  rebuilt all 30 recipes, including GCC 15.2 itself and glibc. The 34
-  resulting packages passed the guest checks together and rebuilt zlib
-  again. An ordered run through all 90 jobs is still outstanding.
-* Short three-stage tests have run on all five built-in targets with
-  small seeds. Separate tests built zlib and ran both static and shared
-  zlib clients on each target. The manual guest workflow can repeat the
-  cold Debian install, static link and ELF loader checks for ARMv6,
-  ARMv7, ARM64 and 386 with `extra_target`.
+| Stage | Package builds | Archives | Entries |
+| --- | ---: | ---: | ---: |
+| 1 | 30 | 34 | 10,910 |
+| 2 | 30 | 34 | 10,843 |
+| 3 | 30 | 34 | 10,843 |
+
+Stages 2 and 3 had the same paths and permissions. Nine archives matched
+byte for byte. In the other 25, file contents changed at 351 paths. For
+example, the stage 2 `find` executable still recorded Debian GCC 14 from
+the stage 1 glibc startup objects. Stage 3 recorded only GCC 15.2.
+The executable code in `find` matched across those stages.
+
+Short three-stage tests have run on all five built-in targets with small
+seeds. Separate tests built zlib and ran both static and shared zlib clients
+on each target. The full ARMv7 toolchain remains unverified. The manual
+guest workflow can repeat the cold Debian install, static link and ELF
+loader checks for ARMv6, ARMv7, ARM64 and 386 with `extra_target`.
 
 The minimal seed has fewer optional build tools than Debian. In the
 amd64 comparison the unsigned rebuild lacked 39 glibc message catalogs,
