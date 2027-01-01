@@ -547,3 +547,25 @@ fn freeze_rejects_incomplete_or_dynamic_sources_before_replacing_the_file() {
     }
     assert_eq!(fs::read_to_string(&path).unwrap(), input);
 }
+
+#[test]
+fn inspect_unsigned_and_explicit_shell_checkout() {
+    let f = Fixture::new();
+    let root = ["--unsigned-root", "--unsigned", "./seed"];
+    let mut shell = vec!["shell"];
+    shell.extend(root);
+    assert!(f.run(&shell, 1).1.contains("no local recipes directory"));
+    f.write(
+        "build.toml",
+        "[versions]\nlist=['1']\n[[build]]\nversion='*'\nscript=':'\n",
+    );
+    let mut args = vec!["plan", "pkg"];
+    args.extend(root);
+    let plan = f.run(&args, 0).0;
+    assert!(plan.contains("Root     unsigned packages only"));
+    assert!(plan.contains("Unsigned ./seed"));
+    args[0] = "check";
+    f.run(&args, 0);
+    args.push("--bootstrap");
+    f.run(&args, 2);
+}

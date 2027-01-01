@@ -104,7 +104,9 @@ apkg-build migrate --out-dir ./review     # write review copies for all YAML pac
 
 `check` and `plan` use an existing checkout. Neither starts a VM, runs recipe
 scripts, downloads sources or writes files. Both accept `-V`, `--arch`,
-`--bootstrap[=IMAGE]`, `-j`, `--script` and `--strict`.
+`--bootstrap[=IMAGE]`, `--bootstrap-pkg`, `--unsigned`, `--unsigned-root`,
+`-j`, `--script` and `--strict`. A plan shows the requested guest inputs.
+It does not mount images or check which tools they contain.
 
 `check` validates the selected version, build rule, engine, options, metadata,
 environment assignments, static source names and patch paths. `plan` also
@@ -118,6 +120,10 @@ Bulk conversion reports failures even when other packages succeed. `outdated`
 reports unknown upstream versions separately and fails on query errors.
 It caches Repology results for 24 hours in the checkout's `.repology_cache.json`.
 An interactive shell returns the guest's exit status.
+
+An unnamed `shell --unsigned-root` opens the local checkout specified by
+`APKG_RECIPES`. Without that variable it uses an empty recipe directory
+so a standalone seed needs no checkout. Neither case clones a repository.
 
 ### Build options
 

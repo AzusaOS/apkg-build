@@ -247,6 +247,15 @@ struct TargetOpts {
     /// or a registry reference. A bare --bootstrap selects Debian.
     #[arg(long, value_name = "IMAGE", num_args = 0..=1, require_equals = true, default_missing_value = "debian")]
     bootstrap: Option<String>,
+    /// Extra distribution package to install with the bootstrap tools. Repeatable.
+    #[arg(long, value_name = "NAME", requires = "bootstrap")]
+    bootstrap_pkg: Vec<String>,
+    /// Use only the supplied unsigned packages as the entire guest root.
+    #[arg(long, requires = "unsigned", conflicts_with = "bootstrap")]
+    unsigned_root: bool,
+    /// Unsigned .squashfs file or directory of packages to overlay in /pkg/main. Repeatable.
+    #[arg(long, value_name = "PATH")]
+    unsigned: Vec<PathBuf>,
 }
 
 impl TargetOpts {
@@ -255,6 +264,9 @@ impl TargetOpts {
         s.version.clone_from(&self.version);
         s.jobs = self.jobs;
         s.bootstrap.clone_from(&self.bootstrap);
+        s.unsigned.clone_from(&self.unsigned);
+        s.unsigned_root = self.unsigned_root;
+        s.bootstrap_packages.clone_from(&self.bootstrap_pkg);
         s
     }
 }
@@ -309,15 +321,6 @@ struct BuildOpts {
     /// Maximum sparse build disk size in GiB (default 128).
     #[arg(long, value_name = "GIB", value_parser = clap::value_parser!(u64).range(1..16384))]
     disk_size: Option<u64>,
-    /// Extra distribution package to install with the bootstrap tools. Repeatable.
-    #[arg(long, value_name = "NAME", requires = "bootstrap")]
-    bootstrap_pkg: Vec<String>,
-    /// Use only the supplied unsigned packages as the entire guest root.
-    #[arg(long, requires = "unsigned", conflicts_with = "bootstrap")]
-    unsigned_root: bool,
-    /// Unsigned .squashfs file or directory of packages to overlay in /pkg/main. Repeatable.
-    #[arg(long, value_name = "PATH")]
-    unsigned: Vec<PathBuf>,
 }
 
 impl BuildOpts {
@@ -337,9 +340,7 @@ impl BuildOpts {
         s.offline = self.offline;
         s.mem_gb = self.mem;
         s.debug = self.debug;
-        s.unsigned.clone_from(&self.unsigned);
-        s.unsigned_root = self.unsigned_root;
-        s.bootstrap_packages.clone_from(&self.bootstrap_pkg);
+
         s
     }
 }
@@ -377,11 +378,16 @@ fn run(cmd: Cmd) -> Result<i32, String> {
         package: None,
         opts,
     } = &cmd
-        && opts.unsigned_root
+        && opts.target.unsigned_root
     {
         let settings = opts.settings();
-        let repo = settings.cache_dir.join("empty-recipes");
-        std::fs::create_dir_all(&repo).map_err(|e| format!("{}: {e}", repo.display()))?;
+        let repo = if std::env::var_os("APKG_RECIPES").is_some() {
+            repo::ensure_with_offline(true)?
+        } else {
+            let dir = settings.cache_dir.join("empty-recipes");
+            std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+            dir
+        };
         return apkg_build::shell(&repo, None, &settings);
     }
     let local_only = match &cmd {

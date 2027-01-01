@@ -36,9 +36,19 @@ pub fn plan(repo: &Path, name: &str, settings: &Settings) -> Result<String, Stri
         format!("Target   {}", target.platform),
         format!(
             "Root     {}",
-            settings.bootstrap.as_deref().unwrap_or("AzusaOS")
+            if settings.unsigned_root {
+                "unsigned packages only"
+            } else {
+                settings.bootstrap.as_deref().unwrap_or("AzusaOS")
+            }
         ),
     ];
+    for path in &settings.unsigned {
+        lines.push(format!("Unsigned {}", path.display()));
+    }
+    for tool in &settings.bootstrap_packages {
+        lines.push(format!("Extra tool  {tool}"));
+    }
     match pkg.recipe(settings.version.as_deref(), settings.prefer_script)? {
         Recipe::Script(_) if settings.strict || settings.upload_sources => {
             return Err(
