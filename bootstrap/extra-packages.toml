@@ -58,7 +58,9 @@ source = "https://ftp.iij.ad.jp/pub/gnu/gettext/gettext-0.23.tar.gz"
 size = 28615385
 sha256 = "945dd7002a02dd7108ad0510602e13416b41d327898cf8522201bc6af10907a6"
 outputs = ["core"]
+# Each statically linked tool would carry its own copy of the debug data.
 script = '''
+export CFLAGS="-O2 -g0" CXXFLAGS="-O2 -g0"
 cd "$T"
 "$S/configure" --prefix="$core" --build="$CHOST" --disable-nls \
     --disable-shared --disable-java --disable-csharp --disable-openmp \
