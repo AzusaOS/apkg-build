@@ -425,6 +425,9 @@ Uploads are off by default. `--upload-sources` requires a recorded strong
 digest and invokes `aws s3 cp` only for a verified upstream or Gentoo
 fallback, targeting `s3://azusa-pkg/src/main/<category>/<name>/<file>`.
 It conflicts with `--offline` and `--script`. An upload failure fails the build.
+The cache records pending uploads by destination and content digest. Repeating
+the build with `--upload-sources` retries the failed transfer after verifying
+the cached file. Ordinary cache hits and builds without this flag never upload.
 
 ### Hooks
 

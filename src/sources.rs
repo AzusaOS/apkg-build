@@ -61,6 +61,20 @@ pub(crate) struct Cache<'a> {
     pub refresh: bool,
 }
 
+fn upload_aws(path: &Path, target: &str) -> Result<(), String> {
+    let status = std::process::Command::new("aws")
+        .args(["s3", "cp"])
+        .arg(path)
+        .arg(target)
+        .status()
+        .map_err(|e| e.to_string())?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(status.to_string())
+    }
+}
+
 impl Cache<'_> {
     fn index(&self, url: &str, name: &str) -> PathBuf {
         let key = format!("{}\0{url}\0{name}", self.pkg.full_name);
@@ -84,7 +98,59 @@ impl Cache<'_> {
         url: &str,
         name: &str,
         known: Option<&FileInfo>,
+        download: impl FnMut(&str, &mut fs::File) -> Result<(), String>,
+    ) -> Result<Source, String> {
+        self.obtain_with_upload(url, name, known, download, upload_aws)
+    }
+
+    fn obtain_with_upload(
+        &self,
+        url: &str,
+        name: &str,
+        known: Option<&FileInfo>,
+        download: impl FnMut(&str, &mut fs::File) -> Result<(), String>,
+        upload: impl FnOnce(&Path, &str) -> Result<(), String>,
+    ) -> Result<Source, String> {
+        if !self.settings.upload_sources || self.refresh {
+            return self.acquire(url, name, known, download, |_| Ok(()));
+        }
+        if self.settings.offline {
+            return Err("cannot upload sources offline".into());
+        }
+        let target = format!("s3://azusa-pkg/src/main/{}/{name}", self.pkg.full_name);
+        let pending = self.settings.cache_dir.join("distfiles/pending-uploads");
+        let marker = |sha: &str| {
+            let key = format!("{target}\0{}", sha.to_ascii_lowercase());
+            pending.join(hex::encode(Sha256::digest(key)))
+        };
+        let source = self.acquire(url, name, known, download, |sha| {
+            // Record intent before the object can be returned as a cache hit.
+            fs::create_dir_all(&pending)
+                .and_then(|()| write_atomic(&marker(sha), target.as_bytes()))
+                .map_err(|e| format!("recording upload for {name}: {e}"))
+        })?;
+        let path = marker(&source.info.hashes["sha256"]);
+        if path
+            .try_exists()
+            .map_err(|e| format!("{}: {e}", path.display()))?
+        {
+            upload(&source.path, &target).map_err(|e| format!("uploading {name}: {e}"))?;
+            if let Err(e) = fs::remove_file(&path)
+                && e.kind() != std::io::ErrorKind::NotFound
+            {
+                return Err(format!("clearing upload for {name}: {e}"));
+            }
+        }
+        Ok(source)
+    }
+
+    fn acquire(
+        &self,
+        url: &str,
+        name: &str,
+        known: Option<&FileInfo>,
         mut download: impl FnMut(&str, &mut fs::File) -> Result<(), String>,
+        mut fallback: impl FnMut(&str) -> Result<(), String>,
     ) -> Result<Source, String> {
         if self.settings.strict || self.settings.upload_sources {
             require_hash(name, known)?;
@@ -171,23 +237,14 @@ impl Cache<'_> {
                 info.added.clone_from(&old.added);
             }
             let digest = info.hashes["sha256"].to_ascii_lowercase();
+            if n > 0 {
+                fallback(&digest)?;
+            }
             let path = store.join(&digest);
             fs::rename(&pending.0, &path).map_err(|e| format!("{}: {e}", path.display()))?;
             fs::create_dir_all(index.parent().unwrap()).map_err(|e| e.to_string())?;
             write_atomic(&index, digest.as_bytes())
                 .map_err(|e| format!("{}: {e}", index.display()))?;
-            if self.settings.upload_sources && !self.refresh && n > 0 {
-                let target = format!("s3://azusa-pkg/src/main/{}/{name}", self.pkg.full_name);
-                let status = std::process::Command::new("aws")
-                    .args(["s3", "cp"])
-                    .arg(&path)
-                    .arg(&target)
-                    .status()
-                    .map_err(|e| format!("uploading {name}: {e}"))?;
-                if !status.success() {
-                    return Err(format!("uploading {name}: {status}"));
-                }
-            }
             return Ok(Source { path, info });
         }
         Err(format!("could not obtain {name}: {}", failures.join("\n")))
@@ -310,6 +367,75 @@ mod tests {
                 .path,
             fresh.path
         );
+    }
+
+    #[test]
+    fn retry_upload_for_the_same_destination_and_bytes_only() {
+        let mut f = Fixture::new();
+        let seed = f.pkg.dir.join("seed");
+        fs::write(&seed, b"source").unwrap();
+        let expected = verify(&seed, "test", None).unwrap();
+        f.settings.upload_sources = true;
+        let fail = f.cache().obtain_with_upload(
+            "url",
+            "test",
+            Some(&expected),
+            |url, out| {
+                if url != "url" {
+                    return Err("mirror miss".into());
+                }
+                out.write_all(b"source").unwrap();
+                Ok(())
+            },
+            |_, _| Err("simulated failure".into()),
+        );
+        assert!(matches!(fail, Err(e) if e.contains("simulated failure")));
+        let cache_hit = |f: &Fixture, name: &str, info: &FileInfo| {
+            f.cache()
+                .obtain_with_upload(
+                    "url",
+                    name,
+                    Some(info),
+                    |_, _| panic!("download"),
+                    |_, _| panic!("upload"),
+                )
+                .unwrap();
+        };
+        f.settings.upload_sources = false;
+        cache_hit(&f, "test", &expected);
+        f.settings.upload_sources = true;
+        cache_hit(&f, "other", &expected);
+        fs::write(&seed, b"new content").unwrap();
+        let other = verify(&seed, "test", None).unwrap();
+        f.cache()
+            .obtain_with_upload(
+                "url",
+                "test",
+                Some(&other),
+                |_, out| {
+                    out.write_all(b"new content").unwrap();
+                    Ok(())
+                },
+                |_, _| panic!("mirror hit"),
+            )
+            .unwrap();
+        let mut retried = false;
+        f.cache()
+            .obtain_with_upload(
+                "url",
+                "test",
+                Some(&expected),
+                |_, _| panic!("download"),
+                |path, target| {
+                    assert_eq!(target, "s3://azusa-pkg/src/main/demo/test/test");
+                    assert_eq!(fs::read(path).unwrap(), b"source");
+                    retried = true;
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert!(retried);
+        cache_hit(&f, "test", &expected);
     }
 
     #[test]
