@@ -619,3 +619,60 @@ echo sample > "$tree/share/fonts/sample.ttf"
     );
     assert_eq!(file(&f.one("demo"), "sample.ttf"), b"sample\n");
 }
+
+#[test]
+#[ignore = "requires a cached Debian amd64 bootstrap"]
+fn converted_sources_and_imports_expand_before_invoking_helpers() {
+    let f = Fixture::new("import");
+    f.write(
+        "common/init.sh",
+        r#"
+importpkg() { printf '%s\n' "$@" > "$WORKDIR/args"; }
+"#,
+    );
+    let script = f.write(
+        "fixture/demo/demo-20190410.sh",
+        r#"
+source "../../common/init.sh"
+LLVM_VERSION=16
+get https://example.org/${PV:0:4}/demo-$PV.tar.gz
+importpkg sys-devel/lld:$LLVM_VERSION sys-devel/clang:${LLVM_VERSION}
+cd "$S"
+cp "$FILESDIR/Makefile" .
+make
+make install DESTDIR="$D"
+finalize
+"#,
+    );
+    f.write(
+        "fixture/demo/files/Makefile",
+        r#"
+all:
+	test -s args
+install:
+	mkdir -p "$(DESTDIR)/pkg/main/$(PKG).core.$(PVRF)"
+	cp args "$(DESTDIR)/pkg/main/$(PKG).core.$(PVRF)/"
+"#,
+    );
+    let pkg = Package::find(&f.repo, "demo").unwrap();
+    convert::convert_package(&pkg).unwrap();
+    let plan = apkg_build::inspect::plan(&f.repo, "demo", &f.settings).unwrap();
+    assert!(
+        plan.contains("https://example.org/2019/demo-20190410.tar.gz"),
+        "{plan}"
+    );
+    assert!(plan.contains("Import   sys-devel/lld:16"), "{plan}");
+    // Run the converted recipe without needing a network or archive.
+    let body = fs::read_to_string(&script).unwrap();
+    fs::write(
+        &script,
+        body.replace("get https://example.org/${PV:0:4}/demo-$PV.tar.gz", ""),
+    )
+    .unwrap();
+    fs::remove_file(pkg.dir.join("build.toml")).unwrap();
+    convert::convert_package(&pkg).unwrap();
+    assert_eq!(
+        file(&f.one("demo"), "args"),
+        b"sys-devel/lld:16\nsys-devel/clang:16\n"
+    );
+}

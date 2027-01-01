@@ -207,7 +207,32 @@ fn filesdir_file(arg: &str) -> Option<String> {
 
 /// Words that a converted value must not hold: what `expand` can't do.
 fn needs_shell(s: &str) -> bool {
-    s.contains("$(") || s.contains('`') || s.contains("[@]") || s.contains("[*]")
+    s.contains("$(")
+        || s.contains('`')
+        || s.contains("[@]")
+        || s.contains("[*]")
+        || crate::util::validate_expansions(s).is_err()
+}
+
+// Only convert dynamic imports whose values are available before importpkg.
+// Variables supplied by the shell helpers must stay with the original call.
+fn known_import(word: &str, env: &[String]) -> bool {
+    !needs_shell(word)
+        && word.match_indices('$').all(|(at, _)| {
+            let rest = &word[at + 1..];
+            let rest = rest.strip_prefix('{').unwrap_or(rest);
+            let name = rest
+                .split(|c: char| c != '_' && !c.is_ascii_alphanumeric())
+                .next()
+                .unwrap();
+            matches!(name, "PV" | "PN" | "P" | "ARCH" | "OS")
+                || env
+                    .iter()
+                    .rev()
+                    .filter_map(|s| assignment(s))
+                    .find(|(k, _)| *k == name)
+                    .is_some_and(|(_, v)| !v.contains('$'))
+        })
 }
 
 /// The `cd` target, as one of the known directories.
@@ -349,7 +374,10 @@ fn declarative(lines: &[Line]) -> Option<Instructions> {
             })
         {
             for w in words.drain(..assigns) {
-                if needs_shell(&w) {
+                if needs_shell(&w)
+                    || assignment(&w)
+                        .is_some_and(|(k, _)| i.import.iter().any(|dep| references(dep, k)))
+                {
                     return None;
                 }
                 i.env.push(w);
@@ -428,7 +456,10 @@ fn declarative(lines: &[Line]) -> Option<Instructions> {
             }
             for (k, v) in kvs {
                 // $PYTHON_LATEST is python.sh's, unknown to env
-                if needs_shell(v) || v.contains("PYTHON_LATEST") {
+                if needs_shell(v)
+                    || v.contains("PYTHON_LATEST")
+                    || i.import.iter().any(|dep| references(dep, k))
+                {
                     return None;
                 }
                 i.env.push(format!("{k}={v}"));
@@ -444,7 +475,7 @@ fn declarative(lines: &[Line]) -> Option<Instructions> {
         }
         match cmd {
             "importpkg" => {
-                if words[1..].iter().any(|w| needs_shell(w)) {
+                if words[1..].iter().any(|w| !known_import(w, &i.env)) {
                     return None;
                 }
                 i.import.extend(words[1..].iter().cloned());
@@ -609,6 +640,7 @@ fn declarative(lines: &[Line]) -> Option<Instructions> {
         &i.install_args,
         &i.env,
         &i.source,
+        &i.import,
     ]
     .into_iter()
     .flatten()
@@ -904,6 +936,20 @@ mod tests {
         );
         assert_eq!(k, Kind::Script);
         assert!(i.script[0].contains("get mirror://other/a.tar.gz"));
+    }
+
+    #[test]
+    fn unknown_expansions_stay_in_the_shell() {
+        let (_, kind) = conv("V=1\nimportpkg test:$V\nV=2\ncd $T\ndocmake\nfinalize\n");
+        assert_eq!(kind, Kind::Script);
+        for line in [
+            "get https://example.org/${PN^^}.tar.gz",
+            "importpkg python-${PYTHON_LATEST%.*}",
+        ] {
+            let (i, kind) = conv(&format!("{line}\ncd $T\ndocmake\nfinalize\n"));
+            assert_eq!(kind, Kind::Script);
+            assert!(i.script[0].contains(line));
+        }
     }
 
     #[test]

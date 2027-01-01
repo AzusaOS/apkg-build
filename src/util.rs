@@ -52,6 +52,9 @@ fn civil_now() -> (i64, u32, u32, u32, u32, u32) {
 /// subset of shell parameter expansion recipes use. `\$` is a literal `$`;
 /// quotes are kept as they are (the result is a value, not shell words).
 pub fn expand(s: &str, vars: &HashMap<String, String>) -> String {
+    if !s.contains('$') {
+        return s.to_owned();
+    }
     let get = |k: &str| vars.get(k).map(String::as_str);
     let mut out = String::with_capacity(s.len());
     let chars: Vec<char> = s.chars().collect();
@@ -113,6 +116,57 @@ pub fn expand(s: &str, vars: &HashMap<String, String>) -> String {
     out
 }
 
+// Accept literal decimal offsets and nonnegative lengths. Bash treats
+// leading zeroes as octal and evaluates expressions in either position.
+// Leave those forms to the shell.
+fn substring(op: &str) -> Option<(isize, usize)> {
+    let args = op.strip_prefix(':')?;
+    let number = |s: &str| {
+        let s = s.trim();
+        let digits = s.strip_prefix('-').unwrap_or(s);
+        if digits != "0" && digits.starts_with('0') || s.starts_with('+') {
+            return None;
+        }
+        s.parse::<isize>().ok()
+    };
+    match args.split_once(':') {
+        Some((start, len)) => Some((number(start)?, number(len)?.try_into().ok()?)),
+        None => Some((number(args)?, usize::MAX)),
+    }
+}
+
+/// Check braced operators in declarative values, including nested defaults.
+/// Shell hooks use their interpreter's own syntax instead.
+pub(crate) fn validate_expansions(s: &str) -> Result<(), String> {
+    for (pos, _) in s.match_indices("${") {
+        if s[..pos].ends_with('\\') {
+            continue;
+        }
+        let rest = &s[pos + 2..];
+        let Some((inner, _)) = rest.split_once('}') else {
+            return Err(format!("unterminated parameter expansion in {s:?}"));
+        };
+        let body = inner.strip_prefix('#').unwrap_or(inner);
+        let name_len = body
+            .bytes()
+            .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
+            .count();
+        let op = &body[name_len..];
+        let valid = name_len > 0
+            && !body.as_bytes()[0].is_ascii_digit()
+            && (op.is_empty()
+                || (body == inner
+                    && (op.starts_with(['-', '+', '#', '%', '/'])
+                        || op.starts_with(":-")
+                        || op.starts_with(":+")
+                        || substring(op).is_some())));
+        if !valid {
+            return Err(format!("unsupported parameter expansion in {s:?}"));
+        }
+    }
+    Ok(())
+}
+
 fn expand_braced<'a>(
     inner: &str,
     vars: &HashMap<String, String>,
@@ -155,6 +209,16 @@ fn expand_braced<'a>(
         };
     }
     let val = val.unwrap_or("");
+    if let Some((start, len)) = substring(op) {
+        let Some(offset) = (if start < 0 {
+            val.chars().count().checked_add_signed(start)
+        } else {
+            Some(start as usize)
+        }) else {
+            return String::new();
+        };
+        return val.chars().skip(offset).take(len).collect();
+    }
     if let Some(pat) = op.strip_prefix("##") {
         return strip_prefix_glob(val, &expand(pat, vars), true);
     }
@@ -175,7 +239,11 @@ fn expand_braced<'a>(
         let (pat, rep) = rest.split_once('/').unwrap_or((rest, ""));
         return replace_glob(val, &expand(pat, vars), &expand(rep, vars), all);
     }
-    val.to_string()
+    if op.is_empty() {
+        val.to_string()
+    } else {
+        format!("${{{inner}}}")
+    }
 }
 
 /// `${v#pat}` / `${v##pat}`: `v` without its shortest / longest prefix
@@ -496,6 +564,21 @@ mod tests {
             "foo_bar-1|foo_bar_1|2-36-1|foobar-1"
         );
         assert_eq!(expand("${#PV}", &v), "6");
+        assert_eq!(expand("${PV:0:4}|${PV:2}|${PV: -1}", &v), "2.36|36.1|1");
+        assert_eq!(expand("${PV:7}|${PV: -7}|${PV:1:0}", &v), "||");
+        for bad in [
+            "${PV^^}",
+            "${PV:1+2}",
+            "${PV:01}",
+            "${PV:0:-1}",
+            "${X:=1}",
+            "${PV",
+        ] {
+            assert!(validate_expansions(bad).is_err(), "{bad}");
+            assert_eq!(expand(bad, &v), bad);
+        }
+        assert!(validate_expansions("${X:-${PV:0:4}}").is_ok());
+        assert!(validate_expansions("${X:-${PV^^}}").is_err());
     }
 
     #[test]

@@ -597,6 +597,17 @@ impl Definition {
         i.validate_outputs(settings.strict)?;
         let mut source_vars = vars.clone();
         apply_env(&mut source_vars, &i.env);
+        // Expand dependency arguments in the same preliminary environment
+        // as URLs. The final env still sees CPPFLAGS etc. from importpkg.
+        for dependency in &mut i.import {
+            let value = expand(dependency, &source_vars);
+            if value.is_empty() || value.ends_with(':') {
+                return Err(format!(
+                    "incomplete import {dependency:?} expanded to {value:?}"
+                ));
+            }
+            *dependency = value;
+        }
         let mut names = std::collections::HashSet::new();
         for entry in &i.source {
             let source = expand(entry, &source_vars);
@@ -684,6 +695,19 @@ fn validate_instructions(i: &Instructions, vars: &HashMap<String, String>) -> Re
                 OPTIONS.join(", ")
             ));
         }
+    }
+    for value in [
+        &i.source,
+        &i.import,
+        &i.env,
+        &i.arguments,
+        &i.compile_args,
+        &i.install_args,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        util::validate_expansions(value)?;
     }
     for assignment in &i.env {
         let valid = assignment.split_once('=').is_some_and(|(k, _)| {

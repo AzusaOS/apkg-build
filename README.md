@@ -504,11 +504,18 @@ arguments = [
 
 ### Expansion
 
-`source`, `env` values, `arguments`, `compile_args` and `install_args` are
+`source`, `import`, `env` values, `arguments`, `compile_args` and `install_args` are
 expanded like shell words: `$VAR`, `${VAR}`, `${VAR:-default}`,
 `${VAR:+alt}`, `${VAR%pat}`, `${VAR%%pat}`, `${VAR#pat}`, `${VAR##pat}`,
-`${VAR/pat/rep}`, `${VAR//pat/rep}` and `${#VAR}`. Hooks are shell: they
-expand their own.
+`${VAR/pat/rep}`, `${VAR//pat/rep}` and `${#VAR}`. Use `${PV:0:4}` for
+the first four characters or `${PV:2}` to skip two. Substrings accept
+decimal offsets (including `${PV: -2}`) and optional nonnegative lengths.
+Use a shell hook for arithmetic or unsupported operators.
+
+Source and import arguments see the initial recipe `env`. For example,
+`env = ["LLVM_VERSION=16"]` and `import = ["sys-devel/lld:$LLVM_VERSION"]`
+pass `sys-devel/lld:16` as a single argument. The final `env` is evaluated
+after imports, so it can append to flags set by the helpers.
 
 ### Reviewing conversion and migration
 
