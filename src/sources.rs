@@ -48,7 +48,7 @@ pub(crate) fn require_hash(name: &str, known: Option<&FileInfo>) -> Result<(), S
     }
 }
 
-fn verify(
+pub(crate) fn verify(
     path: &Path,
     name: &str,
     expected: Option<&FileInfo>,

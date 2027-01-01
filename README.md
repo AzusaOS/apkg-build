@@ -263,6 +263,7 @@ Use `NIXVM_CACHE` to relocate the Azusa cache to `$NIXVM_CACHE/apkg`.
 ```bash
 apkg-build fetch sys-libs/zlib
 apkg-build fetch --offline --json sys-libs/zlib
+apkg-build fetch --offline --export-dir /mnt/sources sys-libs/zlib
 apkg-build check --verify-cache --targets amd64,arm64 sys-libs/zlib
 apkg-build build --offline --distfiles /mnt/sources sys-libs/zlib
 ```
@@ -275,6 +276,14 @@ verified files, paths, sizes and digests. `check --verify-cache` performs
 the same offline source checks for each selected recipe. Both accept
 `--distfiles DIR`. Missing files fall back to the cache. A supplied file
 with an incorrect hash fails immediately.
+
+`--export-dir DIR` copies verified files under their recipe filenames.
+It also works with `bootstrap --fetch-only`. Each copy is checked before
+it appears at the destination. Repeating the command reuses matching
+files and refuses to replace mismatched ones. Use a filesystem supporting
+hard links for the export directory. With `--json` the paths refer to
+the exported copies. The Rust API provides `export_distfiles` for the
+results of `fetch_sources` and `stages::Manifest::fetch_sources`.
 
 These commands reject raw scripts, `source_script` and Git checkouts
 because they cannot verify the entire download list as local files. They

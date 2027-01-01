@@ -358,7 +358,16 @@ script = "exit 1"
     let mut arm = args.to_vec();
     arm.extend(["--arch", "arm"]);
     f.run(&arm, 0);
+    let export = f.0.join("transfer");
+    let mut copy = arm.clone();
+    copy.extend(["--json", "--export-dir", export.to_str().unwrap()]);
+    let result: serde_json::Value = serde_json::from_str(&f.run(&copy, 0).0).unwrap();
+    assert_eq!(result[0]["path"], export.join("archive").to_str().unwrap());
+    assert_eq!(fs::read(export.join("archive")).unwrap(), b"abc");
+    f.run(&copy, 0);
+    f.run(&["bootstrap", "--export-dir", export.to_str().unwrap()], 2);
     fs::write(&archive, "xyz").unwrap();
+    assert_eq!(fs::read(export.join("archive")).unwrap(), b"abc");
     assert!(f.run(&args, 1).1.contains("sha256 mismatch"));
     for bad in [
         good.replace("https://", "http://"),
@@ -882,6 +891,41 @@ source=["https://example.invalid/a -> demo-$PV", "pypi:test"]
     let out: serde_json::Value = serde_json::from_str(&f.run(&fetch, 0).0).unwrap();
     assert_eq!(out[0]["hashes"]["sha256"], sha);
     assert_eq!(out[1]["name"], "test-1.tar.gz");
+    let export = f.0.join("export");
+    let mut copy = fetch.to_vec();
+    copy.extend(["--export-dir", export.to_str().unwrap()]);
+    f.run(&copy, 0);
+    let dst = export.join("demo-1");
+    assert_eq!(fs::read(&dst).unwrap(), b"abc");
+    let mut settings = apkg_build::Settings::new("amd64");
+    settings.strict = true;
+    settings.offline = true;
+    settings.distfiles = Some(data.clone());
+    let mut files = apkg_build::fetch_sources(&f.0.join("recipes"), "pkg", &settings).unwrap();
+    let second = f.0.join("again");
+    files[1].name = "demo-1".into();
+    files[1].info.hashes.insert("sha256".into(), "0".repeat(64));
+    assert!(
+        apkg_build::export_distfiles(&files, &second)
+            .unwrap_err()
+            .contains("share the filename")
+    );
+    assert!(!second.exists());
+    fs::write(data.join("demo-1"), b"xyz").unwrap();
+    assert!(
+        apkg_build::export_distfiles(&files[..1], &second)
+            .unwrap_err()
+            .contains("sha256 mismatch")
+    );
+    assert_eq!(fs::read_dir(second).unwrap().count(), 0);
+    fs::write(data.join("demo-1"), b"abc").unwrap();
+    fs::write(&dst, "xyz").unwrap();
+    assert!(f.run(&copy, 1).1.contains("sha256 mismatch"));
+    assert_eq!(fs::read(&dst).unwrap(), b"xyz");
+    fs::remove_file(&dst).unwrap();
+    std::os::unix::fs::symlink(data.join("demo-1"), &dst).unwrap();
+    assert!(f.run(&copy, 1).1.contains("regular file"));
+    assert_eq!(fs::read_dir(&export).unwrap().count(), 2);
     assert_eq!(fs::read_to_string(path).unwrap(), metadata);
     f.write("build.toml", format!("{recipe}source_script=['exit 1']"));
     assert!(f.run(&check, 1).1.contains("source_script"));

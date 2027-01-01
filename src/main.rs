@@ -54,6 +54,9 @@ enum Cmd {
         /// Check files here before the cache. Requires recorded strong hashes.
         #[arg(long, value_name = "DIR")]
         distfiles: Option<PathBuf>,
+        /// Copy the verified downloads to DIR, preserving existing files.
+        #[arg(long, value_name = "DIR")]
+        export_dir: Option<PathBuf>,
         /// Print the verified names, local paths, sizes and digests as JSON.
         #[arg(long)]
         json: bool,
@@ -169,13 +172,16 @@ struct BootstrapOpts {
     #[arg(long, conflicts_with = "fetch_only")]
     dry_run: bool,
     /// Fetch or verify all pinned sources without starting a VM.
-    #[arg(long)]
+    #[arg(long, group = "report")]
     fetch_only: bool,
+    /// Copy the verified downloads to DIR, preserving existing files.
+    #[arg(long, requires = "fetch_only", value_name = "DIR")]
+    export_dir: Option<PathBuf>,
     /// Show recorded package jobs in a live or stopped workspace.
-    #[arg(long, conflicts_with_all = ["dry_run", "resume", "fetch_only", "verify_only", "through"])]
+    #[arg(long, group = "report", conflicts_with_all = ["dry_run", "resume", "verify_only", "through"])]
     status: bool,
-    /// Print the checkpoint status as JSON.
-    #[arg(long, requires = "status")]
+    /// Print the checkpoint status or verified source list as JSON.
+    #[arg(long, requires = "report")]
     json: bool,
     /// Check completed jobs and archive hashes offline, without running guest scripts.
     #[arg(long, conflicts_with_all = ["dry_run", "resume", "fetch_only"])]
@@ -279,12 +285,41 @@ impl BootstrapOpts {
         } else if self.dry_run {
             println!("{}", manifest.plan(&s, self.through)?);
         } else if self.fetch_only {
-            manifest.fetch(&s)?;
+            let files = manifest.fetch_sources(&s)?;
+            report_sources(files, self.export_dir, self.json)?;
         } else {
             manifest.run(&s, self.through, self.resume)?;
         }
         Ok(0)
     }
+}
+
+fn report_sources(
+    files: Vec<apkg_build::Distfile>,
+    export: Option<PathBuf>,
+    json: bool,
+) -> Result<(), String> {
+    let files = if let Some(dir) = export {
+        apkg_build::export_distfiles(&files, &dir)?
+    } else {
+        files
+    };
+    if json {
+        serde_json::to_writer_pretty(std::io::stdout().lock(), &files)
+            .map_err(|e| e.to_string())?;
+        println!();
+    } else {
+        for file in &files {
+            println!(
+                "{}  {} bytes  {}",
+                file.name,
+                file.info.size,
+                file.path.display()
+            );
+        }
+        info!("Verified {} source files", files.len());
+    }
+    Ok(())
 }
 
 #[derive(Args)]
@@ -584,6 +619,7 @@ fn run(cmd: Cmd) -> Result<i32, String> {
             offline,
             strict,
             distfiles,
+            export_dir,
             json,
         } => {
             let mut settings = target.settings();
@@ -591,21 +627,7 @@ fn run(cmd: Cmd) -> Result<i32, String> {
             settings.strict = strict;
             settings.distfiles = distfiles;
             let files = apkg_build::fetch_sources(&repo, &package, &settings)?;
-            if json {
-                serde_json::to_writer_pretty(std::io::stdout().lock(), &files)
-                    .map_err(|e| e.to_string())?;
-                println!();
-            } else {
-                for file in &files {
-                    println!(
-                        "{}  {} bytes  {}",
-                        file.name,
-                        file.info.size,
-                        file.path.display()
-                    );
-                }
-                info!("Verified {} source files", files.len());
-            }
+            report_sources(files, export_dir, json)?;
         }
         Cmd::Plan {
             package,

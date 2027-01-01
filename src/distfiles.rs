@@ -1,4 +1,6 @@
 //! Prefetch or verify static declarative downloads without a guest.
+use std::collections::BTreeMap;
+use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::build::{Definition, Inputs, Settings, apply_env};
@@ -14,6 +16,76 @@ pub struct Distfile {
     pub path: PathBuf,
     #[serde(flatten)]
     pub info: FileInfo,
+}
+
+/// Copy verified sources to a flat directory for `Settings::distfiles`.
+/// Each file appears only after verification. Matching files are reused,
+/// and an interrupted export can be repeated. The returned paths point at
+/// the destination, in input order, including any repeated names.
+///
+/// # Errors
+/// Missing digests, conflicting filenames, modified data or filesystem errors.
+/// Already exported files remain available if a later copy fails.
+pub fn export_distfiles(files: &[Distfile], dir: &Path) -> Result<Vec<Distfile>, String> {
+    let mut names = BTreeMap::new();
+    for file in files {
+        let name = file.name.as_str();
+        if matches!(name, "" | "." | "..") || name.contains('/') {
+            return Err(format!("invalid distfile name: {name:?}"));
+        }
+        sources::require_hash(name, Some(&file.info))?;
+        let hash = file
+            .info
+            .hashes
+            .get("sha256")
+            .ok_or_else(|| format!("{name}: missing SHA-256"))?;
+        if let Some(old) = names.insert(name, hash)
+            && !old.eq_ignore_ascii_case(hash)
+        {
+            return Err(format!("different sources share the filename {name}"));
+        }
+    }
+    fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    files
+        .iter()
+        .map(|file| {
+            let path = dir.join(&file.name);
+            copy_verified(file, dir, &path)?;
+            Ok(Distfile {
+                name: file.name.clone(),
+                path,
+                info: file.info.clone(),
+            })
+        })
+        .collect()
+}
+
+fn copy_verified(file: &Distfile, dir: &Path, dest: &Path) -> Result<(), String> {
+    let err = |e| format!("{}: {e}", dest.display());
+    let check = |path: &Path| {
+        sources::verify(path, &file.name, Some(&file.info), false)
+            .map(drop)
+            .map_err(|e| format!("{}: {e}", dest.display()))
+    };
+    if !dest.try_exists().map_err(err)? {
+        // Use a private copy, never a link into the mutable source cache.
+        let (tmp, mut out) = crate::fetch::Pending::new(dir).map_err(err)?;
+        let mut input =
+            fs::File::open(&file.path).map_err(|e| format!("{}: {e}", file.path.display()))?;
+        std::io::copy(&mut input, &mut out).map_err(err)?;
+        drop(out);
+        check(&tmp.0)?;
+        // An atomic no-clobber publish, even across concurrent invocations.
+        match fs::hard_link(&tmp.0, dest) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(err(e)),
+        }
+    }
+    if !fs::symlink_metadata(dest).map_err(err)?.is_file() {
+        return Err(format!("{}: expected a regular file", dest.display()));
+    }
+    check(dest)
 }
 
 /// Obtain the selected version's static downloads without executing any

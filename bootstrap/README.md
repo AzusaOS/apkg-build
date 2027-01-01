@@ -171,6 +171,21 @@ corresponding seed packages for the next recipe.
   `--distfiles DIR` checks a read-only directory first. A missing file
   falls back to the regular source cache or an online download. A mismatched
   file in the directory stops the run.
+* Use `--export-dir` with `--fetch-only` to collect all pinned sources
+  under their archive names. Keep the same manifest when transferring
+  them. To verify the directory in isolation, use an empty cache.
+
+  ```bash
+  "$bin" bootstrap --fetch-only --export-dir ./distfiles --json >sources.json
+  cache=$(mktemp -d)
+  XDG_CACHE_HOME="$cache" "$bin" bootstrap --fetch-only --offline --distfiles ./distfiles
+  rmdir "$cache"
+  ```
+
+  The JSON list includes the filename, local path, size and hashes of each
+  source in manifest order. Use an export filesystem supporting hard links.
+  An existing file must have the expected contents. Repeating an interrupted
+  export rechecks the files that already arrived.
 * `--offline` requires all source archives locally. With the default seed,
   it also requires a warmed Debian image and tool layer. To warm those
   separately, run the following once from this checkout.

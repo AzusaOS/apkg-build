@@ -271,10 +271,20 @@ impl Manifest {
 
     /// Warm the source cache or verify the supplied offline distfiles.
     pub fn fetch(&self, settings: &Settings) -> Result<(), String> {
+        self.fetch_sources(settings).map(drop)
+    }
+
+    /// Fetch or verify every pinned source and return them in manifest order.
+    /// The result can be passed to [`crate::export_distfiles`].
+    ///
+    /// # Errors
+    /// An invalid manifest, unavailable source or digest mismatch.
+    pub fn fetch_sources(&self, settings: &Settings) -> Result<Vec<crate::Distfile>, String> {
         self.validate(settings, 1)?;
         let mut s = settings.clone();
         s.stage = Some((1, self.epoch));
         s.strict = true;
+        let mut files = Vec::new();
         for p in &self.package {
             let metadata = p.metadata()?;
             for source in p.sources() {
@@ -284,15 +294,20 @@ impl Manifest {
                     dir: PathBuf::new(),
                 };
                 info!("Checking {name}");
-                sources::Cache {
+                let file = sources::Cache {
                     pkg: &pkg,
                     settings: &s,
                     refresh: false,
                 }
                 .obtain(&url, &name, metadata.files.get(&name))?;
+                files.push(crate::Distfile {
+                    name,
+                    path: file.path,
+                    info: file.info,
+                });
             }
         }
-        Ok(())
+        Ok(files)
     }
 
     /// Run every package once per stage, checking completed jobs on resume.
