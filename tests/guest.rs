@@ -487,6 +487,9 @@ echo "$APKG_STAGE" >"$D$core/generation"
             .contains("lock")
     );
     drop(lock);
+    let mut single = f.settings.clone();
+    single.jobs = Some(1);
+    manifest.verify(&single, 1).unwrap();
     manifest.verify(&f.settings, 1).unwrap();
     let failing = Manifest::parse(&text.replace("verify = '''", "verify = '''\nexit 1")).unwrap();
     assert_eq!(

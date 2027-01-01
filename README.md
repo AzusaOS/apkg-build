@@ -374,6 +374,10 @@ own packages before the next starts. Stages 2 and 3 run offline. The
 result is a build environment. A boot kernel and a full desktop system
 are outside this package list.
 
+Stage 1 runs in order. To rebuild multiple packages at a time in stages
+2 and 3, use `--package-jobs 3 -j4` for three guests with four CPUs each.
+The default is one guest.
+
 Use `--through 1` or `--through 2` to stop early. Continue an interrupted
 run with the same options and `--resume`. It verifies completed packages
 against `bootstrap.json` and restarts the first unfinished package.
@@ -381,7 +385,8 @@ Use `bootstrap --status` (optionally `--json`) to follow jobs during a run.
 The JSON includes package build times and records which stages passed
 the manifest's guest checks.
 After the writer stops, `bootstrap --verify-only` checks the recorded
-inputs and archive hashes offline. See the [checkpoint guide](bootstrap/README.md#stopping-and-continuing)
+inputs and archive hashes offline. Add `-j4` to hash up to four files at
+once. See the [checkpoint guide](bootstrap/README.md#stopping-and-continuing)
 for how this differs from guest verification.
 For a standalone unsigned toolchain, `bootstrap --test-root 3 --unsigned DIR`
 runs the manifest's stage 3 guest checks without a checkpoint.

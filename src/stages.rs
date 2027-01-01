@@ -332,16 +332,14 @@ impl Manifest {
             mkdir(&dir)?;
             let first = index;
             let end = first + self.package.len();
-            let mut produced = Vec::<PathBuf>::new();
-            let mut todo = Vec::new();
-            for (n, p) in (first..end).zip(&self.package) {
-                if let Some(done) = state.completed.get(n).or_else(|| state.ready.get(&n)) {
-                    info!("stage{stage} {}: verifying checkpoint", p.name);
-                    produced.extend(done.verify(p, &dir, &target.platform)?);
-                } else {
-                    todo.push(n);
-                }
-            }
+            let mut produced = state.verify_archives(
+                &self.package,
+                stage,
+                &dir,
+                &target.platform,
+                settings.jobs.unwrap_or(1),
+            )?;
+            let todo: Vec<_> = (first..end).filter(|&n| state.job(n).is_none()).collect();
             let mut s = settings.clone();
             s.stage = Some((stage, self.epoch));
             s.unsigned_root = settings.unsigned_root || stage != 1;
@@ -425,16 +423,18 @@ impl Manifest {
         if settings.unsigned_root && seeds.is_empty() {
             return Err(format!("no unsigned seed packages for {}", target.platform));
         }
-        let seed_hashes = seeds
-            .iter()
-            .map(|p| {
+        let seed_hashes = crate::parallel::try_map(
+            &seeds,
+            settings.jobs.unwrap_or(1),
+            |p| p.metadata().map_or(0, |meta| meta.len()),
+            |p| {
                 let name = p
                     .file_name()
                     .and_then(|name| name.to_str())
                     .ok_or_else(|| format!("bad package name: {}", p.display()))?;
-                Ok((name, file_digest(p)?))
-            })
-            .collect::<Result<Vec<_>, String>>()?;
+                Ok((name.to_owned(), file_digest(p)?))
+            },
+        )?;
         let seed = Self::seed(settings);
         let identity = digest(
             serde_json::to_vec(&(
@@ -667,7 +667,12 @@ impl State {
 }
 
 impl Completed {
-    fn verify(&self, entry: &Entry, dir: &Path, platform: &str) -> Result<Vec<PathBuf>, String> {
+    fn files_to_verify(
+        &self,
+        entry: &Entry,
+        dir: &Path,
+        platform: &str,
+    ) -> Result<Vec<(PathBuf, &str)>, String> {
         let suffix = format!(".{platform}.squashfs");
         let prefix = format!("{}.", self.package.replace('/', "."));
         let mut missing: BTreeSet<_> = entry.outputs.iter().collect();
@@ -694,11 +699,7 @@ impl Completed {
                 if !component(file) {
                     return Err(format!("invalid checkpoint filename {file}"));
                 }
-                let path = dir.join(file);
-                if &file_digest(&path)? != expected {
-                    return Err(format!("{}: checkpoint digest mismatch", path.display()));
-                }
-                Ok(path)
+                Ok((dir.join(file), expected.as_str()))
             })
             .collect()
     }
@@ -799,7 +800,7 @@ mod tests {
             )]),
         };
         let err = record
-            .verify(&entry, Path::new("."), "linux.arm")
+            .files_to_verify(&entry, Path::new("."), "linux.arm")
             .unwrap_err();
         assert!(err.contains("invalid checkpoint filename"), "{err}");
     }

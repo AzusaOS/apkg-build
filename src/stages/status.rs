@@ -1,9 +1,51 @@
 //! Read a live checkpoint, or verify a completed stage without a VM.
-use super::{Manifest, State, digest};
+use super::{Completed, Entry, Manifest, State, digest, file_digest};
 use crate::{Settings, info};
 use serde::Serialize;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+impl State {
+    pub(super) fn job(&self, index: usize) -> Option<&Completed> {
+        self.completed.get(index).or_else(|| self.ready.get(&index))
+    }
+
+    /// Validate recorded filenames before consulting the filesystem. Reuse
+    /// exactly the same verification for complete stages and partial resumes.
+    pub(super) fn verify_archives(
+        &self,
+        packages: &[Entry],
+        stage: u8,
+        dir: &Path,
+        platform: &str,
+        jobs: usize,
+    ) -> Result<Vec<PathBuf>, String> {
+        let start = usize::from(stage - 1) * packages.len();
+        let mut files = Vec::new();
+        for (i, entry) in packages.iter().enumerate() {
+            if let Some(done) = self.job(start + i) {
+                files.extend(done.files_to_verify(entry, dir, platform)?);
+            }
+        }
+        if !files.is_empty() {
+            info!(
+                "stage{stage}: verifying {} checkpoint archives",
+                files.len()
+            );
+        }
+        crate::parallel::try_map(
+            &files,
+            jobs,
+            |(path, _)| path.metadata().map_or(0, |meta| meta.len()),
+            |(path, expected)| {
+                if file_digest(path)? != *expected {
+                    return Err(format!("{}: checkpoint digest mismatch", path.display()));
+                }
+                Ok(path.clone())
+            },
+        )
+    }
+}
 
 /// Job progress and results recorded in a trusted checkpoint.
 #[derive(Debug, Serialize)]
@@ -99,7 +141,8 @@ impl Manifest {
     }
 
     /// Verify the seed identity, completed jobs and every archive through the
-    /// requested stage without writing files or running a guest.
+    /// requested stage without writing files or running a guest. [`Settings::jobs`]
+    /// selects concurrent hashes for seeds and archives (default 1, maximum 16).
     ///
     /// # Errors
     /// The workspace is locked, incomplete or inconsistent.
@@ -120,11 +163,13 @@ impl Manifest {
         }
         for stage in 1..=through {
             let dir = root.join(format!("stage{stage}"));
-            let start = usize::from(stage - 1) * self.package.len();
-            let mut produced = Vec::new();
-            for (job, p) in state.completed[start..].iter().zip(&self.package) {
-                produced.extend(job.verify(p, &dir, &target.platform)?);
-            }
+            let produced = state.verify_archives(
+                &self.package,
+                stage,
+                &dir,
+                &target.platform,
+                settings.jobs.unwrap_or(1),
+            )?;
             Self::check_files(stage, &dir, &produced)?;
             info!("stage{stage}: verified {} archives", produced.len());
         }

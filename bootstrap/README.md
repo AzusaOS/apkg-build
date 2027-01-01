@@ -370,7 +370,11 @@ jq '[.jobs[] | select(.elapsed_ms != null)] | sort_by(.elapsed_ms) | reverse[:5]
 `--verify-only` requires a stopped workspace and the original target and
 seed options, including any unsigned seed files. It checks the recorded
 build identity, recipe order, completed jobs and archive names and digests
-through the requested stage (default 3). It needs no distribution cache,
+through the requested stage (default 3). Use `--verify-only -j4` to hash
+up to four archives concurrently. The same setting applies when hashing
+unsigned seeds and checking completed packages on resume. The default
+is one file at a time, with a maximum of 16 workers. Output order and
+seed identity do not depend on worker count. It needs no distribution cache,
 distfiles, network or VM. To run the manifest's guest verification again,
 use `--resume` with the appropriate `--through` value. Keep the original
 checkpoint with the archives. These checks assume a trusted checkpoint.

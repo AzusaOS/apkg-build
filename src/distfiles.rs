@@ -69,12 +69,7 @@ pub fn export_distfiles_with_jobs(
             info: file.info.clone(),
         })
     };
-    if jobs <= 1 {
-        return files.iter().map(export).collect();
-    }
-    crate::parallel::map(files, jobs, |file| file.info.size, export)
-        .into_iter()
-        .collect()
+    crate::parallel::try_map(files, jobs, |file| file.info.size, export)
 }
 
 fn copy_verified(file: &Distfile, dir: &Path, dest: &Path) -> Result<(), String> {

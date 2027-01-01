@@ -232,7 +232,7 @@ struct BootstrapOpts {
     /// Require cached sources and a cached initial seed.
     #[arg(long)]
     offline: bool,
-    /// CPUs per guest. With --fetch-only, concurrent transfers (default 1, maximum 16).
+    /// CPUs per guest. Also controls concurrent transfers and checkpoint hashes (default 1, maximum 16).
     #[arg(short, long)]
     jobs: Option<usize>,
     /// Concurrent packages in stages 2 and 3 (1–16, default 1). Each guest gets -j CPUs.
