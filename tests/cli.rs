@@ -82,6 +82,26 @@ impl Fixture {
 }
 
 #[test]
+fn bootstrap_inspection_never_starts_a_run() {
+    let f = Fixture::new();
+    let root = f.0.join("workspace");
+    for option in ["--status", "--verify-only"] {
+        let (_, err) = f.run(
+            &["bootstrap", "--out-dir", root.to_str().unwrap(), option],
+            1,
+        );
+        assert!(err.contains("workspace"), "{err}");
+        assert!(!root.exists());
+        for other in ["--dry-run", "--resume", "--fetch-only"] {
+            f.run(&["bootstrap", option, other], 2);
+        }
+    }
+    f.run(&["bootstrap", "--json"], 2);
+    f.run(&["bootstrap", "--status", "--verify-only"], 2);
+    f.run(&["bootstrap", "--status", "--through", "1"], 2);
+}
+
+#[test]
 fn local_commands_need_no_clone_and_flags_are_checked_before_setup() {
     let f = Fixture::new();
     for cmd in ["check", "plan", "convert", "migrate"] {

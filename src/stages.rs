@@ -2,6 +2,8 @@
 //! requires a recipes checkout. Builds run without an Azusa database and
 //! only stage 1 may use the distribution toolchain.
 mod freeze;
+mod status;
+pub use status::{PendingJob, Status};
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -302,37 +304,8 @@ impl Manifest {
         lock.try_lock()
             .map_err(|e| format!("cannot lock bootstrap {}: {e}", root.display()))?;
         let path = root.join("bootstrap.json");
-        let seeds = settings.unsigned_images(&target.platform)?;
-        if settings.unsigned_root && seeds.is_empty() {
-            return Err(format!("no unsigned seed packages for {}", target.platform));
-        }
-        let seed_hashes = seeds
-            .iter()
-            .map(|p| {
-                let name = p
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .ok_or_else(|| format!("bad package name: {}", p.display()))?;
-                Ok((name, file_digest(p)?))
-            })
-            .collect::<Result<Vec<_>, String>>()?;
+        let (identity, seeds) = self.identity(settings, &target)?;
         let seed = Self::seed(settings);
-        let identity = digest(
-            serde_json::to_vec(&(
-                (
-                    &target.platform,
-                    target.abi.name,
-                    &target.chost,
-                    &target.gcc_options,
-                ),
-                self.epoch,
-                INIT,
-                &seed,
-                &settings.bootstrap_packages,
-                seed_hashes,
-            ))
-            .map_err(|e| e.to_string())?,
-        );
         let mut state = self.open_state(root, &path, identity, resume)?;
         let mut stage_root = None;
         let repo = root.join(".recipes");
@@ -435,6 +408,45 @@ impl Manifest {
         Ok(())
     }
 
+    fn identity(
+        &self,
+        settings: &Settings,
+        target: &crate::Port,
+    ) -> Result<(String, Vec<PathBuf>), String> {
+        let seeds = settings.unsigned_images(&target.platform)?;
+        if settings.unsigned_root && seeds.is_empty() {
+            return Err(format!("no unsigned seed packages for {}", target.platform));
+        }
+        let seed_hashes = seeds
+            .iter()
+            .map(|p| {
+                let name = p
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .ok_or_else(|| format!("bad package name: {}", p.display()))?;
+                Ok((name, file_digest(p)?))
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        let seed = Self::seed(settings);
+        let identity = digest(
+            serde_json::to_vec(&(
+                (
+                    &target.platform,
+                    target.abi.name,
+                    &target.chost,
+                    &target.gcc_options,
+                ),
+                self.epoch,
+                INIT,
+                &seed,
+                &settings.bootstrap_packages,
+                seed_hashes,
+            ))
+            .map_err(|e| e.to_string())?,
+        );
+        Ok((identity, seeds))
+    }
+
     fn open_state(
         &self,
         root: &Path,
@@ -443,9 +455,7 @@ impl Manifest {
         resume: bool,
     ) -> Result<State, String> {
         let state = if resume {
-            let data = fs::read(path).map_err(|e| format!("resume {}: {e}", path.display()))?;
-            let state: State = serde_json::from_slice(&data)
-                .map_err(|e| format!("invalid bootstrap state: {e}"))?;
+            let state = State::read(path)?;
             if state.identity != identity {
                 return Err(
                     "bootstrap target, seed, helper or epoch changed, use a fresh output directory"
@@ -472,6 +482,11 @@ impl Manifest {
             state.save(path)?;
             state
         };
+        self.check_order(&state)?;
+        Ok(state)
+    }
+
+    fn check_order(&self, state: &State) -> Result<(), String> {
         // Validate the entire recorded prefix, even if --through selects
         // fewer stages than a previous invocation. A truncated manifest must
         // not silently redefine the boundary between stages.
@@ -489,7 +504,21 @@ impl Manifest {
                 ));
             }
         }
-        Ok(state)
+        Ok(())
+    }
+
+    fn check_files(stage: u8, dir: &Path, produced: &[PathBuf]) -> Result<(), String> {
+        let produced = produced.iter().collect::<BTreeSet<_>>();
+        for entry in fs::read_dir(dir).map_err(|e| e.to_string())? {
+            let file = entry.map_err(|e| e.to_string())?.path();
+            if file.extension().is_some_and(|e| e == "squashfs") && !produced.contains(&file) {
+                return Err(format!(
+                    "untracked package in stage{stage}: {}",
+                    file.display()
+                ));
+            }
+        }
+        Ok(())
     }
 
     fn check_stage(
@@ -500,15 +529,7 @@ impl Manifest {
         dir: &Path,
         produced: &[PathBuf],
     ) -> Result<(), String> {
-        for entry in fs::read_dir(dir).map_err(|e| e.to_string())? {
-            let file = entry.map_err(|e| e.to_string())?.path();
-            if file.extension().is_some_and(|e| e == "squashfs") && !produced.contains(&file) {
-                return Err(format!(
-                    "untracked package in stage{stage}: {}",
-                    file.display()
-                ));
-            }
-        }
+        Self::check_files(stage, dir, produced)?;
         if !self.verify.is_empty() {
             let mut s = settings.clone();
             s.stage = Some((stage, self.epoch));
@@ -571,6 +592,11 @@ impl Manifest {
 }
 
 impl State {
+    fn read(path: &Path) -> Result<Self, String> {
+        let data = fs::read(path).map_err(|e| format!("reading {}: {e}", path.display()))?;
+        serde_json::from_slice(&data).map_err(|e| format!("invalid bootstrap state: {e}"))
+    }
+
     // The identity already checks the original user-facing reference.
     // Resolve a tag once. On resume, bypass even an updated local tag cache.
     fn seed_reference(&self, seed: &str) -> Result<String, String> {

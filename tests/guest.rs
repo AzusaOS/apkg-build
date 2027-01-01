@@ -437,6 +437,33 @@ echo "$APKG_STAGE" >"$D$core/generation"
     let manifest = Manifest::parse(text).unwrap();
     manifest.run(&f.settings, 1, false).unwrap();
     f.settings.cache_dir = f.root.join("no-distro");
+    let lock = fs::File::open(&f.settings.out_dir).unwrap();
+    lock.try_lock().unwrap();
+    let status = manifest.status(&f.settings.out_dir).unwrap();
+    assert_eq!(
+        (status.completed_jobs, status.total_jobs, status.archives),
+        (2, 6, 3)
+    );
+    assert!(status.image_digest.is_some());
+    let pending = status.next.unwrap();
+    assert_eq!(
+        (pending.stage, pending.package.as_str()),
+        (2, "sys-libs/glibc")
+    );
+    assert!(
+        manifest
+            .verify(&f.settings, 1)
+            .unwrap_err()
+            .contains("lock")
+    );
+    drop(lock);
+    manifest.verify(&f.settings, 1).unwrap();
+    assert!(
+        manifest
+            .verify(&f.settings, 3)
+            .unwrap_err()
+            .contains("incomplete")
+    );
     assert!(
         manifest
             .run(&f.settings, 3, false)
@@ -459,6 +486,8 @@ echo "$APKG_STAGE" >"$D$core/generation"
             .contains("recipe")
     );
     manifest.run(&f.settings, 3, true).unwrap();
+    manifest.verify(&f.settings, 3).unwrap();
+    assert!(manifest.status(&f.settings.out_dir).unwrap().next.is_none());
     for stage in 1..=3 {
         let path = f.settings.out_dir.join(format!(
             "stage{stage}/fixture.probe.core.1.linux.{arch}.squashfs"
@@ -481,19 +510,31 @@ echo "$APKG_STAGE" >"$D$core/generation"
         .out_dir
         .join(format!("stage1/untracked.linux.{arch}.squashfs"));
     fs::write(extra, "stale").unwrap();
+    assert!(manifest.verify(&next, 1).unwrap_err().contains("untracked"));
     assert!(
         manifest
             .run(&next, 1, true)
             .unwrap_err()
             .contains("untracked")
     );
-    fs::write(
-        f.settings
-            .out_dir
-            .join(format!("stage1/fixture.probe.core.1.linux.{arch}.squashfs")),
-        b"changed",
-    )
-    .unwrap();
+    let probe = f
+        .settings
+        .out_dir
+        .join(format!("stage1/fixture.probe.core.1.linux.{arch}.squashfs"));
+    fs::remove_file(&probe).unwrap();
+    assert!(
+        manifest
+            .verify(&f.settings, 1)
+            .unwrap_err()
+            .contains("fixture.probe.core")
+    );
+    fs::write(probe, b"changed").unwrap();
+    assert!(
+        manifest
+            .verify(&f.settings, 1)
+            .unwrap_err()
+            .contains("digest mismatch")
+    );
     assert!(
         manifest
             .run(&f.settings, 3, true)

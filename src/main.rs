@@ -171,6 +171,15 @@ struct BootstrapOpts {
     /// Fetch or verify all pinned sources without starting a VM.
     #[arg(long)]
     fetch_only: bool,
+    /// Show recorded package jobs in a live or stopped workspace.
+    #[arg(long, conflicts_with_all = ["dry_run", "resume", "fetch_only", "verify_only", "through"])]
+    status: bool,
+    /// Print the checkpoint status as JSON.
+    #[arg(long, requires = "status")]
+    json: bool,
+    /// Check completed jobs and archive hashes offline, without running guest scripts.
+    #[arg(long, conflicts_with_all = ["dry_run", "resume", "fetch_only"])]
+    verify_only: bool,
     /// Require cached sources and a cached initial seed.
     #[arg(long)]
     offline: bool,
@@ -244,7 +253,30 @@ impl BootstrapOpts {
         if let Some(gib) = self.disk_size {
             s.disk_size = gib << 30;
         }
-        if self.dry_run {
+        if self.status {
+            let status = manifest.status(&s.out_dir)?;
+            if self.json {
+                serde_json::to_writer_pretty(std::io::stdout().lock(), &status)
+                    .map_err(|e| e.to_string())?;
+                println!();
+            } else {
+                println!(
+                    "{}/{} package jobs recorded, {} archives",
+                    status.completed_jobs, status.total_jobs, status.archives
+                );
+                if let Some(image) = status.image_digest {
+                    println!("Stage 1 image: {image}");
+                }
+                if let Some(next) = status.next {
+                    println!(
+                        "Next job: stage{} {} {}",
+                        next.stage, next.package, next.version
+                    );
+                }
+            }
+        } else if self.verify_only {
+            manifest.verify(&s, self.through)?;
+        } else if self.dry_run {
             println!("{}", manifest.plan(&s, self.through)?);
         } else if self.fetch_only {
             manifest.fetch(&s)?;

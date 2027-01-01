@@ -200,6 +200,29 @@ corresponding seed packages for the next recipe.
 "$bin" bootstrap --arch arm --resume --out-dir ./base -j8
 ```
 
+Read progress during a build or check the files after it stops. Pass the same
+`--manifest` if you used a custom one.
+
+```bash
+"$bin" bootstrap --status --out-dir ./base
+"$bin" bootstrap --status --json --out-dir ./base
+"$bin" bootstrap --arch arm --verify-only --through 1 --out-dir ./base
+```
+
+`--status` reads just the manifest and checkpoint, even while a writer
+holds the lock. It reports the completed and total package jobs across all
+three stages, archive count, recorded distribution image digest (if any)
+and first unfinished job. A job in progress is still unfinished. All jobs
+can be recorded before the final guest verification succeeds.
+
+`--verify-only` requires a stopped workspace and the original target and
+seed options, including any unsigned seed files. It checks the recorded
+build identity, recipe order, completed jobs and archive names and digests
+through the requested stage (default 3). It needs no distribution cache,
+distfiles, network or VM. To run the manifest's guest verification again,
+use `--resume` with the appropriate `--through` value. Keep the original
+checkpoint with the archives. These checks assume a trusted checkpoint.
+
 A checkpoint is written after each successful package. Repeat the original
 target and seed options when resuming. The builder checks the package
 architecture, ABI, compiler options, seed identity, helper and epoch,
