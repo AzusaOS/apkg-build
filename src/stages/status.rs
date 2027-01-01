@@ -16,7 +16,8 @@ pub struct Status {
     pub next: Option<PendingJob>,
     /// Stages that passed this manifest's guest script. Absent if it has no script.
     pub guest_checks_passed: Option<Vec<u8>>,
-    /// Completed package jobs in build order.
+    /// Completed package jobs in manifest order, including later successes
+    /// when an earlier job is unfinished.
     pub jobs: Vec<JobStatus>,
 }
 
@@ -50,7 +51,8 @@ impl Manifest {
         self.validate_entries()?;
         let state = State::read(&root.join("bootstrap.json"))?;
         self.check_order(&state)?;
-        let completed_jobs = state.completed.len();
+        let prefix = state.completed.len();
+        let completed_jobs = prefix + state.ready.len();
         let total_jobs = self.package.len() * 3;
         let guest_checks_passed = (!self.verify.trim().is_empty()).then(|| {
             let key = digest(&self.verify);
@@ -65,6 +67,7 @@ impl Manifest {
         let jobs = state
             .completed
             .iter()
+            .chain(state.ready.values())
             .map(|job| JobStatus {
                 stage: job.stage,
                 package: job.package.clone(),
@@ -72,9 +75,9 @@ impl Manifest {
             })
             .collect();
         let next = (completed_jobs < total_jobs).then(|| {
-            let p = &self.package[completed_jobs % self.package.len()];
+            let p = &self.package[prefix % self.package.len()];
             PendingJob {
-                stage: (completed_jobs / self.package.len() + 1) as u8,
+                stage: (prefix / self.package.len() + 1) as u8,
                 package: p.name.clone(),
                 version: p.version.clone(),
             }
@@ -85,7 +88,12 @@ impl Manifest {
             next,
             guest_checks_passed,
             jobs,
-            archives: state.completed.iter().map(|p| p.files.len()).sum(),
+            archives: state
+                .completed
+                .iter()
+                .chain(state.ready.values())
+                .map(|p| p.files.len())
+                .sum(),
             image_digest: state.image_digest,
         })
     }
@@ -107,7 +115,7 @@ impl Manifest {
         if state.completed.len() < required {
             return Err(format!(
                 "stage{through} incomplete: {} of {required} required package jobs recorded",
-                state.completed.len()
+                state.completed.len() + state.ready.len()
             ));
         }
         for stage in 1..=through {

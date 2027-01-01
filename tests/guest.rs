@@ -538,7 +538,7 @@ echo "$APKG_STAGE" >"$D$core/generation"
             .unwrap_err()
             .contains("recipe")
     );
-    manifest.run(&f.settings, 3, true).unwrap();
+    manifest.run_with_jobs(&f.settings, 3, true, 2).unwrap();
     manifest.verify(&f.settings, 3).unwrap();
     let status = manifest.status(&f.settings.out_dir).unwrap();
     assert!(status.next.is_none());

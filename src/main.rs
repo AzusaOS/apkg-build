@@ -229,6 +229,10 @@ struct BootstrapOpts {
     /// CPUs per guest. With --fetch-only, concurrent transfers (default 1, maximum 16).
     #[arg(short, long)]
     jobs: Option<usize>,
+    /// Concurrent packages in stages 2 and 3 (1–16, default 1). Each guest gets -j CPUs.
+    #[arg(long, value_parser = clap::value_parser!(u8).range(1..=16),
+        conflicts_with_all = ["report", "verify_only", "test_root"])]
+    package_jobs: Option<u8>,
     /// Memory ceiling in GiB per guest.
     #[arg(long, value_parser = clap::value_parser!(u64).range(1..=(u64::MAX >> 30)))]
     mem: Option<u64>,
@@ -499,7 +503,12 @@ impl BootstrapOpts {
             let files = manifest.fetch_sources(&s)?;
             report_sources(files, self.export_dir, self.json)?;
         } else {
-            manifest.run(&s, self.through, self.resume)?;
+            manifest.run_with_jobs(
+                &s,
+                self.through,
+                self.resume,
+                self.package_jobs.unwrap_or(1).into(),
+            )?;
         }
         Ok(0)
     }

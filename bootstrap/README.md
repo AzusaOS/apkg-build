@@ -296,6 +296,34 @@ the registry. The library API is `stages::Manifest::preview`.
   This selects the frozen version. The stage runner supplies additional
   variables, including `APKG_STAGE`, when executing it.
 
+## Parallel package builds
+
+Stage 1 always runs in order because a job can use packages built earlier
+in the same stage. In stages 2 and 3 each guest sees only the preceding
+generation. Use `--package-jobs` to build up to 16 packages concurrently
+in these two stages. The default is one. The Rust equivalent is
+`manifest.run_with_jobs(&settings, through, resume, package_jobs)`.
+
+```bash
+# Three independent guests, each with four CPUs and its own disk.
+"$bin" bootstrap --manifest run-1.toml --out-dir ./run-1 --resume \
+    --package-jobs 3 -j4 --disk-size 40
+```
+
+`-j`, `--mem` and `--disk-size` apply to each guest. Without `-j` the
+builder divides available CPUs among the worker slots in a parallel
+stage. Allow room for concurrent compiler builds. Output from different
+guests can interleave. The builder starts previously expensive jobs first
+and preserves manifest order when assembling the next generation.
+
+Each successful job updates the checkpoint immediately. When one fails,
+the builder stops assigning work, waits for running guests and records
+their successful outputs. Resume with the same inputs. You can reduce the
+number of workers or return to one. A partial parallel stage can have
+finished jobs beyond the first gap. Use a version supporting parallel
+builds to resume it. The builder verifies all saved archives before
+starting new jobs in that stage.
+
 ## Stopping and continuing
 
 ```bash
@@ -326,7 +354,8 @@ The field is `null` if the manifest has no verification script. Older
 checkpoints have no recorded passes until you rerun with `--resume`.
 Neither `--verify-only` nor `--test-root` changes a checkpoint.
 
-The JSON `jobs` array includes each successful job's wall-clock time in
+The JSON `jobs` array lists successes in manifest order, even after gaps.
+It includes each successful job's wall-clock time in
 milliseconds. This covers source acquisition through output hashing,
 excluding distribution setup, failed attempts and guest verification.
 Jobs from older checkpoints have `null` timings. With `jq` installed,

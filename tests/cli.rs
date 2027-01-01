@@ -353,6 +353,12 @@ fn bootstrap_inspection_never_starts_a_run() {
     f.run(&["bootstrap", "--json"], 2);
     f.run(&["bootstrap", "--status", "--verify-only"], 2);
     f.run(&["bootstrap", "--status", "--through", "1"], 2);
+    for count in ["0", "17"] {
+        f.run(&["bootstrap", "--package-jobs", count], 2);
+    }
+    for mode in ["--status", "--verify-only", "--fetch-only"] {
+        f.run(&["bootstrap", "--package-jobs", "2", mode], 2);
+    }
     f.run(&["bootstrap", "--test-root", "1"], 2);
     for option in [
         "--dry-run",

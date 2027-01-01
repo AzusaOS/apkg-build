@@ -4,6 +4,7 @@
 mod fetch;
 mod freeze;
 mod preview;
+mod rebuild;
 mod status;
 pub use preview::{PackagePlan, Preview, SourcePlan, StagePlan};
 pub use status::{JobStatus, PendingJob, Status};
@@ -12,7 +13,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -140,6 +140,10 @@ struct State {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     image_digest: Option<String>,
     completed: Vec<Completed>,
+    // Successful rebuilds beyond the first gap. The keys are absolute
+    // zero-based job positions. A complete stage always has a dense prefix.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    ready: BTreeMap<usize, Completed>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -287,6 +291,27 @@ impl Manifest {
     /// A new run requires an empty output directory. Each stage after the
     /// first sees a frozen copy of the preceding stage's package list.
     pub fn run(&self, settings: &Settings, through: u8, resume: bool) -> Result<(), String> {
+        self.run_with_jobs(settings, through, resume, 1)
+    }
+
+    /// Like [`Self::run`], with 1–16 concurrent packages in stages 2 and 3.
+    /// Stage 1 is always sequential. Each later guest sees only the preceding
+    /// generation. Completed packages are checkpointed as soon as they finish.
+    /// [`Settings::jobs`] limits CPUs per guest, not the number of packages.
+    ///
+    /// # Errors
+    /// Invalid concurrency, configuration or checkpoint, or a failed build
+    /// or guest check. Already running builds finish before the call returns.
+    pub fn run_with_jobs(
+        &self,
+        settings: &Settings,
+        through: u8,
+        resume: bool,
+        package_jobs: usize,
+    ) -> Result<(), String> {
+        if !(1..=16).contains(&package_jobs) {
+            return Err("choose between 1 and 16 concurrent packages".into());
+        }
         let target = self.validate(settings, through)?;
         let root = &settings.out_dir;
         mkdir(root)?;
@@ -297,7 +322,6 @@ impl Manifest {
         let (identity, seeds) = self.identity(settings, &target)?;
         let seed = Self::seed(settings);
         let mut state = self.open_state(root, &path, identity, resume)?;
-        let mut stage_root = None;
         let repo = root.join(".recipes");
         mkdir(&repo.join("common"))?;
         write(&repo.join("common/init.sh"), INIT.as_bytes())?;
@@ -306,90 +330,71 @@ impl Manifest {
         for stage in 1..=through {
             let dir = root.join(format!("stage{stage}"));
             mkdir(&dir)?;
+            let first = index;
+            let end = first + self.package.len();
             let mut produced = Vec::<PathBuf>::new();
-            for p in &self.package {
-                let files = if let Some(done) = state.completed.get(index) {
+            let mut todo = Vec::new();
+            for (n, p) in (first..end).zip(&self.package) {
+                if let Some(done) = state.completed.get(n).or_else(|| state.ready.get(&n)) {
                     info!("stage{stage} {}: verifying checkpoint", p.name);
-                    done.verify(p, &dir, &target.platform)?
+                    produced.extend(done.verify(p, &dir, &target.platform)?);
                 } else {
-                    info!(
-                        "stage{stage} [{}/{}] {} {}",
-                        index % self.package.len() + 1,
-                        self.package.len(),
-                        p.name,
-                        p.version
-                    );
-                    let mut s = settings.clone();
-                    s.stage = Some((stage, self.epoch));
-                    s.unsigned_root = settings.unsigned_root || stage != 1;
-                    s.bootstrap = (!s.unsigned_root).then(|| seed.clone());
-                    if !s.unsigned_root {
-                        if stage_root.is_none() {
-                            let image = state.seed_reference(&seed)?;
-                            let prepared = bootstrap::prepare_with_offline(
-                                &image,
-                                target.abi.name,
-                                &s.bootstrap_packages,
-                                &s.cache_dir,
-                                s.offline,
-                            )?;
-                            if state
-                                .image_digest
-                                .as_ref()
-                                .is_some_and(|d| *d != prepared.manifest_digest)
-                            {
-                                return Err("bootstrap image digest changed".into());
-                            }
-                            info!("Stage 1 image: {}", prepared.manifest_digest);
-                            state.image_digest = Some(prepared.manifest_digest.clone());
-                            state.save(&path)?;
-                            stage_root = Some(prepared);
-                        }
-                        s.stage_root.clone_from(&stage_root);
-                    }
-                    s.unsigned.clone_from(&previous);
-                    if stage == 1 {
-                        // A seed may itself be an earlier bootstrap. Replace
-                        // its outputs as their fresh versions become available.
-                        let rebuilt: BTreeSet<_> =
-                            produced.iter().filter_map(|p| package_id(p)).collect();
-                        s.unsigned
-                            .retain(|p| !package_id(p).is_some_and(|id| rebuilt.contains(&id)));
-                        s.unsigned.extend(produced.iter().cloned());
-                    } else {
-                        s.bootstrap_packages.clear();
-                        s.offline = true;
-                    }
-                    s.out_dir = dir.clone();
-                    s.strict = true;
-                    s.version = Some(p.version.clone());
-                    let start = Instant::now();
-                    let files = self
-                        .build_one(&repo, p, &s)
-                        .map_err(|e| format!("stage{stage} {}: {e}", p.name))?;
-                    let hashes = files
-                        .iter()
-                        .map(|f| {
-                            Ok((
-                                f.file_name().unwrap().to_string_lossy().into_owned(),
-                                file_digest(f)?,
-                            ))
-                        })
-                        .collect::<Result<_, String>>()?;
-                    state.completed.push(Completed {
-                        stage,
-                        package: p.name.clone(),
-                        recipe: p.key()?,
-                        files: hashes,
-                        elapsed_ms: start.elapsed().as_millis().try_into().ok(),
-                        guest_check: None,
-                    });
-                    state.save(&path)?;
-                    files
-                };
-                produced.extend(files);
-                index += 1;
+                    todo.push(n);
+                }
             }
+            let mut s = settings.clone();
+            s.stage = Some((stage, self.epoch));
+            s.unsigned_root = settings.unsigned_root || stage != 1;
+            s.bootstrap = (!s.unsigned_root).then(|| seed.clone());
+            s.out_dir = dir.clone();
+            s.strict = true;
+            if stage == 1 {
+                if !s.unsigned_root && !todo.is_empty() {
+                    let image = state.seed_reference(&seed)?;
+                    let prepared = bootstrap::prepare_with_offline(
+                        &image,
+                        target.abi.name,
+                        &s.bootstrap_packages,
+                        &s.cache_dir,
+                        s.offline,
+                    )?;
+                    if state
+                        .image_digest
+                        .as_ref()
+                        .is_some_and(|d| *d != prepared.manifest_digest)
+                    {
+                        return Err("bootstrap image digest changed".into());
+                    }
+                    info!("Stage 1 image: {}", prepared.manifest_digest);
+                    state.image_digest = Some(prepared.manifest_digest.clone());
+                    state.save(&path)?;
+                    s.stage_root = Some(prepared);
+                }
+                for n in todo {
+                    // Replace seed packages with each fresh output in turn.
+                    let rebuilt: BTreeSet<_> =
+                        produced.iter().filter_map(|p| package_id(p)).collect();
+                    s.unsigned.clone_from(&previous);
+                    s.unsigned
+                        .retain(|p| !package_id(p).is_some_and(|id| rebuilt.contains(&id)));
+                    s.unsigned.extend(produced.iter().cloned());
+                    let record = self.build_job(&repo, n, &s)?;
+                    produced.extend(record.files.keys().map(|file| dir.join(file)));
+                    state.completed.push(record);
+                    state.save(&path)?;
+                }
+            } else if !todo.is_empty() {
+                s.bootstrap_packages.clear();
+                s.offline = true;
+                s.unsigned = previous;
+                self.rebuild(&repo, &s, &path, &mut state, todo, package_jobs)?;
+                // Restore the manifest's precedence regardless of finish order.
+                produced = state.completed[first..end]
+                    .iter()
+                    .flat_map(|rec| rec.files.keys().map(|file| dir.join(file)))
+                    .collect();
+            }
+            index = end;
             Self::check_files(stage, &dir, &produced)?;
             if !self.verify.trim().is_empty() {
                 // A retry can fail or be interrupted. Clear the old result
@@ -479,8 +484,7 @@ impl Manifest {
             }
             let state = State {
                 identity,
-                image_digest: None,
-                completed: Vec::new(),
+                ..State::default()
             };
             state.save(path)?;
             state
@@ -493,7 +497,23 @@ impl Manifest {
         // Validate the entire recorded prefix, even if --through selects
         // fewer stages than a previous invocation. A truncated manifest must
         // not silently redefine the boundary between stages.
-        for (i, done) in state.completed.iter().enumerate() {
+        let first_gap = state.completed.len();
+        let current = first_gap / self.package.len();
+        for (&index, done) in &state.ready {
+            if !(1..=2).contains(&current)
+                || index <= first_gap
+                || index / self.package.len() != current
+                || done.guest_check.is_some()
+            {
+                return Err(format!("invalid partial checkpoint at job {index}"));
+            }
+        }
+        for (i, done) in state
+            .completed
+            .iter()
+            .enumerate()
+            .chain(state.ready.iter().map(|(&i, d)| (i, d)))
+        {
             let p = &self.package[i % self.package.len()];
             let stage = i / self.package.len() + 1;
             if stage > 3

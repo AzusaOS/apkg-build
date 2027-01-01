@@ -124,7 +124,7 @@ jobs:
           target/debug/apkg-build "${args[@]}" --through 1
           target/debug/apkg-build "${args[@]}" --status --json | jq -e '.next.stage == 2 and .guest_checks_passed == [1]'
           target/debug/apkg-build "${args[@]}" --verify-only --through 1
-          target/debug/apkg-build "${args[@]}" --resume
+          target/debug/apkg-build "${args[@]}" --resume --package-jobs 2
           target/debug/apkg-build "${args[@]}" --status --json | jq -e '
             .next == null and .completed_jobs == .total_jobs and
             .guest_checks_passed == [1,2,3] and all(.jobs[]; .elapsed_ms != null)'
